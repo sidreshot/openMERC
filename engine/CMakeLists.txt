@@ -656,6 +656,7 @@ set(GL3-Source
 	${REF_SRC_DIR}/gl3/gl3_ghoul.c
 	${REF_SRC_DIR}/gl3/gl3_ghoulemu.c
 	${REF_SRC_DIR}/gl3/gl3_post.c
+	${REF_SRC_DIR}/gl3/gl3_dofpick.c
 	${REF_SRC_DIR}/gl3/gl3_csm.c
 	${REF_SRC_DIR}/gl3/gl3_lshadow.c
 	${REF_SRC_DIR}/files/common.c
@@ -866,6 +867,11 @@ if(OM_SOFPM_TESTS)
 		target_link_libraries(corpse_hit_settle_test m)
 	endif()
 	add_executable(tess_weapon_test ${COMMON_SRC_DIR}/test_tess.c ${COMMON_SRC_DIR}/om_tess.c)
+	add_executable(dof_focus_test ${REF_SRC_DIR}/gl3/test_dofpick.c ${REF_SRC_DIR}/gl3/gl3_dofpick.c)
+	target_include_directories(dof_focus_test PRIVATE ${REF_SRC_DIR}/gl3)
+	if(NOT MSVC)
+		target_link_libraries(dof_focus_test m)
+	endif()
 	if(NOT MSVC)
 		target_link_libraries(tess_weapon_test m)
 	endif()

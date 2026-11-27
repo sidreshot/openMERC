@@ -24,6 +24,7 @@
 
 #include "header/local.h"
 #include "../../../common/header/om_fxcfg.h"
+#include "gl3_dofpick.h"
 
 #define POST_MAXLEVELS 7
 
@@ -977,9 +978,10 @@ static const char *post_comp_fs =
 	/* r_om_hitfx: the game's screen tint (rgb, alpha); x 1 = a hit */
 	"uniform vec4 tint;\n"
 	"uniform vec4 nvis;\n"
-	/* r_om_dof: x on, y focus distance (units), z aperture (circle of confusion in pixels where the point is twice
-	   the focus distance away), w largest circle in pixels */
+	/* r_om_dof: x 1 scope centre-nearest, 2 cutscene subject focus; y focus distance; z aperture in pixels
+	   where the point is twice as far as the focus; w largest circle. dofb is GL3_DOF_CINE_BAND, used only when x > 1.5 */
 	"uniform vec4 dof;\n"
+	"uniform float dofb;\n"
 	"uniform vec4 tintk;\n"
 	"in vec2 uv;\n"
 	"in vec2 vuv;\n"
@@ -1065,7 +1067,14 @@ static const char *post_comp_fs =
 	   lens: |d - f| / d), gathered over a 16-tap golden-angle spiral in linear light; a nearer tap counts only where its
 	   own circle reaches this pixel (an object in focus does not smear over the blurred background) */
 	"float DofDist(vec2 s) { return mbP.w / ((texture(mbdepth, s).r * 2.0 - 1.0) + mbP.z); }\n"
-	"float DofCoc(float dd) { return dd < 24.0 ? 0.0 : min(dof.w, dof.z * abs(dd - dof.y) / dd); }\n"
+	"float DofCoc(float dd)\n"
+	"{\n"
+	"	float dev;\n"
+	"	if (dd < 24.0) return 0.0;\n" /* GL3_DOF_NEAR_REJECT: the view weapon */
+	"	dev = abs(dd - dof.y) / dd;\n"
+	"	if (dof.x > 1.5) dev = max(0.0, dev - dofb);\n" /* GL3_DofCoc cinematic band */
+	"	return min(dof.w, dof.z * dev);\n"
+	"}\n"
 	"vec3 DofScene(vec2 tuv)\n"
 	"{\n"
 	"	vec3 c0 = texture(scene, tuv).rgb;\n"
@@ -4025,10 +4034,12 @@ MotionBlurUniforms(GLuint prog)
 
 /* ------------------------------------------------------------------
  * GFX-modern r_om_dof: depth of field where a film camera would use it -
- * the game's cut scenes (cl_cinematicfreeze) and a zoomed view (the scope,
- * vertical fov under 50: the sniper scope starts at 60 of 95). The focus is pulled like a focus puller does: a 1x1 pass
- * finds the nearest thing in the middle of the frame, read back without a
- * stall (two pixel buffers, a frame apart), eased on the CPU (~0.25 s).
+ * the game's cut scenes (cl_cinematicfreeze, vertical fov at least 50) and a
+ * zoomed view (the scope, vertical fov under 50). One pass writes a depth per
+ * tap (nine at the optical centre, then an 8x6 subject band). The CPU eases
+ * the picked distance (~0.25 s) from the previous frame's readback.
+ * A cutscene uses GL3_DofCineFocus (the near subject cluster). The scope keeps
+ * the nearest centre tap. Geometry at 24 units or nearer stays rejected.
  * ------------------------------------------------------------------ */
 
 static const char *dof_focus_fs =
@@ -4040,22 +4051,31 @@ static const char *dof_focus_fs =
 	"out vec4 outColor;\n"
 	"void main()\n"
 	"{\n"
-	"	float best = 1e9;\n"
-	"	for (int y = -1; y <= 1; y++)\n"
-	"		for (int x = -1; x <= 1; x++)\n"
-	"		{\n"
-	"			vec2 v = vec2(0.5) + vec2(float(x) * 0.025, float(y) * 0.04);\n"
-	"			float z = texture(depth, rect.xy + v * rect.zw).r;\n"
-	"			float d = pz.y / ((z * 2.0 - 1.0) + pz.x);\n"
-	"			if (d > 24.0) best = min(best, d);\n"
-	"		}\n"
-	"	outColor = vec4(best > 1e8 ? 4096.0 : best, 0.0, 0.0, 1.0);\n"
+	"	int i = int(gl_FragCoord.x);\n" /* 0..8 scope, 9..56 subject band: GL3_DOF_TAP_N */
+	"	vec2 v;\n"
+	"	float z, d;\n"
+	"	if (i < 9)\n"
+	"	{\n"
+	"		int x = i - (i / 3) * 3;\n"
+	"		int y = i / 3;\n"
+	"		v = vec2(0.5) + vec2(float(x - 1) * 0.025, float(y - 1) * 0.04);\n"
+	"	}\n"
+	"	else\n"
+	"	{\n"
+	"		int k = i - 9;\n"
+	"		int x = k - (k / 8) * 8;\n"
+	"		int y = k / 8;\n"
+	"		v = vec2(0.05 + float(x) * (0.92 / 7.0), 0.36 + float(y) * (0.50 / 5.0));\n"
+	"	}\n"
+	"	z = texture(depth, rect.xy + v * rect.zw).r;\n"
+	"	d = pz.y / ((z * 2.0 - 1.0) + pz.x);\n"
+	"	outColor = vec4(d, 0.0, 0.0, 1.0);\n"
 	"}\n";
 
 static struct
 {
 	GLuint prog, tex, fbo, pbo[2];
-	int cur, filled;
+	int cur, filled, cinematic;
 	float focus, time;
 	qboolean failed;
 } DF;
@@ -4088,16 +4108,19 @@ DofWanted(void)
 	return (r_om_dof->value > 0) && ((cinfreeze->value != 0) || (r_newrefdef.fov_y < 50.0f));
 }
 
-/* the 1x1 focus pass on the finished depth; the eased focus distance of this view */
+/* focus taps from the finished depth; the eased distance of this view (previous frame) */
 static float
 DofFocus(void)
 {
 	float now = r_newrefdef.time, dt;
+	cvar_t *cin;
+
+	DF.cinematic = 0;
 
 	if (!DF.prog)
 	{
 		DF.prog = LinkPost(dof_focus_fs);
-		DF.tex = NewTexture(GL_R32F, GL_RED, GL_FLOAT, 1, 1, GL_NEAREST);
+		DF.tex = NewTexture(GL_R32F, GL_RED, GL_FLOAT, GL3_DOF_TAP_N, 1, GL_NEAREST);
 		glGenFramebuffers(1, &DF.fbo);
 		glBindFramebuffer(GL_FRAMEBUFFER, DF.fbo);
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, DF.tex, 0);
@@ -4106,7 +4129,7 @@ DofFocus(void)
 		for (DF.cur = 0; DF.cur < 2; DF.cur++)
 		{
 			glBindBuffer(GL_PIXEL_PACK_BUFFER, DF.pbo[DF.cur]);
-			glBufferData(GL_PIXEL_PACK_BUFFER, 4 * sizeof(float), NULL, GL_STREAM_READ);
+			glBufferData(GL_PIXEL_PACK_BUFFER, GL3_DOF_TAP_N * sizeof(float), NULL, GL_STREAM_READ);
 		}
 
 		glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -4121,7 +4144,7 @@ DofFocus(void)
 	}
 
 	glBindFramebuffer(GL_FRAMEBUFFER, DF.fbo);
-	glViewport(0, 0, 1, 1);
+	glViewport(0, 0, GL3_DOF_TAP_N, 1);
 	GL3_UseProgram(DF.prog);
 	glUniform1i(GL3_UniformLoc(DF.prog, "depth"), 0);
 	glUniform4f(GL3_UniformLoc(DF.prog, "rect"), P.vx / (float)P.w, P.vy / (float)P.h, P.vw / (float)P.w,
@@ -4133,19 +4156,34 @@ DofFocus(void)
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, DF.fbo);
 	glReadBuffer(GL_COLOR_ATTACHMENT0);
 	glBindBuffer(GL_PIXEL_PACK_BUFFER, DF.pbo[DF.cur]);
-	glReadPixels(0, 0, 1, 1, GL_RGBA, GL_FLOAT, NULL);
+	glReadPixels(0, 0, GL3_DOF_TAP_N, 1, GL_RED, GL_FLOAT, NULL);
 
 	if (DF.filled & (1 << (DF.cur ^ 1)))
 	{
 		const float *v;
 
 		glBindBuffer(GL_PIXEL_PACK_BUFFER, DF.pbo[DF.cur ^ 1]);
-		v = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, 4 * sizeof(float), GL_MAP_READ_BIT);
+		v = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, GL3_DOF_TAP_N * sizeof(float), GL_MAP_READ_BIT);
 
 		if (v)
 		{
-			float target = Q_clamp(v[0], 24.0f, 8192.0f);
+			float scope = GL3_DofScopeNear(v, GL3_DOF_SCOPE_N);
+			float target = scope;
 
+			cin = ri.Cvar_Get("cl_cinematicfreeze", "0", 0);
+
+			if ((cin->value != 0) && (r_newrefdef.fov_y >= 50.0f))
+			{
+				float subject = GL3_DofCineFocus(v + GL3_DOF_SCOPE_N, GL3_DOF_CINE_N);
+
+				if ((subject > GL3_DOF_NEAR_REJECT) && (subject < GL3_DOF_SKY_REJECT))
+				{
+					target = subject;
+					DF.cinematic = 1;
+				}
+			}
+
+			target = Q_clamp(target, GL3_DOF_NEAR_REJECT, 8192.0f);
 			dt = now - DF.time;
 			if ((DF.focus <= 0) || (dt < 0) || (dt > 0.5f))
 			{
@@ -4241,7 +4279,8 @@ GL3_Post_EndView(void)
 			   tsr1 intro), a long lens - close-ups, the scope - blurs the background. 3 px at 90 degrees */
 			float t = tanf(Q_clamp(r_newrefdef.fov_x, 5.0f, 150.0f) * (float)M_PI / 360.0f);
 
-			glUniform4f(GL3_UniformLoc(P.progcomp, "dof"), 1, focus,
+			glUniform1f(GL3_UniformLoc(P.progcomp, "dofb"), GL3_DOF_CINE_BAND);
+			glUniform4f(GL3_UniformLoc(P.progcomp, "dof"), DF.cinematic ? 2.0f : 1.0f, focus,
 				Q_clamp(r_om_dof_aperture->value, 0.0f, 4.0f) * 3.0f / (t * t) * sc, 14.0f * sc);
 		}
 		else
