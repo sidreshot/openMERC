@@ -891,6 +891,14 @@ static void door_activate(edict_t *self, edict_t *other, edict_t *activator)
 // use by an event (target firing, scripts, damage)
 void door_use(edict_t *self, edict_t *other, edict_t *activator)
 {
+	/* A team that shares one targetname is used once per leaf. The master already swings every leaf;
+	   the slave's call on a toggle door reverses it in the same use. irq1a lastwave2 fires
+	   use_last_doors at t415 (team_ld) with a dog just woken on the hinge, so the reverse cannot
+	   close and its think replaces the master's swing: one leaf stays shut. */
+	if ((self->flags & FL_TEAMSLAVE) && self->teammaster && self->teammaster->inuse && self->targetname &&
+	    self->teammaster->targetname && !Q_stricmp(self->targetname, self->teammaster->targetname))
+		return;
+
 	edict_t *master = (self->flags & FL_TEAMSLAVE) && self->teammaster ? self->teammaster : self;
 	if (master->spawnflags & DOOR_LOCKED) {
 		for (edict_t *e = master; e; e = e->teamchain)
