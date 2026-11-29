@@ -59,6 +59,17 @@ FX_DebrisSlotAlive(int slot)
 	return (slot >= 0) && (slot < fx_debris_ring) && fx_debris[slot].alive;
 }
 
+const fx_debris_t *
+FX_DebrisAt(int slot)
+{
+	if (!FX_DebrisSlotAlive(slot))
+	{
+		return NULL;
+	}
+
+	return &fx_debris[slot];
+}
+
 static void *
 FX_DebrisModel(int model)
 {

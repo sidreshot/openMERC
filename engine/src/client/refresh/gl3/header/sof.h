@@ -170,7 +170,7 @@ typedef struct
 	float pos[3];
 	float st[2];
 	float rgba[4];
-	float aux[2];   /* r_om_water: sky openness. B3 heat batches: UV flow, or the haze column (origin z, height) */
+	float aux[2];   /* r_om_water: x how open the sky is over the vertex (0..1); unused elsewhere */
 } gl3fxvtx_t;
 
 /* render state of an effect batch */
@@ -265,6 +265,7 @@ extern int gl3_drawsamples; /* samples of the framebuffer 3D draws go to (gl3_po
 GLuint GL3_Fog_TableTexture(void); /* r_om_ppfog region table, GL_TEXTURE4 */
 void GL3_Post_VolFog(void);
 void GL3_Post_VolFogMarch(void);
+qboolean GL3_Post_VolFogOwns(void); /* this frame's march is the fog picture */
 int GL3_Fog_SurfaceRegion(msurface_t *surf);
 /* I4c: gl_fogmode 1 (OpenGL linear fog on interior region faces while drawn) */
 int GL3_Fog_HardwareRegion(msurface_t *surf);
@@ -399,7 +400,6 @@ qboolean GL3_Post_DepthReady(void);
 qboolean GL3_Post_WaterCopy(void);
 qboolean GL3_Post_GlassCopy(const float *box);
 void GL3_Post_GlassBind(void);
-void GL3_Post_ViewInv(float *invw, float *invh);
 void GL3_Post_EndView(void);
 void GL3_Post_CaptureView(void);
 void GL3_Post_TAAJitter(hmm_mat4 *proj);
@@ -443,6 +443,18 @@ qboolean GL3_LM_DeluxeOn(void);
 float GL3_Post_SurfEmissive(const msurface_t *surf);
 void GL3_Post_EmisForBlend(GLenum src, GLenum dst, qboolean blend, float glow, float out[4]);
 void GL3_Post_FxEmis(int blend, float out[4]);
+
+/* B2: additive effects as linear light (gl3_fxlight.c, r_om_fxradiance). */
+qboolean GL3_FxLight_Wanted(qboolean hdr);
+qboolean GL3_FxLight_Attached(void);
+qboolean GL3_FxLight_Pending(int w, int h, qboolean hdr);
+void GL3_FxLight_Init(void);
+void GL3_FxLight_Shutdown(void);
+void GL3_FxLight_Detach(void);
+qboolean GL3_FxLight_Attach(GLuint fbo, int w, int h, int samples, qboolean hdr);
+void GL3_FxLight_Begin(int x, int y, int w, int h);
+void GL3_FxLight_Composite(void);
+void GL3_FxLight_Feed(float out[4], qboolean light, qboolean modulate);
 float GL3_Post_GhoulMin(void);
 float GL3_Post_FullbrightScale(void);
 int GL3_Post_SoftMode(int blend, qboolean billboard, qboolean depthtest);
@@ -520,6 +532,6 @@ qboolean GL3_FxHeat_Velocity(const sofalphaquad_t *q, vec3_t vel);
 qboolean GL3_FxHeat_EnsureCopy(void);
 void GL3_FxHeat_Bind(void);
 void GL3_FxHeat_Feed(float out[4], int mode);
-
+void GL3_Post_ViewInv(float *invw, float *invh);
 
 #endif

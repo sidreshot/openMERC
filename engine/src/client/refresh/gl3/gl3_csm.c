@@ -69,17 +69,19 @@ typedef struct
 	float amb[4];      /* ambient floor (lightmap units) */
 	float texel[4];    /* world size of a texel per cascade */
 	float bias[4];     /* depth bias per cascade (dynamic layer; static is 4x) */
+	float range[4];    /* light-space depth span (zmax - zmin) per cascade */
 } csmubo_t;
 
 static struct
 {
 	qboolean failed, active;
 	int size, ncasc, bits;
-	GLuint tex, dummy, fbo, prog, vao, vbo, dynvbo, ubo;
+	GLuint tex, dummy, fbo, prog, vao, vbo, sunvbo, dynvbo, ubo;
 	GLint u_vp;
 	const gl3model_t *built;
 	vec3_t wmins, wmaxs;     /* bounds of the static casters (the world model keeps none of its own) */
 	int numstatic;          /* vertices */
+	int numsun;             /* vertices of the sun-facing subset (the sun's static layer) */
 	/* the static triangles sorted into cells of CSM_CHUNK units, each a vertex range with its bounds: a depth pass
 	   of a lamp, a beam or the rain draws only the cells in its frustum (GL3_CSM_DrawDepth) */
 	struct csmchunk_s { int first, count; float mins[3], maxs[3]; } *chunks;
@@ -488,8 +490,10 @@ static const char *csm_glsl =
 	"	vec4 omCsmAmb;\n"
 	"	vec4 omCsmTexel;\n"
 	"	vec4 omCsmBias;\n"
+	"	vec4 omCsmRange;\n"
 	"};\n"
-	"uniform highp sampler2DArrayShadow omCsmMap;\n"
+	/* compare is off: the penumbra needs the raw depth, and the lit test is done here */
+	"uniform highp sampler2DArray omCsmMap;\n"
 	"int omCsmCascade(vec3 wp, out float fade)\n"
 	"{\n"
 	"	float d = dot(omCsmView.xyz, wp) + omCsmView.w;\n"
@@ -511,14 +515,45 @@ static const char *csm_glsl =
 	"	vec4 p = omCsmVP[c] * vec4(wp, 1.0);\n"
 	"	return p.xyz * 0.5 + 0.5;\n"
 	"}\n"
+	/* 1 where a caster is closer to the sun than zr (the map stores window depth, 0 at the sun) */
+	"float omCsmBlocked(vec2 uv, float layer, float zr)\n"
+	"{\n"
+	"	if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return 0.0;\n"
+	"	return texture(omCsmMap, vec3(uv, layer)).r < zr ? 1.0 : 0.0;\n"
+	"}\n"
 	/* 1 where the static world lets the sun through */
-	"float omCsmStatic(int c, vec3 wp, vec3 n)\n"
+	"float omCsmStaticRaw(int c, vec3 wp, vec3 n, out float inside)\n"
 	"{\n"
 	"	vec3 p = omCsmPos(c, wp + n * (omCsmTexel[c] * (omCsmParams.z + 1.0)));\n"
-	"	if (p.x <= 0.0 || p.y <= 0.0 || p.x >= 1.0 || p.y >= 1.0 || p.z >= 1.0) return 1.0;\n"
-	"	return texture(omCsmMap, vec4(p.xy, float(c), p.z - 4.0 * omCsmBias[c]));\n"
+	"	if (p.x <= 0.0 || p.y <= 0.0 || p.x >= 1.0 || p.y >= 1.0 || p.z >= 1.0) { inside = 0.0; return 1.0; }\n"
+	"	inside = 1.0;\n"
+	"	return 1.0 - omCsmBlocked(p.xy, float(c), p.z - 4.0 * omCsmBias[c]);\n"
 	"}\n"
-	/* 0..1 of the sun a dynamic caster blocks (percentage-closer filtered) */
+	"float omCsmStatic(int c, vec3 wp, vec3 n)\n"
+	"{\n"
+	"	float inside;\n"
+	"	return omCsmStaticRaw(c, wp, n, inside);\n"
+	"}\n"
+	/* A yaw at a fixed eye moves view-depth across a split, so a hard cascade choice flips the sun on a whole patch of a model. The maps overlap (GL3_CSM_Frame); across the last 15% of a split, mix the two visibilities. A sample that misses a map is not mixed in: that miss used to mean "lit", and blending toward it would brighten the band. */
+	"float omCsmSunVis(vec3 wp, vec3 n, out float fade)\n"
+	"{\n"
+	"	int c = omCsmCascade(wp, fade);\n"
+	"	int ncas = int(omCsmParams2.x + 0.5);\n"
+	"	float inside, v, d, band, t, inside2, v2;\n"
+	"	if (c < 0) return 0.0;\n"
+	"	v = omCsmStaticRaw(c, wp, n, inside);\n"
+	"	if (inside < 0.5 || c + 1 >= ncas) return v;\n"
+	"	d = dot(omCsmView.xyz, wp) + omCsmView.w;\n"
+	"	band = max(0.15 * omCsmSplit[c], 8.0);\n"
+	"	t = clamp((d - (omCsmSplit[c] - band)) / band, 0.0, 1.0);\n"
+	"	if (t <= 0.0) return v;\n"
+	"	v2 = omCsmStaticRaw(c + 1, wp, n, inside2);\n"
+	"	if (inside2 < 0.5) return v;\n"
+	"	return mix(v, v2, t);\n"
+	"}\n"
+	/* 0..1 of the sun a dynamic caster blocks. The width follows the gap to the caster,
+	   as the lamp shadows do: a foot stays sharp, the far end of the shadow fades
+	   instead of stopping in a cut. r_om_csm_soft 0 is one tap. */
 	"float omCsmDynamic(int c, vec3 wp, vec3 n)\n"
 	"{\n"
 	"	vec3 p = omCsmPos(c, wp + n * (omCsmTexel[c] * omCsmParams.z));\n"
@@ -526,17 +561,45 @@ static const char *csm_glsl =
 	"	float layer = float(c) + omCsmParams2.x;\n"
 	"	float zr = p.z - omCsmBias[c];\n"
 	"	int r = int(omCsmParams.w + 0.5);\n"
-	"	float s = 0.0, w = 0.0;\n"
-	"	for (int y = -2; y <= 2; y++)\n"
+	"	float d0 = texture(omCsmMap, vec3(p.xy, layer)).r;\n"
+	"	if (r <= 0) return d0 < zr ? 1.0 : 0.0;\n"
+	"	float uvPer = omCsmParams2.y / max(omCsmTexel[c], 0.02);\n"
+	"	float zb = d0;\n"
+	"	float found = d0 < zr ? 1.0 : 0.0;\n"
+	"	if (found < 0.5)\n"
 	"	{\n"
-	"		for (int x = -2; x <= 2; x++)\n"
+	"		float search = 40.0 * uvPer;\n"
+	"		zb = 0.0;\n"
+	"		for (int i = 0; i < 8; i++)\n"
 	"		{\n"
-	"			if (abs(x) > r || abs(y) > r) continue;\n"
-	"			s += texture(omCsmMap, vec4(p.xy + vec2(float(x), float(y)) * omCsmParams2.y, layer, zr));\n"
-	"			w += 1.0;\n"
+	"			float a = float(i) * 2.39996323;\n"
+	"			float t = sqrt((float(i) + 0.5) / 8.0);\n"
+	"			vec2 uv = p.xy + vec2(cos(a), sin(a)) * (t * search);\n"
+	"			if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) continue;\n"
+	"			float d = texture(omCsmMap, vec3(uv, layer)).r;\n"
+	"			if (d < zr)\n"
+	"			{\n"
+	"				zb = max(zb, d);\n"
+	"				found = 1.0;\n"
+	"			}\n"
 	"		}\n"
+	"		if (found < 0.5) return 0.0;\n"
 	"	}\n"
-	"	return 1.0 - s / w;\n"
+	"	float dist = max(zr - zb, 0.0) * omCsmRange[c];\n"
+	"	float pen = clamp(dist * (0.45 * float(r)), 72.0, 160.0);\n"
+	"	float rad = pen * uvPer;\n"
+	"	float ang = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
+	"	float ca = cos(ang), sa = sin(ang);\n"
+	"	float s = 0.0;\n"
+	"	for (int i = 0; i < 12; i++)\n"
+	"	{\n"
+	"		float a = float(i) * 2.39996323;\n"
+	"		float t = sqrt((float(i) + 0.5) / 12.0);\n"
+	"		vec2 o = vec2(cos(a), sin(a)) * (t * rad);\n"
+	"		o = vec2(ca * o.x - sa * o.y, sa * o.x + ca * o.y);\n"
+	"		s += omCsmBlocked(p.xy + o, layer, zr);\n"
+	"	}\n"
+	"	return s / 12.0;\n"
 	"}\n"
 	"void omCsmApply(inout vec3 lm, vec3 wp, vec3 n)\n"
 	"{\n"
@@ -551,7 +614,7 @@ static const char *csm_glsl =
 	"		return;\n"
 	"	}\n"
 	"	if (ndl <= 0.0 || c < 0) return;\n"
-	"	float lit = omCsmStatic(c, wp, n);\n"
+	"	float lit = omCsmSunVis(wp, n, fade);\n"
 	"	if (lit <= 0.01) return;\n"
 	"	float sh = omCsmDynamic(c, wp, n);\n"
 	"	if (sh <= 0.0) return;\n"
@@ -575,7 +638,7 @@ static const char *csm_glsl =
 	"	float s = 0.0;\n"
 	"	for (int y = -1; y <= 1; y++)\n"
 	"		for (int x = -1; x <= 1; x++)\n"
-	"			s += texture(omCsmMap, vec4(p.xy + vec2(float(x), float(y)) * 2.0 * omCsmParams2.y, float(c), p.z - 4.0 * omCsmBias[c]));\n"
+	"			s += 1.0 - omCsmBlocked(p.xy + vec2(float(x), float(y)) * 2.0 * omCsmParams2.y, float(c), p.z - 4.0 * omCsmBias[c]);\n"
 	/* a contact shadow stays even in full sun (the sun shadow leaves the feet at a low sun); a weak (night)
 	   sun, whose CSM shadow is faint (omCsmParams.x = strength x light / 100), keeps more of it (fb3) */
 	/* ... unless r_om_ssao darkens the feet itself (omCsmParams2.z 2): then the sun shadow replaces it all */
@@ -685,8 +748,8 @@ DepthArray(GLuint tex, int size, int layers, int bits)
 	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
-	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+	/* raw depth: the receiver compares it itself (a shadow sampler cannot return the blocker depth) */
+	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_NONE);
 }
 
 static void
@@ -743,6 +806,7 @@ GL3_CSM_Shutdown(void)
 	if (C.prog) glDeleteProgram(C.prog);
 	if (C.vao) glDeleteVertexArrays(1, &C.vao);
 	if (C.vbo) glDeleteBuffers(1, &C.vbo);
+	if (C.sunvbo) glDeleteBuffers(1, &C.sunvbo);
 	if (C.dynvbo) glDeleteBuffers(1, &C.dynvbo);
 	if (C.ubo) glDeleteBuffers(1, &C.ubo);
 	free(C.dyn);
@@ -794,6 +858,7 @@ CreateObjects(void)
 
 	glGenVertexArrays(1, &C.vao);
 	glGenBuffers(1, &C.vbo);
+	glGenBuffers(1, &C.sunvbo);
 	glGenBuffers(1, &C.dynvbo);
 	glGenFramebuffers(1, &C.fbo);
 	return true;
@@ -967,8 +1032,8 @@ BuildStatic(void)
 {
 	const gl3model_t *w = gl3_worldmodel;
 	const gl3model_t *sub = (w->numsubmodels > 0) ? &w->submodels[0] : w;
-	int first = sub->firstmodelsurface, count = sub->nummodelsurfaces, i, n = 0, cap = 0;
-	float *v = NULL;
+	int first = sub->firstmodelsurface, count = sub->nummodelsurfaces, i, n = 0, cap = 0, sn = 0, scap = 0;
+	float *v = NULL, *sv = NULL;
 
 	/* the buffer must exist first: GL3_CSM_Prewarm runs at the end of the first map's registration, before any
 	   frame has made the CSM objects - the triangles went into buffer 0 (GL_INVALID_OPERATION), C.built was set
@@ -1001,6 +1066,72 @@ BuildStatic(void)
 			continue;
 		}
 
+		/* the sun's static layer keeps the side the sun sees. The other side of a solid wall casts the same
+		   shadow from its lit face. A sheet facing away from the sun does not cast one in the lightmaps: nyc1's
+		   truck (a detail brush, subway/w_semiside) stands between the low sun and sunlit asphalt, and with both
+		   sides in this map the character's shadow was kept only past the end of that sheet, clear of his feet. */
+		{
+			float nd = 1.0f;
+
+			if (sun.valid && s->plane)
+			{
+				nd = DotProduct(s->plane->normal, sun.tosun);
+
+				if (s->flags & SURF_PLANEBACK)
+				{
+					nd = -nd;
+				}
+			}
+
+			if (nd <= 0.0f)
+			{
+				goto lamp_only;
+			}
+		}
+
+		for (p = s->polys; p; p = p->next)
+		{
+			int k;
+
+			if (p->numverts < 3)
+			{
+				continue;
+			}
+
+			if (sn + (p->numverts - 2) * 9 > scap)
+			{
+				float *v2;
+
+				scap = (scap ? scap * 2 : 65536) + (p->numverts - 2) * 9;
+				v2 = realloc(sv, scap * sizeof(float));
+
+				if (!v2)
+				{
+					free(sv);
+					sv = NULL;
+					sn = 0;
+					scap = 0;
+					break;
+				}
+
+				sv = v2;
+			}
+
+			if (!sv)
+			{
+				break;
+			}
+
+			for (k = 1; k + 1 < p->numverts; k++)
+			{
+				memcpy(sv + sn, p->vertices[0].pos, 3 * sizeof(float));
+				memcpy(sv + sn + 3, p->vertices[k].pos, 3 * sizeof(float));
+				memcpy(sv + sn + 6, p->vertices[k + 1].pos, 3 * sizeof(float));
+				sn += 9;
+			}
+		}
+
+lamp_only:
 		for (p = s->polys; p; p = p->next)
 		{
 			int k;
@@ -1020,6 +1151,7 @@ BuildStatic(void)
 				if (!v2)
 				{
 					free(v);
+					free(sv);
 					C.numstatic = 0;
 					return;
 				}
@@ -1067,10 +1199,22 @@ BuildStatic(void)
 	GL3_BindVAO(0);
 	free(v);
 
+	if (sn && sv)
+	{
+		GL3_BindVAO(C.vao);
+		GL3_BindVBO(C.sunvbo);
+		glBufferData(GL_ARRAY_BUFFER, sn * sizeof(float), sv, GL_STATIC_DRAW);
+		qglVertexAttribPointer(GL3_ATTRIB_POSITION, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), 0);
+		GL3_BindVAO(0);
+	}
+
+	free(sv);
 	C.numstatic = n / 3;
+	C.numsun = sn / 3;
 	C.built = w;
 	buildgen++; /* the cached static layers are stale */
-	R_Printf(PRINT_DEVELOPER, "CSM: %d static caster triangles\n", C.numstatic / 3);
+	R_Printf(PRINT_DEVELOPER, "CSM: %d static caster triangles, %d facing the sun\n",
+		C.numstatic / 3, C.numsun / 3);
 }
 
 /* ------------------------------------------------------------------
@@ -1140,6 +1284,7 @@ OrthoForCascade(int c, float dnear, float dfar, const vec3_t X, const vec3_t Y, 
 
 	C.u.split[c] = dfar;
 	C.u.texel[c] = texel;
+	C.u.range[c] = zmax - zmin;
 	/* r_om_csm_bias is per 1000 world units: 0.0015 = 1.5 units */
 	C.u.bias[c] = Q_max(r_om_csm_bias->value, 0.0f) * 1000.0f / (zmax - zmin) * 0.5f;
 }
@@ -1294,7 +1439,9 @@ GL3_CSM_Frame(void)
 		float uni = dnear + (maxd - dnear) * f, lg = dnear * powf(maxd / dnear, f);
 		float d = uni + (lg - uni) * lambda;
 
-		OrthoForCascade(c, (c == 0) ? 0.0f : prev, d, X, Y, Z, zworld);
+		/* overlap the maps by 15% so omCsmSunVis can blend across the split. The selection distance stays d: OrthoForCascade records the built far, and the blend band is that same 15%. */
+		OrthoForCascade(c, (c == 0) ? 0.0f : prev * 0.85f, (c + 1 == ncasc) ? d : d * 1.15f, X, Y, Z, zworld);
+		C.u.split[c] = d;
 		prev = d;
 	}
 
@@ -1375,7 +1522,14 @@ GL3_CSM_Frame(void)
 		glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, C.tex, 0, c);
 		glClearBufferfv(GL_DEPTH, 0, &one);
 
-		if (C.numstatic)
+		if (C.numsun)
+		{
+			GL3_BindVAO(C.vao);
+			GL3_BindVBO(C.sunvbo);
+			qglVertexAttribPointer(GL3_ATTRIB_POSITION, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), 0);
+			glDrawArrays(GL_TRIANGLES, 0, C.numsun);
+		}
+		else if (C.numstatic)
 		{
 			GL3_BindVAO(C.vao);
 			GL3_BindVBO(C.vbo);

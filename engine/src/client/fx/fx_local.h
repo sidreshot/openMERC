@@ -61,6 +61,7 @@ extern cvar_t *fx_graphic, *fx_sound, *fx_collide, *fx_trail, *fx_trace;
 extern cvar_t *sc_framerate;
 
 extern float fx_now;          /* the effects clock, seconds */
+extern float fx_clock_dt;     /* how far this step actually moves fx time */
 
 float FX_flrand(float min, float max);
 int FX_irand(int min, int max);
@@ -215,6 +216,7 @@ typedef struct fx_part_s
 	float arate;                  /* styles 0/1: per second; styles 2/3: peak */
 	float a0;
 	int astyle, cstyle;
+	qboolean clocked;             /* move and fade with fx time, not the full sim step */
 	byte rgb[3];
 
 	int fx, prim;                 /* owning emitter, -1 */
@@ -267,6 +269,8 @@ typedef struct
 	float arate;
 	qboolean flat;                /* oriented to (0, 0, 1) */
 	const float *normal;          /* oriented to this normal */
+	qboolean volume;              /* E6: a lit ball (SOF_AQ_VOLUME), not a flat lit card */
+	qboolean novolume;            /* stay a flat card when the global volume switch is on */
 } fx_puff_t;
 
 void FX_PuffInit(fx_puff_t *pf);
@@ -322,6 +326,10 @@ typedef struct
 	float spawn;
 	void *inst;                   /* model record */
 	void *ginst;                  /* client instance, created when first drawn */
+	/* E6: material colour and light. Zero and false is the original shard. */
+	byte tint[3];
+	qboolean lit;
+	qboolean glass;
 } fx_debris_t;
 
 void FX_ClearDebris(void);
@@ -330,6 +338,7 @@ fx_debris_t *FX_AddDebris(int model, const vec3_t org, const vec3_t angles, cons
 		const vec3_t avel, float gravity, int cclass);
 void FX_RunDebris(float dt);
 qboolean FX_DebrisSlotAlive(int slot);
+const fx_debris_t *FX_DebrisAt(int slot);
 void FX_SubmitDebris(void);
 void FX_TraceDebris(void);
 int FX_DebrisParts(int model);
@@ -348,6 +357,7 @@ void CL_SoF_ClearLights(void);
 /* ---- temp entities, impacts, events (fx_tent.c, fx_impact.c) ------------- */
 
 void FX_ClearTempState(void);
+qboolean FX_ImpactLook(void); /* r_om_fximpact: volume dust, lit chunks, reflective shards */
 void FX_Impact(fx_impact_t *im, const vec3_t dir, int power);
 void FX_MarkAndSound(fx_impact_t *im, float volume_override);
 void FX_MaterialEffect(const fx_impact_t *im, const vec3_t dir, int power);
@@ -440,6 +450,7 @@ float FX_ImpactVolume(float power);
 float FX_FootVolume(float volume, float dist);
 void FX_SelfTest_f(void);
 void FX_MeatDemo_f(void);
+void FX_Hit_f(void); /* om_fxhit: the same TE 6 kind-3 hit, in front of the view */
 void FX_InterimDraw(void);
 void FXG_AddDebrisEntity(fx_debris_t *d);
 void FXG_AddParticleEntity(fx_part_t *p);

@@ -388,9 +388,17 @@ FX_Puff(const vec3_t org, const fx_puff_t *pf)
 		flags |= AQ_DARKEN;
 	}
 
-	if (pf->lit)
+	if (pf->volume)
+	{
+		flags |= AQ_VOLUME; /* not AQ_LIT: a lit card is excluded from the volume fan */
+	}
+	else if (pf->lit)
 	{
 		flags |= AQ_LIT;
+	}
+	else if (pf->novolume)
+	{
+		flags |= AQ_NOVOLUME; /* a chip or a wisp, not the cotton ball */
 	}
 
 	if (pf->flat)
@@ -761,30 +769,34 @@ FX_Trails(fx_part_t *p, qboolean particles)
 static void
 FX_RunBillboard(fx_part_t *p, float dt)
 {
+	/* Above 60 fps the sim still steps a full 1/60 s and then clamps the clock.
+	   A clocked card uses only the slice the clock keeps, so its life is real time. */
+	float step = p->clocked ? fx_clock_dt : dt;
+
 	if (p->vel[0] || p->vel[1] || p->vel[2])
 	{
 		if (p->attached)
 		{
-			VectorMA(p->local, dt, p->vel, p->local);
+			VectorMA(p->local, step, p->vel, p->local);
 		}
 		else if (p->physics)
 		{
-			if (FX_CollideMove(p, p->pos, p->vel, dt, (p->pflags & FXF_REMOVE_ON_HIT) != 0) == 2)
+			if (FX_CollideMove(p, p->pos, p->vel, step, (p->pflags & FXF_REMOVE_ON_HIT) != 0) == 2)
 			{
 				return;
 			}
 		}
 		else
 		{
-			VectorMA(p->pos, dt, p->vel, p->pos);
+			VectorMA(p->pos, step, p->vel, p->pos);
 		}
 	}
 
-	FX_Accelerate(p, p->vel, p->accel, dt, p->decel);
+	FX_Accelerate(p, p->vel, p->accel, step, p->decel);
 
 	if (p->avel)
 	{
-		p->angle += dt * p->avel;
+		p->angle += step * p->avel;
 		p->angle = fmodf(p->angle, FX_TWO_PI);
 
 		if (p->angle < 0)
@@ -793,8 +805,8 @@ FX_RunBillboard(fx_part_t *p, float dt)
 		}
 	}
 
-	p->d1 += dt * p->r1;
-	p->d2 += dt * p->r2;
+	p->d1 += step * p->r1;
+	p->d2 += step * p->r2;
 
 	if ((p->d1 < 0) || (p->d2 < 0))
 	{
@@ -811,7 +823,32 @@ FX_RunBillboard(fx_part_t *p, float dt)
 		p->die = fx_now;
 	}
 
-	FX_AlphaColour(p, dt);
+	if (p->clocked)
+	{
+		float life = p->die - p->spawn;
+		float age = fx_now + step - p->spawn;
+		float left;
+
+		if (life < 0.001f)
+		{
+			life = 0.001f;
+		}
+
+		left = 1.0f - age / life;
+
+		if (left < 0.0f)
+		{
+			left = 0.0f;
+		}
+
+		/* Recomputed from age. Adding step * arate into an int drops the
+		   fraction every frame and finishes the fade early. */
+		p->alpha = (int)(p->a0 * left + 0.5f);
+	}
+	else
+	{
+		FX_AlphaColour(p, dt);
+	}
 
 	if (p->pflags & FXF_FLICKER)
 	{

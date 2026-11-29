@@ -125,7 +125,7 @@ FXG_MaterialGroup(int model)
 }
 
 static void
-FXG_AddInstanceEntity(void *ginst, const vec3_t org, const vec3_t angles)
+FXG_AddInstanceEntity(void *ginst, const vec3_t org, const vec3_t angles, const fx_debris_t *d)
 {
 	entity_t ent;
 	int frame = FXGM_Frame(ginst);
@@ -143,6 +143,23 @@ FXG_AddInstanceEntity(void *ginst, const vec3_t org, const vec3_t angles)
 	ent.oldframe = frame;
 	ent.alpha = 1.0f;
 	ent.flags = SOF_RF_GHOUL | SOF_RF_AMBIENTONLY;
+
+	/* level light is already sampled; dropping ambient-only lets a nearby dynamic
+	   light in (ghl_light_method >= 2). The tint is the material colour. */
+	if (d && d->lit)
+	{
+		ent.flags &= ~SOF_RF_AMBIENTONLY;
+		ent.flags |= SOF_RF_OMTINT;
+		ent.om_tint[0] = d->tint[0] / 255.0f;
+		ent.om_tint[1] = d->tint[1] / 255.0f;
+		ent.om_tint[2] = d->tint[2] / 255.0f;
+	}
+
+	if (d && d->glass)
+	{
+		ent.flags |= SOF_RF_OMGLASS;
+	}
+
 	V_AddEntity(&ent);
 }
 
@@ -391,7 +408,7 @@ FXG_AddDebrisEntity(fx_debris_t *d)
 	}
 
 	FXGM_SetScaleAlpha(d->ginst, d->scale ? d->scale : 1.0f, -1);
-	FXG_AddInstanceEntity(d->ginst, d->pos, d->angles);
+	FXG_AddInstanceEntity(d->ginst, d->pos, d->angles, d);
 }
 
 /* Ghoul-model particles (types 3, 4 of an effect) */
@@ -420,5 +437,5 @@ FXG_AddParticleEntity(fx_part_t *p)
 	}
 
 	FXGM_SetScaleAlpha(p->ginst, p->gscale, p->arate ? p->alpha / 255.0f : -1);
-	FXG_AddInstanceEntity(p->ginst, p->pos, p->gangles);
+	FXG_AddInstanceEntity(p->ginst, p->pos, p->gangles, NULL);
 }

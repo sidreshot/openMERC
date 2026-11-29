@@ -136,11 +136,25 @@ static struct
 	GLenum bsrc, bdst;
 	float bloomsource, entityglow;
 	GLint u_emis;
+	GLint u_fxlight; /* B2 r_om_fxradiance */
 
 	/* GFX-modern sun shadows (gl3_csm.c): the depth mask as set, whether the entity casts and whether its
 	   ground shadow gives way to the sun shadow */
 	qboolean depthmask, csmcapture, csmrepl;
+	float drn, drf; /* last glDepthRange; a short span is the view-weapon depth hack */
+	/* ground blob: Ghoul's Shadow() is the only caller of PolygonOffset(-3, -3) */
+	qboolean blob;
+	/* bindings from before the shadow section, put back when it ends */
+	qboolean shadowing;
+	GLuint sh_prog, sh_vao, sh_vbo, sh_tex;
+	GLenum sh_tmu;
+	GLint sh_arr8; /* sun shadow array on texture unit 8, across the shadow section */
+	/* the ground decal. Its draw must not write the lit mesh program's uniforms */
+	GLuint blobprog;
+	GLint b_tex, b_invpv, b_repl, b_beamn, b_beam;
 	GLint u_invpv, u_csmrepl, u_beamn, u_beam, u_ppl, u_pplL, u_pplM, u_pbrk, u_weap, u_sunk, u_lsk, u_sssk;
+	GLint u_shard; /* E6: omShard, a flying glass shard */
+	int shard;
 
 	/* GFX-modern light beams (gl3_post.c): whether the entity being drawn casts a shadow into beams */
 	qboolean casts;
@@ -841,6 +855,7 @@ static const char *emu_fs =
 	"uniform vec4 fogcolor;\n"
 	"uniform int omRFOn;\n"   /* E19 r_om_fogpix: 1 the regions' fog per pixel, 2 the same for an additive pass (fades) */
 	"uniform vec4 omEmis;\n"   /* GFX-modern: (x, y, z, mode) as in the effect shader */
+	"uniform vec4 omFxLight;\n" /* B2: y gamma, z capture this draw, w copy colour into the light target */
 	"in vec4 vColor;\n"
 	"in vec2 vTex;\n"
 	"in float vFog;\n"
@@ -861,6 +876,7 @@ static const char *emu_fs =
 	"uniform vec4 omSoftAddV;\n"   /* 1 / scene target size */
 	"uniform sampler2D omSoftAddDepth;\n"
 	"uniform int omPPL;\n"
+	"uniform float omShard;\n" /* E6: a glass shard, dielectric reflection, not a window pane */
 	"uniform float omPbrK;\n"
 	"uniform int omWeap;\n"   /* 1: a weapon's gleam, 2: the colour laid over its spec map */
 	/* r_om_sss: light scattered through skin (strength) */
@@ -1014,6 +1030,14 @@ static const char *emu_fs =
 	"		F0 = vec3(0.04);\n"
 	"		omMetal = 0.0;\n"
 	"	}\n"
+	/* a shard is a dielectric chip: the same 4% head-on Fresnel as the window glass, sharp enough to catch the room */
+	"	if (omShard > 0.5)\n"
+	"	{\n"
+	"		rough = 0.2;\n"
+	"		a = rough * rough;\n"
+	"		F0 = vec3(0.04);\n"
+	"		omMetal = 0.0;\n"
+	"	}\n"
 	"	vec3 omCap = (omWeap == 1) ? vec3(1.15) : vec3(3.0);\n"
 	"	float nv = max(dot(n, v), 1e-3);\n"
 	"	vec3 amb = ma.rgb * omM[5].rgb;\n"
@@ -1057,7 +1081,7 @@ static const char *emu_fs =
 	"		float nl = max(dot(n, L), 0.0);\n"
 	"		vec3 Lc = att * spot * lsv * omL[i * 6 + 2].rgb;\n"
 	"		c += att * spot * omL[i * 6 + 1].rgb * ma.rgb + nl * Lc * md.rgb;\n"
-	/* r_om_sss: the light that wraps past the terminator through skin (applied where the texture is skin, main) */
+	/* r_om_sss: the light that wraps past the terminator through skin, minus the diffuse already applied */
 	"		omScatter += Lc * md.rgb * max((dot(n, L) + 0.5) / 1.5 - nl, 0.0);\n"
 	"		if (nl > 0.0)\n"
 	"		{\n"
@@ -1075,8 +1099,7 @@ static const char *emu_fs =
 	"		vec4 wq = omInvPV * vPos;\n"
 	"		vec3 wp = wq.xyz / wq.w, nw = omE2W * n;\n"
 	"		float fade;\n"
-	"		int cc = omCsmCascade(wp, fade);\n"
-	"		float vis = (cc < 0) ? 0.0 : omCsmStatic(cc, wp, nw) * fade;\n"
+	"		float vis = omCsmSunVis(wp, nw, fade);\n"
 	"		if (vis > 0.0)\n"
 	"		{\n"
 	"			float sk = omCsmAmb.w * omSunK * vis;\n"
@@ -1118,6 +1141,8 @@ static const char *emu_fs =
 	"		envk = 0.0;\n"
 	"		speck = 0.0;\n"
 	"	}\n"
+	"	if (omShard > 0.5)\n"
+	"		envk = 0.9;\n"
 	"	sp += env * Fe * envk;\n"
 	"	omSpec = sp * omPbrK * speck;\n"
 	"	if (omWeap != 0)\n"
@@ -1190,6 +1215,13 @@ static const char *emu_fs =
 	   the others is white like a dielectric's */
 	"	if (omPPL == 2 && (texenv == 0 || texenv == 1))\n"
 	"		c.rgb += omSpec * ((texenv == 1 && omMetal > 0.5) ? texture(tex, vTex).rgb * ((omWeap == 1) ? 1.0 : 1.6) : vec3(1.0));\n"
+	/* without the PBR path the shard still catches a pale Fresnel, the same curve as the glass panes */
+	"	if (omShard > 0.5 && omPPL != 2)\n"
+	"	{\n"
+	"		vec3 sn = dot(vEN, vEN) > 1e-12 ? normalize(vEN) : vec3(0.0, 0.0, 1.0);\n"
+	"		float snv = max(dot(sn, -normalize(vEP)), 0.0);\n"
+	"		c.rgb += vec3(0.85, 0.92, 1.0) * (0.04 + 0.96 * pow(1.0 - snv, 5.0));\n"
+	"	}\n"
 	/* GFX-modern r_om_sss: skin - a warm texel (red over green over blue, not grey, not white) - takes the wrapped
 	   light with the red of blood under it: the terminator on a face turns soft and warm instead of a hard grey line
 	   (the cheap pre-integrated look of console-era skin) */
@@ -1243,9 +1275,24 @@ static const char *emu_fs =
 	"		}\n"
 	"		c *= k;\n"
 	"	}\n"
-	"	outColor = c;\n"
-	"	if (omEmis.w > 1.5) outEmissive = vec4(omEmis.xyz, c.a);\n"
-	"	else if (omEmis.w > 0.5) outEmissive = vec4(omPre * omEmis.x, c.a);\n"
+	/* B2: a captured light is the visible colour (fog and the soft edge included), linear, and the scene
+	   gets black so the composite is the only add. Otherwise the bloom stays on omPre, as before. */
+	"	if (omFxLight.z > 0.5)\n"
+	"	{\n"
+	"		vec3 omLin = pow(max(c.rgb, vec3(0.0)), vec3(max(omFxLight.y, 0.001)));\n"
+	"		outFxLight = vec4(omLin, 1.0);\n"
+	"		if (omEmis.w > 1.5) outEmissive = vec4(omEmis.xyz, c.a);\n"
+	"		else if (omEmis.w > 0.5) outEmissive = vec4(omLin * omEmis.x, c.a);\n"
+	"		else outEmissive = vec4(0.0, 0.0, 0.0, c.a);\n"
+	"		outColor = vec4(0.0, 0.0, 0.0, c.a);\n"
+	"	}\n"
+	"	else\n"
+	"	{\n"
+	"		outColor = c;\n"
+	"		if (omEmis.w > 1.5) outEmissive = vec4(omEmis.xyz, c.a);\n"
+	"		else if (omEmis.w > 0.5) outEmissive = vec4(omPre * omEmis.x, c.a);\n"
+	"		if (omFxLight.w > 0.5) outFxLight = vec4(c.rgb, c.a);\n"
+	"	}\n"
 	"}\n";
 
 /* the per-primitive uniforms of E.prog are sent only when they change: every glBegin/glEnd primitive of a Ghoul
@@ -1454,6 +1501,7 @@ CreateObjects(void)
 	E.u_fog = glGetUniformLocation(E.prog, "fogon");
 	E.u_fogcolor = glGetUniformLocation(E.prog, "fogcolor");
 	E.u_emis = glGetUniformLocation(E.prog, "omEmis");
+	E.u_fxlight = glGetUniformLocation(E.prog, "omFxLight");
 	E.u_invpv = glGetUniformLocation(E.prog, "omInvPV");
 	E.u_rf = glGetUniformLocation(E.prog, "omRFOn");
 	{
@@ -1467,6 +1515,7 @@ CreateObjects(void)
 	}
 	E.u_csmrepl = glGetUniformLocation(E.prog, "omCsmRepl");
 	E.u_ppl = glGetUniformLocation(E.prog, "omPPL");
+	E.u_shard = glGetUniformLocation(E.prog, "omShard");
 	E.u_pbrk = glGetUniformLocation(E.prog, "omPbrK");
 	E.u_weap = glGetUniformLocation(E.prog, "omWeap");
 	E.u_sssk = glGetUniformLocation(E.prog, "omSssK");
@@ -2393,6 +2442,311 @@ static GLuint emuringvbo;
 static int emuringgen;
 static GLsizeiptr emuringoff;
 
+/* The ground blob is a darkening quad on the floor, drawn after the mesh. Ghoul pulls it
+   toward the camera with glPolygonOffset(-3, -3). The factor term grows with the quad's
+   screen-space depth slope, so a yaw lets that quad pass the depth test across a body
+   lying on the floor and the sun's cut of the quad crawls over the legs. Bit 0x40 marks
+   every ghoul fragment that is not the blob. The blob draws only where the bit is clear,
+   and with a constant 1-unit bias that still wins a coplanar floor. The scene FBO holds
+   the stencil (GL_DEPTH24_STENCIL8); gl3config.stencil is only the window. Write mask
+   0x80 alone is the view weapon. Shadow() is the only PolygonOffset(-3, -3). */
+static void
+GhoulDecalStencil(int around)
+{
+	static qboolean weaponDraw;
+	GLint incoming = 0;
+	qboolean ground;
+
+	glGetIntegerv(GL_STENCIL_WRITEMASK, &incoming);
+
+	if (around)
+	{
+		weaponDraw = (incoming == 0x80);
+	}
+
+	ground = E.blob || (E.blendon && (E.bsrc == GL_ZERO) && (E.bdst == GL_ONE_MINUS_SRC_ALPHA));
+
+	if (!around)
+	{
+		if (weaponDraw)
+		{
+			glEnable(GL_STENCIL_TEST);
+			glStencilMask(0x80);
+			glStencilFunc(GL_ALWAYS, 0x80, 0x80);
+			glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+		}
+		else
+		{
+			glDisable(GL_STENCIL_TEST);
+			glStencilMask(0xff);
+			glStencilFunc(GL_ALWAYS, 0, 0xff);
+			glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+		}
+
+		return;
+	}
+
+	glEnable(GL_STENCIL_TEST);
+
+	if (ground)
+	{
+		/* The mesh wrote bit 0x40. The ground quad is a decal on the floor: it draws
+		   only where that bit is clear, so a yaw cannot slide it up a body that is
+		   already in the depth buffer. */
+		glEnable(GL_STENCIL_TEST);
+		glStencilMask(0x00);
+		glStencilFuncSeparate(GL_FRONT_AND_BACK, GL_EQUAL, 0, 0x40);
+		glStencilOpSeparate(GL_FRONT_AND_BACK, GL_KEEP, GL_KEEP, GL_KEEP);
+	}
+	else if (weaponDraw)
+	{
+		glStencilMask(0xc0);
+		glStencilFuncSeparate(GL_FRONT_AND_BACK, GL_ALWAYS, 0xc0, 0xc0);
+		glStencilOpSeparate(GL_FRONT_AND_BACK, GL_KEEP, GL_KEEP, GL_REPLACE);
+	}
+	else
+	{
+		glStencilMask(0x40);
+		glStencilFuncSeparate(GL_FRONT_AND_BACK, GL_ALWAYS, 0x40, 0x40);
+		glStencilOpSeparate(GL_FRONT_AND_BACK, GL_KEEP, GL_KEEP, GL_REPLACE);
+	}
+}
+
+/* The ground quad is a decal on its own program, so it cannot leave lighting-off
+   uniforms on the lit mesh (that sun band slid across the next model's legs). A
+   slope-scaled polygon offset still lets the quad pass the depth test up a body as
+   the camera yaws. GhoulDecalStencil rejects every fragment the mesh marked, and a
+   constant clip bias (not the slope term) wins a coplanar floor. Early-Z ignores
+   polygon offset once the stencil test is on. */
+static const char *blob_vs =
+	"in vec4 position;\n"
+	"in vec4 vertColor;\n"
+	"in vec2 texCoord;\n"
+	"out vec4 vColor;\n"
+	"out vec2 vTex;\n"
+	"out vec4 vPos;\n"
+	"void main()\n"
+	"{\n"
+	"	gl_Position = position;\n"
+	"	gl_Position.z -= 0.001 * gl_Position.w;\n"
+	"	vColor = vertColor;\n"
+	"	vTex = texCoord;\n"
+	"	vPos = position;\n"
+	"}\n";
+
+static const char *blob_fs =
+	"uniform sampler2D tex;\n"
+	"uniform mat4 omInvPV;\n"
+	"uniform int omCsmRepl;\n"
+	"uniform int omBeamN;\n"
+	"uniform vec4 omBeam[16];\n"
+	"in vec4 vColor;\n"
+	"in vec2 vTex;\n"
+	"in vec4 vPos;\n"
+	"out vec4 outColor;\n"
+	"float omBeamKeep(vec3 wp)\n"
+	"{\n"
+	"	float pool = 0.0;\n"
+	"	for (int i = 0; i < 4; i++)\n"
+	"	{\n"
+	"		if (i >= omBeamN) break;\n"
+	"		vec3 q = wp - omBeam[i * 4].xyz;\n"
+	"		vec3 ax = omBeam[i * 4 + 1].xyz;\n"
+	"		float h = dot(q, ax), hn = h / omBeam[i * 4].w;\n"
+	"		if (hn < omBeam[i * 4 + 3].x || hn > 1.3) continue;\n"
+	"		float R = max(mix(omBeam[i * 4 + 1].w, omBeam[i * 4 + 2].w, hn), 0.5);\n"
+	"		pool = max(pool, (1.0 - smoothstep(0.6, 1.0, length(q - h * ax) / R)) * smoothstep(omBeam[i * 4 + 3].x, omBeam[i * 4 + 3].x + 0.1, hn));\n"
+	"	}\n"
+	"	return 1.0 - 0.85 * pool;\n"
+	"}\n"
+	"void main()\n"
+	"{\n"
+	"	float a = texture(tex, vTex).r * vColor.a;\n"
+	"	if (omCsmRepl != 0 || omBeamN > 0)\n"
+	"	{\n"
+	"		vec4 w = omInvPV * vPos;\n"
+	"		vec3 wp = w.xyz / w.w;\n"
+	"		if (omCsmRepl != 0) a *= omCsmGhoulShadowKeep(wp);\n"
+	"		if (omBeamN > 0) a *= omBeamKeep(wp);\n"
+	"	}\n"
+	"	if (a <= 0.0) discard;\n"
+	"	/* Multiply blend ignores RGB. Black, so a leaked replace or lerp cannot lighten. */\n"
+	"	outColor = vec4(0.0, 0.0, 0.0, a);\n"
+	"}\n";
+
+static qboolean
+BlobProgram(void)
+{
+	GLuint vs, fs;
+	GLint ok = 0;
+	char *src;
+	const char *csm;
+	size_t n;
+
+	if (E.blobprog)
+	{
+		return true;
+	}
+
+	csm = GL3_CSM_Glsl();
+	n = strlen(csm) + strlen(blob_fs) + 1;
+	src = malloc(n);
+
+	if (!src)
+	{
+		return false;
+	}
+
+	memcpy(src, csm, strlen(csm));
+	memcpy(src + strlen(csm), blob_fs, strlen(blob_fs) + 1);
+	vs = Compile(GL_VERTEX_SHADER, blob_vs);
+	fs = Compile(GL_FRAGMENT_SHADER, src);
+	free(src);
+
+	if (!vs || !fs)
+	{
+		if (vs)
+		{
+			glDeleteShader(vs);
+		}
+
+		if (fs)
+		{
+			glDeleteShader(fs);
+		}
+
+		return false;
+	}
+
+	E.blobprog = glCreateProgram();
+	glAttachShader(E.blobprog, vs);
+	glAttachShader(E.blobprog, fs);
+	glBindAttribLocation(E.blobprog, GL3_ATTRIB_POSITION, "position");
+	glBindAttribLocation(E.blobprog, GL3_ATTRIB_TEXCOORD, "texCoord");
+	glBindAttribLocation(E.blobprog, GL3_ATTRIB_COLOR, "vertColor");
+	GL3_Post_BindOutputs(E.blobprog);
+	glLinkProgram(E.blobprog);
+	glDeleteShader(vs);
+	glDeleteShader(fs);
+	glGetProgramiv(E.blobprog, GL_LINK_STATUS, &ok);
+
+	if (!ok)
+	{
+		char log[2048];
+
+		glGetProgramInfoLog(E.blobprog, sizeof(log), NULL, log);
+		Com_Printf("Ghoul ground shadow: link failed: %s\n", log);
+		glDeleteProgram(E.blobprog);
+		E.blobprog = 0;
+		return false;
+	}
+
+	E.b_tex = glGetUniformLocation(E.blobprog, "tex");
+	E.b_invpv = glGetUniformLocation(E.blobprog, "omInvPV");
+	E.b_repl = glGetUniformLocation(E.blobprog, "omCsmRepl");
+	E.b_beamn = glGetUniformLocation(E.blobprog, "omBeamN");
+	E.b_beam = glGetUniformLocation(E.blobprog, "omBeam");
+	GL3_UseProgram(E.blobprog);
+	GL3_CSM_BindProgram(E.blobprog);
+
+	if (E.b_tex >= 0)
+	{
+		glUniform1i(E.b_tex, 0);
+	}
+
+	{
+		GLint rt = glGetUniformLocation(E.blobprog, "omRFTab");
+
+		if (rt >= 0)
+		{
+			glUniform1i(rt, 17);
+		}
+	}
+
+	return true;
+}
+
+static void
+DrawBlob(GLenum mode, GLint first, int n)
+{
+	int repl, nbeam = 0;
+	const float *pools = NULL;
+
+	if ((n <= 0) || !BlobProgram())
+	{
+		return;
+	}
+
+	/* The view weapon is drawn in a depth range of about 0.3. Its ground quad is then in that
+	   same range and the depth test puts the quad on the weapon. The floor shadow uses the full range. */
+	{
+		float span = E.drf - E.drn;
+
+		if ((span > 0.05f) && (span < 0.45f))
+		{
+			return;
+		}
+	}
+
+	repl = E.csmrepl ? 1 : 0;
+
+	if (E.casts)
+	{
+		nbeam = GL3_Beam_Pools(&pools);
+
+		if (nbeam > 4)
+		{
+			nbeam = 4;
+		}
+	}
+
+	/* raw glUniform on this program only: USame is keyed by location and belongs to the lit program */
+	GL3_UseProgram(E.blobprog);
+	GL3_SelectTMU(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, E.boundtex);
+	gl3state.currenttexture = E.boundtex;
+
+	if (E.b_repl >= 0)
+	{
+		glUniform1i(E.b_repl, repl);
+	}
+
+	if (E.b_beamn >= 0)
+	{
+		glUniform1i(E.b_beamn, nbeam);
+	}
+
+	if ((nbeam > 0) && pools && (E.b_beam >= 0))
+	{
+		glUniform4fv(E.b_beam, nbeam * 4, pools);
+	}
+
+	if ((repl || nbeam) && (E.b_invpv >= 0))
+	{
+		glUniformMatrix4fv(E.b_invpv, 1, GL_FALSE, GL3_CSM_InvPV());
+	}
+
+	/* Shadow() asked for this blend. Set it again on this program so a white source cannot
+	   lerp the scene lighter. Only attachment 0 is the scene colour: the fragment wrapper
+	   would also write the shadow alpha into the emissive, material and fx-light targets. */
+	glEnable(GL_BLEND);
+	glBlendEquation(GL_FUNC_ADD);
+	glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+	glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	glColorMaski(2, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	glColorMaski(3, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	/* Reject the mesh (bit 0x40). The constant clip bias, not PolygonOffset's slope,
+	   is what lands the quad on the floor while this test is enabled. */
+	GhoulDecalStencil(1);
+	++gl3_num3Ddraws;
+	glDrawArrays(mode, first, n);
+	GhoulDecalStencil(0);
+	glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glColorMaski(2, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glColorMaski(3, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+}
+
 static void
 Flush(void)
 {
@@ -2603,7 +2957,7 @@ Flush(void)
 	/* GFX-modern tessellation of the entity being drawn: every pass over its surfaces gets the same curved
 	   triangles (a decal or glass pass drawn over a tessellated body must not z-fight with it), but not the
 	   ground shadow quad nor a painted light cone */
-	if ((mode == GL_TRIANGLES) && (E.tess > 1) &&
+	if ((mode == GL_TRIANGLES) && (E.tess > 1) && !E.blob &&
 		!(E.blendon && (E.bsrc == GL_ZERO) && (E.bdst == GL_ONE_MINUS_SRC_ALPHA)) && !GL3_Beam_IsBeam(E.boundtex))
 	{
 #ifndef YQ2_GL3_GLES3
@@ -2778,6 +3132,13 @@ Flush(void)
 		}
 	}
 
+	/* decal program: do not fall through into the lit mesh's uniform uploads */
+	if (E.blob)
+	{
+		DrawBlob(mode, first, n);
+		return;
+	}
+
 	GL3_SelectTMU(GL_TEXTURE0);
 
 	if (TexEnvIndex())
@@ -2824,6 +3185,23 @@ Flush(void)
 			emis[3] = 2.0f;
 		}
 
+		/* B2: additive lights sum in the linear target. A specular add is not one of them.
+		   Multiplying blends copy their colour so the same blend darkens the stored light. Sent every flush. */
+		{
+			float feed[4];
+			qboolean light, modulate;
+
+			light = !halo && E.blendon && (E.bdst == GL_ONE) &&
+				((E.bsrc == GL_ONE) || (E.bsrc == GL_SRC_ALPHA)) &&
+				(!E.lighting || (glow > 0.0f) || (E.entityglow > 0.0f));
+			modulate = E.blendon && !light && !halo &&
+				((E.bsrc == GL_DST_COLOR) ||
+				 ((E.bsrc == GL_ZERO) &&
+				  ((E.bdst == GL_SRC_COLOR) || (E.bdst == GL_ONE_MINUS_SRC_COLOR))));
+			GL3_FxLight_Feed(feed, light, modulate);
+			U4fv(E.u_fxlight, 1, feed);
+		}
+
 		U4fv(E.u_emis, 1, emis);
 	}
 
@@ -2868,7 +3246,7 @@ Flush(void)
 	/* GFX-modern sun shadows: the ground shadow pass (blend 0, 1 - src alpha, ghoul_draw) gives way to the
 	   sun shadow where the ground is in the sun; opaque depth-writing triangles are casters */
 	{
-		qboolean ground = E.blendon && (E.bsrc == GL_ZERO) && (E.bdst == GL_ONE_MINUS_SRC_ALPHA);
+		qboolean ground = E.blob || (E.blendon && (E.bsrc == GL_ZERO) && (E.bdst == GL_ONE_MINUS_SRC_ALPHA));
 		int repl = (E.csmrepl && ground) ? 1 : 0, nbeam = 0;
 
 		/* light beams: inside a lamp's pool the lamp's shadow of the character replaces this one */
@@ -2913,7 +3291,7 @@ Flush(void)
 			r_om_pbr_models = ri.Cvar_Get("r_om_pbr_models", "1", CVAR_ARCHIVE);
 		}
 
-		ppl = (E.lighting && E.ppl) ? ((r_om_pbr_models->value > 0) ? 2 : 1) : 0;
+		ppl = (E.lighting && E.ppl && !E.blob) ? ((r_om_pbr_models->value > 0) ? 2 : 1) : 0;
 		glUniform1f(E.u_pbrk, Q_clamp(r_om_pbr_models->value, 0.0f, 4.0f));
 		{
 			static cvar_t *r_om_sss;
@@ -2948,6 +3326,7 @@ Flush(void)
 		}
 
 		U1i(E.u_ppl, ppl);
+		glUniform1f(E.u_shard, E.shard ? 1.0f : 0.0f);
 		/* 1: the gleam of a weapon texture. 2: its colour, added on top of the spec map. */
 		{
 			int weap = 0;
@@ -3035,13 +3414,21 @@ Flush(void)
 #ifndef YQ2_GL3_GLES3
 	if (halo)
 	{
-		/* the bloom source only: not the scene colour, not the material of the reflections */
+		/* the bloom source only: not the scene colour, not the material, not the linear light */
 		glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
 		glColorMaski(2, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+		if (GL3_FxLight_Attached())
+		{
+			glColorMaski(3, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+		}
 		++gl3_num3Ddraws;
 		glDrawArrays(mode, first, n);
 		glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-		GL3_Post_MaterialWrites(true);
+		if (GL3_FxLight_Attached())
+		{
+			glColorMaski(3, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		}
+		GL3_Post_MaterialWrites(true); /* restores mask 2 */
 		return;
 	}
 #endif
@@ -3074,8 +3461,10 @@ Flush(void)
 #ifndef YQ2_GL3_GLES3
 			glEnable(GL_SAMPLE_ALPHA_TO_ONE); /* not in GLES */
 #endif
+			GhoulDecalStencil(1);
 			++gl3_num3Ddraws;
 			glDrawArrays(mode, first, n);
+			GhoulDecalStencil(0);
 			glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
 #ifndef YQ2_GL3_GLES3
 			glDisable(GL_SAMPLE_ALPHA_TO_ONE);
@@ -3084,8 +3473,10 @@ Flush(void)
 		}
 	}
 
+	GhoulDecalStencil(1);
 	++gl3_num3Ddraws;
 	glDrawArrays(mode, first, n);
+	GhoulDecalStencil(0);
 }
 
 /* ------------------------------------------------------------------
@@ -3177,12 +3568,24 @@ Emu_Enable(GLenum cap)
 	}
 }
 
+static void ShadowRestore(void);
+
 static void GHLAPI
 Emu_Disable(GLenum cap)
 {
 	if (cap == GL_BLEND)
 	{
 		E.blendon = false;
+	}
+
+	if (cap == GL_POLYGON_OFFSET_FILL)
+	{
+		E.blob = false;
+
+		if (E.shadowing)
+		{
+			ShadowRestore();
+		}
 	}
 
 	if (!EmulatedCap(cap, false, true, NULL))
@@ -3259,9 +3662,65 @@ Emu_BindTexture(GLenum target, GLuint texture)
 	gl3state.currenttexture = texture;
 }
 
+/* Shadow() is the only BlendFunc(ZERO, ONE_MINUS_SRC_ALPHA). Its draws rebind the
+   program, the vertex array and texture unit 0 to the 64x64 mask. Put the caller's
+   bindings back when the section ends, or the next lit mesh samples that mask. */
+static void
+ShadowSave(void)
+{
+	if (E.shadowing)
+	{
+		return;
+	}
+
+	E.sh_prog = gl3state.currentShaderProgram;
+	E.sh_vao = gl3state.currentVAO;
+	E.sh_vbo = gl3state.currentVBO;
+	E.sh_tex = gl3state.currenttexture;
+	E.sh_tmu = gl3state.currenttmu ? gl3state.currenttmu : GL_TEXTURE0;
+	GL3_SelectTMU(GL_TEXTURE8);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &E.sh_arr8);
+	GL3_SelectTMU(E.sh_tmu);
+	E.shadowing = true;
+}
+
+static void
+ShadowRestore(void)
+{
+	if (!E.shadowing)
+	{
+		return;
+	}
+
+	E.shadowing = false;
+	E.blob = false;
+	GL3_UseProgram(E.sh_prog);
+	GL3_BindVAO(E.sh_vao);
+	GL3_BindVBO(E.sh_vbo);
+	GL3_SelectTMU(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, E.sh_tex);
+	gl3state.currenttexture = E.sh_tex;
+	GL3_SelectTMU(GL_TEXTURE8);
+	glBindTexture(GL_TEXTURE_2D_ARRAY, (GLuint)E.sh_arr8);
+	GL3_SelectTMU(E.sh_tmu);
+	glPolygonOffset(0.0f, 0.0f);
+	glDepthMask(GL_TRUE);
+	E.depthmask = true;
+	glDisable(GL_BLEND);
+	E.blendon = false;
+	glEnable(GL_CULL_FACE);
+	glDisable(GL_POLYGON_OFFSET_FILL);
+}
+
 static void GHLAPI
 Emu_BlendFunc(GLenum s, GLenum d)
 {
+	/* Ghoul's ground shadow. Snapshot before the quad rebinds anything. */
+	if ((s == GL_ZERO) && (d == GL_ONE_MINUS_SRC_ALPHA))
+	{
+		ShadowSave();
+	}
+
 	E.bsrc = s;
 	E.bdst = d;
 	glBlendFunc(s, d);
@@ -3305,6 +3764,12 @@ static void GHLAPI
 Emu_DepthMask(GLboolean flag)
 {
 	E.depthmask = (flag != 0);
+
+	if (flag)
+	{
+		E.blob = false;
+	}
+
 	glDepthMask(flag);
 }
 
@@ -3576,6 +4041,10 @@ Emu_PixelStorei(GLenum pname, GLint param)
 static void GHLAPI
 Emu_PolygonOffset(GLfloat factor, GLfloat units)
 {
+	/* Shadow() in ghoul_draw.cpp. Every other offset in that file is ±0.1. */
+	E.blob = (factor == -3.0f) && (units == -3.0f);
+	/* Shadow() asks for (-3, -3). A rewrite to (0, -1) lost the depth test against the floor,
+	   so the decal never landed. The stencil test keeps that same decal off the body. */
 	glPolygonOffset(factor, units);
 }
 
@@ -3714,6 +4183,16 @@ Emu_TexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, 
 	int channels, swz;
 
 	(void)border;
+
+	/* upload to the name Ghoul bound, on unit 0. A stale active unit would resize whatever
+	   texture was left there (the sun's map is a 2D array on another unit; a 2D upload still
+	   replaces the 2D binding of the active unit). */
+	if ((target == GL_TEXTURE_2D) && E.boundtex)
+	{
+		GL3_SelectTMU(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, E.boundtex);
+		gl3state.currenttexture = E.boundtex;
+	}
 
 	/* the size of every level-0 image, for GL3_Ghoul_TexSize (GLES cannot ask the texture) */
 	if ((target == GL_TEXTURE_2D) && (level == 0))
@@ -4291,6 +4770,8 @@ Emu_PolygonMode(GLenum face, GLenum mode)
 static void GHLAPI
 Emu_DepthRange(GLdouble n, GLdouble f)
 {
+	E.drn = (float)n;
+	E.drf = (float)f;
 	glDepthRange(n, f);
 }
 
@@ -4471,6 +4952,13 @@ GL3_GhoulEmu_Table(void)
 	return emutable;
 }
 
+/* E6: the next Ghoul draw is a glass shard (dielectric reflection) or an ordinary mesh */
+void
+GL3_GhoulEmu_Shard(int on)
+{
+	E.shard = on ? 1 : 0;
+}
+
 /* around a Ghoul draw: the renderer's pending batches go out first */
 void
 GL3_GhoulEmu_Begin(void)
@@ -4483,6 +4971,7 @@ GL3_GhoulEmu_Begin(void)
 	{
 		E.prog = E.vao = E.vbo = 0;
 		E.tessvao = E.tbo = E.tbotex = 0;
+		E.blobprog = 0;
 	}
 
 	GL3_SoF2D_Flush();
@@ -4509,6 +4998,12 @@ GL3_GhoulEmu_Begin(void)
 	}
 	E.csmcapture = E.csmrepl = false;
 	E.casts = false;
+	E.blob = false;
+
+	if (E.shadowing)
+	{
+		ShadowRestore();
+	}
 }
 
 /* GFX-modern: whether the entity being drawn casts a sun shadow and lets its ground shadow give way to it */
@@ -4629,6 +5124,12 @@ GL3_GhoulEmu_Shutdown(void)
 	if (E.prog)
 	{
 		glDeleteProgram(E.prog);
+	}
+
+	if (E.blobprog)
+	{
+		glDeleteProgram(E.blobprog);
+		E.blobprog = 0;
 	}
 
 	if (E.vbo)

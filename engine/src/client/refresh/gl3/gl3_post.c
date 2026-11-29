@@ -20,6 +20,10 @@
  *
  * Soft particles: after the opaque world the depth buffer is copied into a
  * texture that the effect shader reads to fade billboards near geometry.
+ *
+ * B2 (gl3_fxlight.c, r_om_fxradiance): additive lights also fill a linear
+ * target that is composited into the scene after SSAO. The switch off leaves
+ * the display-space add in this file as it was.
  */
 
 #include "header/local.h"
@@ -616,13 +620,14 @@ GL3_Post_WrapFragment(const char *src, const char *src2)
 		*oc0 = '\0';
 		Append(&out, &ol, &oc, "layout(location = 1) out vec4 outEmissive;\n");
 		Append(&out, &ol, &oc, "layout(location = 2) out vec4 outMaterial;\n");
+		Append(&out, &ol, &oc, "layout(location = 3) out vec4 outFxLight;\n");
 		Append(&out, &ol, &oc, joined);
 		Append(&out, &ol, &oc, "layout(location = 0) out vec4 outColor;");
 		Append(&out, &ol, &oc, oc0 + strlen("out vec4 outColor;"));
 	}
 	(void)decl;
 #else
-	decl = "out vec4 outEmissive;\nout vec4 outMaterial;\n";
+	decl = "out vec4 outEmissive;\nout vec4 outMaterial;\nout vec4 outFxLight;\n";
 	Append(&out, &ol, &oc, decl);
 	Append(&out, &ol, &oc, joined);
 #endif
@@ -632,12 +637,16 @@ GL3_Post_WrapFragment(const char *src, const char *src2)
 		"\toutEmissive = vec4(0.0, 0.0, 0.0, -1.0);\n"
 		/* r_om_ssr: reflectivity, roughness x reflectivity (world shaders); nothing reflects by default */
 		"\toutMaterial = vec4(0.0, 0.0, 0.0, -1.0);\n"
+		/* B2: not written means "no light of my own". Before omMn, so a shader write of the light survives. */
+		"\toutFxLight = vec4(0.0, 0.0, 0.0, -1.0);\n"
 		"\tomMn();\n"
 		/* r_om_hdr: a float scene target does not clamp what the shader writes; alpha out of 0..1 or negative
 		   colour would break blending (an 8-bit target clamped them); colour above 1 is the HDR headroom */
 		"\toutColor = vec4(clamp(outColor.rgb, 0.0, 64.0), clamp(outColor.a, 0.0, 1.0));\n"
 		"\tif (outEmissive.a < 0.0) outEmissive = vec4(0.0, 0.0, 0.0, outColor.a);\n"
 		"\tif (outMaterial.a < 0.0) outMaterial = vec4(0.0, 0.0, 0.0, outColor.a);\n"
+		/* Alpha blend then dims a light behind this surface. A shader that wrote the light keeps its write. */
+		"\tif (outFxLight.a < 0.0) outFxLight = vec4(0.0, 0.0, 0.0, outColor.a);\n"
 		"}\n");
 
 	free(joined);
@@ -652,6 +661,7 @@ GL3_Post_BindOutputs(GLuint prog)
 	glBindFragDataLocation(prog, 0, "outColor");
 	glBindFragDataLocation(prog, 1, "outEmissive");
 	glBindFragDataLocation(prog, 2, "outMaterial");
+	glBindFragDataLocation(prog, 3, "outFxLight"); /* B2: missing name is harmless */
 #else
 	(void)prog;
 #endif
@@ -1489,6 +1499,9 @@ DeleteTargets(void)
 {
 	int i;
 
+	/* B2: unbind the light target before this framebuffer name is deleted */
+	GL3_FxLight_Detach();
+
 	/* the SSAO / SSR framebuffers attach the scene colour and depth: with new scene targets (r_om_hdr toggled) the
 	   driver hands out the same names again, their keys matched and they kept drawing into the deleted ones */
 	SSAODeleteTargets();
@@ -1591,13 +1604,28 @@ Complete(const char *what)
 	return true;
 }
 
-/* the draw buffers of the scene framebuffer (bound): scene, emissive and, for r_om_ssr, the material target */
+/* the draw buffers of the scene framebuffer (bound): scene, emissive and, for r_om_ssr, the material target.
+   B2 adds the light target at location 3. Location N writes draw buffer N, so a shorter list would pour the
+   material output into the light. Index 2 stays GL_NONE while the material target is off. */
 static void
 SceneBuffers(void)
 {
-	static const GLenum bufs[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
+	if (GL3_FxLight_Attached())
+	{
+		GLenum bufs[4];
 
-	glDrawBuffers(P.mat ? 3 : 2, bufs);
+		bufs[0] = GL_COLOR_ATTACHMENT0;
+		bufs[1] = GL_COLOR_ATTACHMENT1;
+		bufs[2] = P.mat ? GL_COLOR_ATTACHMENT2 : GL_NONE;
+		bufs[3] = GL_COLOR_ATTACHMENT3;
+		glDrawBuffers(4, bufs);
+	}
+	else
+	{
+		static const GLenum bufs[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
+
+		glDrawBuffers(P.mat ? 3 : 2, bufs);
+	}
 }
 
 void
@@ -1712,6 +1740,12 @@ CreateTargets(int w, int h)
 	if (!Complete("scene"))
 	{
 		return false;
+	}
+
+	/* B2: optional. A failure detaches and leaves this framebuffer as it just completed. */
+	if (GL3_FxLight_Attach(P.fbo, w, h, P.samples, P.hdr))
+	{
+		SceneBuffers();
 	}
 
 	glClearColor(0, 0, 0, 0);
@@ -1916,6 +1950,7 @@ GL3_Post_Init(void)
 	r_om_hdr_brightness = ri.Cvar_Get("r_om_hdr_brightness", "1.1", CVAR_ARCHIVE);
 	r_om_hdr_overbright = ri.Cvar_Get("r_om_hdr_overbright", "1", CVAR_ARCHIVE);
 	r_om_hdr_debug = ri.Cvar_Get("r_om_hdr_debug", "0", 0);
+	GL3_FxLight_Init(); /* B2 r_om_fxradiance */
 
 	memset(&P, 0, sizeof(P));
 	memset(&gl3post, 0, sizeof(gl3post));
@@ -1948,6 +1983,7 @@ void
 GL3_Post_Shutdown(void)
 {
 	DeleteTargets();
+	GL3_FxLight_Shutdown(); /* B2: after DeleteTargets, which already detached the light target */
 	DofShutdown(); /* r_om_dof */
 	TaaShutdown(); /* r_om_taa */
 
@@ -2072,7 +2108,8 @@ GL3_Post_BeginView(int x, int y, int w, int h)
 		h = Q_max(y1 - y, 1);
 	}
 
-	if ((P.w != sw) || (P.h != sh) || !P.fbo || (P.hdr != HDRWanted()) || (P.mat != SSRWanted()))
+	if ((P.w != sw) || (P.h != sh) || !P.fbo || (P.hdr != HDRWanted()) || (P.mat != SSRWanted()) ||
+		GL3_FxLight_Pending(sw, sh, HDRWanted()))
 	{
 		if (!CreateTargets(sw, sh))
 		{
@@ -2138,10 +2175,12 @@ GL3_Post_BeginView(int x, int y, int w, int h)
 	gl3post.soft = soft;
 	gl3post.volfog = volfog;
 	ssaomark = ssao;
+	GL3_FxLight_Begin(P.vx, P.vy, P.vw, P.vh); /* B2: clear the light target for this view */
 	return true;
 }
 
-/* after the opaque world: the depth buffer for soft particles (texture unit 7) */
+/* after the opaque world and the solid models drawn ahead of the fog: the depth
+   buffer for soft particles, the volume march and the screen fog (texture unit 7) */
 void
 GL3_Post_DepthCopy(void)
 {
@@ -2163,8 +2202,8 @@ GL3_Post_DepthCopy(void)
 	P.depthcopied = true;
 }
 
-/* The copy above is the world only. Solid models are drawn after it and before the screen fog,
-   which has to fog their depth, not the wall behind them. */
+/* Something drew depth after the copy. The next pass that needs it copies again,
+   so it fogs the new surface and not the wall behind it. */
 void
 GL3_Post_DepthStale(void)
 {
@@ -2188,7 +2227,7 @@ GL3_Post_DepthCopyPossible(void)
 	return P.bound && P.texdepthcopy;
 }
 
-/* B3: 1 / framebuffer size for the heat-haze sample. Zero when this view has no post target. */
+/* B3: 1 / framebuffer size, so a card can sample the glass copy at gl_FragCoord. 0 when the view has no target. */
 void
 GL3_Post_ViewInv(float *invw, float *invh)
 {
@@ -4185,6 +4224,7 @@ DofFocus(void)
 
 			target = Q_clamp(target, GL3_DOF_NEAR_REJECT, 8192.0f);
 			dt = now - DF.time;
+
 			if ((DF.focus <= 0) || (dt < 0) || (dt > 0.5f))
 			{
 				DF.focus = target; /* a new shot: in focus at once */
@@ -4193,6 +4233,7 @@ DofFocus(void)
 			{
 				/* eased in 1/distance (a focus ring turns in diopters): near subjects are pulled quickly */
 				float k = 1.0f - expf(-dt * 8.0f);
+
 				DF.focus = 1.0f / (1.0f / DF.focus + (1.0f / target - 1.0f / DF.focus) * k);
 			}
 
@@ -4550,10 +4591,14 @@ GL3_Post_EndView(void)
  * regions seen this frame and marches a few jittered steps through each:
  * height falloff as the overlay, a slow value noise (r_om_volfog_noise) and,
  * with a sun, light shafts from the static cascade map (lit steps brighten
- * the fog colour when looking towards the sun). The region overlay is kept
- * and scaled by r_om_volfog_overlaydim, so the map's own fog look stays.
- * Ghoul models and translucent effects come later in the frame and are not
- * in the volume (they keep their SoF fog).
+ * the fog colour when looking towards the sun). On a frame this march owns,
+ * the region pass is not painted again: the same colour twice was one flat
+ * grey. A short range inside a long box reaches its opacity along the box,
+ * and a height-falloff box feathers 80 units above its top. The overlay dim
+ * still applies to the weapon and to effects.
+ * Solid models are in the depth the march reads, so a door stops the ray.
+ * The view weapon and translucent effects come later and are not in the volume
+ * (they keep their SoF fog).
  * ------------------------------------------------------------------ */
 
 /* the value-noise lattice of the fog and beam shaders: their former hash h3 at every integer point of a 64^3
@@ -4726,8 +4771,10 @@ static const char *volfog_fs =
 	"		vec4 a0 = vr[i * 8];\n"
 	"		vec4 a1 = vr[i * 8 + 1];\n"
 	"		vec4 a2 = vr[i * 8 + 2];\n"
+	"		vec3 bmax = a1.xyz;\n"
+	"		if (a1.w > 0.5) bmax.z += 80.0;\n" /* feather above a height-falloff box, the hard top stays in a1.z */
 	"		vec3 ta = (a0.xyz - ro) * inv;\n"
-	"		vec3 tb = (a1.xyz - ro) * inv;\n"
+	"		vec3 tb = (bmax - ro) * inv;\n"
 	"		vec3 tn = min(ta, tb);\n"
 	"		vec3 tf = max(ta, tb);\n"
 	"		float t0 = max(max(tn.x, tn.y), max(tn.z, 0.0));\n"
@@ -4750,7 +4797,12 @@ static const char *volfog_fs =
 	"			if (s >= steps) break;\n"
 	"			vec3 p = ro + rd * (t0 + (float(s) + jit) * ds);\n"
 	"			float d = 1.0;\n"
-	"			if (a1.w > 0.5) { float h = clamp((a1.z - p.z) / max(a1.z - a0.z, 1.0), 0.0, 1.0); d = h * h; }\n"
+	"			if (a1.w > 0.5)\n"
+	"			{\n"
+	"				float span = max(a1.z - a0.z, 1.0);\n"
+	"				float u = clamp((a1.z + 80.0 - p.z) / (span + 80.0), 0.0, 1.0);\n"
+	"				d = u * u;\n"
+	"			}\n"
 	"			if (prm2.z > 0.0) d *= 1.0 + prm2.z * (vnoise(p * 0.011 + vec3(0.0, eye.w * 0.07, eye.w * 0.11)) * 2.0 - 1.0);\n"
 	"			dens += d;\n"
 	"			if (ph > 0.001)\n"
@@ -5011,10 +5063,10 @@ VolFogEnd(void)
 	glDepthMask(GL_TRUE);
 }
 
-/* right after the depth copy: the half-size march. It needs only the depth copy, so it runs before the fog
-   overlay - on a tiled GPU (Adreno) the copy and the march then break the scene's render pass once instead of
-   twice (each break stores and reloads the whole scene framebuffer); the upsample follows the overlay
-   (GL3_Post_VolFog). Adreno 610, tsr1 standard view: 25.5 -> 25.0 ms. */
+/* right after the depth copy: the half-size march. It needs only that copy, which already holds the solid
+   models, so a door stops the ray instead of wearing the fog of the wall behind it. On a tiled GPU (Adreno)
+   the copy and the march break the scene pass once; the upsample follows the screen fog (GL3_Post_VolFog).
+   Adreno 610, tsr1 standard view of the earlier split: 25.5 -> 25.0 ms. */
 void
 GL3_Post_VolFogMarch(void)
 {
@@ -14189,12 +14241,25 @@ static const char *rf_fs =
 static GLuint rfprog;
 static qboolean rffailed;
 
+qboolean
+GL3_Post_VolFogOwns(void)
+{
+	return V.marched;
+}
+
 void
 GL3_Post_RegionFog(void)
 {
 	static const GLenum two[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
 	float fw = (float)P.w, fh = (float)P.h;
 	vec3_t vf, vr, vu;
+
+	/* the march already holds this frame's fog. Painting the region colour here too
+	   made every distance the same grey. Weapon and translucent effects still fog themselves. */
+	if (GL3_Post_VolFogOwns())
+	{
+		return;
+	}
 
 	if (!P.bound || !GL3_Fog_PixOn() || rffailed)
 	{

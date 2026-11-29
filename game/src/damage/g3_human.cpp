@@ -1480,11 +1480,12 @@ public:
 					damage /= 2;
 			}
 		}
-		// 11.5 hit effects (SPEC-AMEND-005 G3.7, G3.6): the per-hit debris puff вЂ” TE 18 at the damage point, direction
-		// (0,0,0), irand(0, 5) chunks (0 is sent too) of size class 4, flesh (32), no extents, material 35, through the
-		// game-wide TE 18 filter вЂ” then the blood splat (TE 3) from the blood point on every hit that has one
+		// 11.5 hit effects (SPEC-AMEND-005 G3.7, G3.6): the per-hit debris puff — TE 18 at the damage point.
+		// Direction is the shot, so the client sprays blood through the wound instead of stone chips.
+		// irand(0, 5) chunks (0 is sent too) of size class 4, flesh (32), no extents, material 35, through the
+		// game-wide TE 18 filter — then the blood splat (TE 3) from the blood point on every hit that has one
 		if (h.point[0] != 0 || h.point[1] != 0 || h.point[2] != 0)
-			G3FX_Debris(h.point, vec3_origin, G3_irand(0, 5), 4, 32, vec3_origin, 35);
+			G3FX_Debris(h.point, h.dir, G3_irand(0, 5), 4, 32, vec3_origin, 35);
 		if (haveBlood)
 			G3FX_BloodSplat(blood, h.dir, t);
 		// 11.6 zone multiplier

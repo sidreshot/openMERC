@@ -40,7 +40,7 @@ static gl3fxstate_t fxstate;      /* state of the pending vertices */
 static qboolean fxstate_valid;
 
 static GLint u_texmode, u_alphatest, u_fogmode, u_fogstart, u_fogend, u_fogcolor, u_fogplane;
-static GLint u_emis, u_softp, u_softv, u_depth, u_fxmat; /* GFX-modern (gl3_post.c) */
+static GLint u_emis, u_fxlight, u_softp, u_softv, u_depth, u_fxmat; /* GFX-modern (gl3_post.c); u_fxlight is B2 */
 static GLint u_fxheat = -1; /* B3 r_om_fxheat */
 static GLint u_relief; /* GFX-modern r_om_holes */
 static GLint u_liq, u_liqeye, u_liqrefl, u_liqrip; /* GFX-modern r_om_water (gl3_liquid.c) */
@@ -63,6 +63,7 @@ QueryUniforms(void)
 	u_fogcolor = glGetUniformLocation(prog, "fogcolor");
 	u_fogplane = glGetUniformLocation(prog, "fogplane");
 	u_emis = glGetUniformLocation(prog, "omEmis");
+	u_fxlight = glGetUniformLocation(prog, "omFxLight"); /* B2 r_om_fxradiance */
 	u_fxmat = glGetUniformLocation(prog, "omFxMat");
 	u_relief = glGetUniformLocation(prog, "omRelief");
 	u_liq = glGetUniformLocation(prog, "omLiq");
@@ -71,8 +72,8 @@ QueryUniforms(void)
 	u_liqrip = glGetUniformLocation(prog, "omLiqRip");
 	u_softp = glGetUniformLocation(prog, "omSoftP");
 	u_softv = glGetUniformLocation(prog, "omSoftV");
-	u_depth = glGetUniformLocation(prog, "omDepth");
 	u_fxheat = glGetUniformLocation(prog, "omFxHeat"); /* B3 */
+	u_depth = glGetUniformLocation(prog, "omDepth");
 	u_pf0 = glGetUniformLocation(prog, "omPF0");
 	u_pf1 = glGetUniformLocation(prog, "omPF1");
 	u_pf2 = glGetUniformLocation(prog, "omPF2");
@@ -264,11 +265,14 @@ uploaded:
 
 	/* GFX-modern: what this batch writes to the emissive target, and the soft particle fade */
 	{
-		float emis[4];
+		float emis[4], fxlight[4];
 		int soft = (st->soft && GL3_Post_DepthReady()) ? st->soft : 0;
 
 		GL3_Post_FxEmis(st->blend, emis);
 		glUniform4fv(u_emis, 1, emis);
+		/* B2: blend 2 is a light; 3, 4 and 5 multiply or darken the light already stored. Sent every batch. */
+		GL3_FxLight_Feed(fxlight, st->blend == 2, (st->blend == 3) || (st->blend == 4) || (st->blend == 5));
+		glUniform4fv(u_fxlight, 1, fxlight);
 		glUniform4f(u_fxmat, st->matrefl, st->matrough, 0, 0);
 		glUniform4fv(u_relief, 1, st->relief);
 		glUniform4fv(u_liq, 1, st->liq);
@@ -1149,8 +1153,16 @@ FxVolumeVerts(const sofalphaquad_t *q, int blend, qboolean lit, const float unli
 		r_om_fxvolume = ri.Cvar_Get("r_om_fxvolume", "1", CVAR_ARCHIVE);
 	}
 
-	if (!r_om_fxvolume->value || !(q->flags & SOF_AQ_BILLBOARD) || (q->flags & SOF_AQ_ORIENTED) ||
-		!FxLightApplies(q, blend, lit))
+	/* SOF_AQ_VOLUME: a material puff or the armour smoke, a ball even when the global
+	   volume switch is off. SOF_AQ_NOVOLUME: that same armour smoke stays the original
+	   flat card when the look is off (it is unlit, so the global path would ball it). */
+	if ((q->flags & SOF_AQ_NOVOLUME) || !(q->flags & SOF_AQ_BILLBOARD) || (q->flags & SOF_AQ_ORIENTED) ||
+		(blend != 1))
+	{
+		return false;
+	}
+
+	if (!(q->flags & SOF_AQ_VOLUME) && (!r_om_fxvolume->value || !FxLightApplies(q, blend, lit)))
 	{
 		return false;
 	}
@@ -1337,8 +1349,8 @@ BillboardVerts(const sofalphaquad_t *q, const float rgba[4], gl3fxvtx_t v[4])
 
 		v[i].st[0] = st[i][0];
 		v[i].st[1] = st[i][1];
+		v[i].aux[0] = v[i].aux[1] = 0;
 		memcpy(v[i].rgba, rgba, sizeof(v[i].rgba));
-		v[i].aux[0] = v[i].aux[1] = 0; /* water writes its own aux; a card must not leak a flow */
 	}
 }
 
@@ -1374,8 +1386,8 @@ BeamVerts(const sofalphaquad_t *q, const float rgba[4], gl3fxvtx_t v[4])
 
 	for (i = 0; i < 4; i++)
 	{
-		memcpy(v[i].rgba, rgba, sizeof(v[i].rgba));
 		v[i].aux[0] = v[i].aux[1] = 0;
+		memcpy(v[i].rgba, rgba, sizeof(v[i].rgba));
 	}
 
 	return true;
@@ -1786,6 +1798,12 @@ DrawAlphaQuad(sofalphaquad_t *q)
 	/* GFX-modern: camera-facing smoke, dust and blood fade where they cut into the world */
 	st.soft = FlareSoft(blend, (q->flags & SOF_AQ_BILLBOARD) &&
 		!(q->flags & (SOF_AQ_ORIENTED | SOF_AQ_DECAL)), st.depthtest, image);
+	/* A material puff is a few units across and sits on the face. The view's soft
+	   distance fades that whole puff to nothing. It is already clear of the face. */
+	if (q->flags & SOF_AQ_VOLUME)
+	{
+		st.soft = 0;
+	}
 
 	kind = HeatKindOf(q, image);
 	HeatSoften(&st, kind, image);
@@ -1928,6 +1946,11 @@ DrawQuadChain(sofquadchain_t *chain)
 	SetPointFog(&st, QuadFog(first), first->origin, blend);
 	st.soft = FlareSoft(blend, billboard && !(first->flags & (SOF_AQ_ORIENTED | SOF_AQ_DECAL)),
 		st.depthtest, image);
+
+	if (first->flags & SOF_AQ_VOLUME)
+	{
+		st.soft = 0;
+	}
 
 	kind = HeatKindOf(first, image);
 	HeatSoften(&st, kind, image);

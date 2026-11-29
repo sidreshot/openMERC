@@ -161,6 +161,16 @@ enum { DV_ACCEL = 1, DV_CRUISE, DV_BRAKE, DV_STOP };
 
 static float HLen(const vec3_t v) { return sqrtf(v[0] * v[0] + v[1] * v[1]); }
 
+// The tire bolts spin on +X. A positive rate moves the tread at the ground toward the nose
+// (the headlights sit at model +X), which is reverse. Forward travel needs the opposite sign,
+// and a truck aimed at yaw 90/270 drives against its nose, so the sign follows that axis.
+static float WheelRate(edict_t *self)
+{
+	float yaw = self->s.angles[YAW] * (float)(M_PI / 180.0);
+	float along = self->velocity[0] * cosf(yaw) + self->velocity[1] * sinf(yaw);
+	return -along * (float)M_PI / 94.0f;
+}
+
 static void WheelRecord(edict_t *self, float w, int tires_first, int ntires)
 {
 	PropData &d = D(self);
@@ -180,12 +190,12 @@ static void WheelRecord(edict_t *self, float w, int tires_first, int ntires)
 static void WheelUpdate(edict_t *self)
 {
 	PropData &d = D(self);
+	float w = WheelRate(self);
 	if (d.i2 == 2) {
-		WheelRecord(self, d.f0 * (float)M_PI / 94, d.i1, 4);
+		WheelRecord(self, w, d.i1, 4);
 		return;
 	}
 	// truck_old: the record is rebuilt once per tire, so only the tire on DUMMY04 ends up in it (original quirk)
-	float w = VectorLength(self->velocity) * (float)M_PI / 94;
 	float rate[3] = {w, 0, 0};
 	gg::IGhoulInst *t = gg::TrackedPart(self, d.i1 + 3);
 	int inst[4] = {t ? t->GetInstanceId() : 0, 0, 0, 0};
@@ -242,10 +252,7 @@ static void drive_think(edict_t *self)
 		if (V < 5)
 			d.i0 = DV_STOP;
 		/* OpenMerc: the wheels slow down with the truck (the client now turns them: they kept the cruise speed) */
-		if (d.i2 == 2)
-			WheelRecord(self, HLen(self->velocity) * (float)M_PI / 94, d.i1, 4);
-		else
-			WheelUpdate(self);
+		WheelUpdate(self);
 		break;
 	}
 	default:
@@ -281,7 +288,8 @@ static void spin_use(edict_t *self, edict_t *, edict_t *)
 	if (fx::RotationActive(self))
 		fx::RotationClear(self);
 	else
-		WheelRecord(self, d.f0 * (float)M_PI / 94, d.i1, 4);
+		// parked spin: a positive speed rolls the way a truck driving along its nose would
+		WheelRecord(self, -d.f0 * (float)M_PI / 94, d.i1, 4);
 }
 
 static void truck_touch(edict_t *self, edict_t *other, cplane_t *plane, csurface_t *)

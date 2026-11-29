@@ -1989,9 +1989,90 @@ Ways to give the effects a brightness of their own:
 A measured in the gallery (looks new and new + r_om_fxhdr 1, groups E1, E3, E5, E8, E10, E11, E12 at the four spots,
 232 shots, gl3_debugcontext 1 without a GL error): hardly a difference. The cores were white already (stacked layers
 past 1.0, the shoulder from 0.6), and past white the curve has nothing more to show; only the glow grows a little.
-Cost up to +0.004 ms. So A was taken out again and B2 stays open: what makes the effects look painted on is the faint
-part added in display values, which only B or C change. The choice between them (and whether it waits for B4) is the
-owner's.
+Cost up to +0.004 ms. So A was taken out again: what makes the effects look painted on is the faint part added in
+display values, which only B or C change. On 2026-11-26 the owner chose C, and chose not to wait for B4. The
+implementation is the next section.
+
+## B2: additive effects as linear light (2026-11-26)
+
+Option B (read the picture under each card) does not fit this renderer. On High the scene colour during the pass is a
+multisampled renderbuffer, so there is nothing for the shader to sample and a texture barrier does not apply. Phones
+have no float scene. The work lives in `gl3_fxlight.c` behind `r_om_fxradiance`, so one switch removes the attachment
+and the shaders go back to today's display add.
+
+What counts as a light:
+
+* An effect quad with blend 2 (additive) always does.
+* An additive Ghoul pass (destination `GL_ONE`, source `GL_ONE` or `GL_SRC_ALPHA`) does when it is unlit, or its glow
+  is above 0, or the entity glow is above 0. A specular add (lighting on, no glow) stays a display add.
+* A darkening or multiplying quad is not a light. It multiplies the light already stored, with the same colour it
+  multiplies the scene by, so a stain in front of a flame darkens the flame instead of wiping it or ignoring it.
+* The lamp halo is bloom only. Its colour mask includes the light target, so the halo never becomes a sharp sprite.
+* Opaque and alpha-blended surfaces keep the wrapper's default write, `(0, 0, 0, alpha)`. An opaque face replaces the
+  light behind it. Smoke dims it by `(1 - alpha)`. The blend is the one the draw already set: GL 3.2 has one blend
+  function for every colour target.
+* Mirrors, reflection probes and the water reflection have no light target (`GL3_Mirror_InPass` is set for all three).
+  They keep the display add. Their pictures are then sampled as ordinary scene colour. A view that is not drawn into
+  the post framebuffer (a menu model) also keeps the display add. The light target belongs to the scene framebuffer,
+  and writing black into the window would hide the effect. Capture closes when the composite runs, so rain, beams
+  and lightning, which are drawn after it, stay a display add.
+
+How it is stored. The scene framebuffer gains attachment 3, RGBA16F. The draw-buffer list is four entries, and index 2
+is the material target or `GL_NONE`. A fragment output of location N writes draw buffer N, so a three-buffer list
+would pour the material output into the light. A captured fragment writes `pow(colour, hdr_gamma)` (`OM_FxCfg_Live`,
+the same gamma the grade uses) and writes black into the scene colour, so the light is not added twice. Overlapping
+cards sum, because the additive blend is ONE, ONE on every target. The bloom weight is the one already used
+(`r_om_bloom_fx`, or the Ghoul glow). For a captured light the emissive target receives the linear colour times that
+weight, so a faint edge blooms less like milk. Cores were already at the 8-bit ceiling and stay there. Lamp bloom,
+`SURF_LIGHT` and the grade's bloom add stay in display values. `r_om_bloom_fromscene` is not turned on.
+
+Where it is added. Once, after SSAO and before SSR. SSAO has darkened the walls and not the fire, because the fire was
+not in the scene yet. The composite is `pow(pow(max(scene, 0), gamma) + light, 1 / gamma)`, the scene alpha is kept,
+and the output is clamped to 64, the same ceiling as the shader wrapper. A pixel whose light is 0 copies the scene
+sample unchanged: the pow pair is not an exact identity, and a drift there would move TAA and the reflection history
+of the whole frame. A NaN or a negative light sample is treated as no light. Rain, beams, sky rays, underwater, motion
+blur, depth of field, exposure and the next frame's reflections then see the fire. Beams stay a display add on top of
+that. Stretching fast particles along their motion is still B4.
+
+Samples. With MSAA the light target and the copy used by the composite are multisample textures with fixed sample
+locations, the scene renderbuffer is blitted into the copy sample by sample (`GL_NEAREST`), and the composite runs
+once per sample (`gl_SampleID`, sample shading 1). The copy exists because a shader may not read a texture it is
+drawing into; the light target is detached for that one draw and attached again. `glMinSampleShading` is loaded with
+`GL3_GetProcAddress` (the context is 3.2, and glad does not export it). If the pointer is missing, the target is not
+created: painting one sample across the pixel would wipe MSAA. Without MSAA both images are ordinary RGBA16F textures
+and `texelFetch` reads them. A frame that captured nothing skips the pass, so a view with no additive light stays the
+old picture. If the allocation or the framebuffer fails, the feature stays off until the size or the switch changes.
+It does not try again every frame.
+
+Where it stays off. The cvar is `r_om_fxradiance`, archived, default 1. It is not `r_om_fxlight` (that is lit smoke)
+and not `r_om_fxhdr` (that was option A). Minimal and Low set 0. Medium and High set 1. The feature also needs the HDR
+scene, so GLES and `r_om_hdr 0` keep the original add even when the cvar is 1. The menu row sits with bloom and is
+marked `pc`, so a phone does not show a row that would do nothing. Setting the cvar to 0 rebuilds the scene targets
+once, without attachment 3. The shaders see a zero uniform and take the old writes.
+
+Not this item. Living flame and heat haze (B3), particles stretched over the frame (B4), the effect clock above 60
+fps (still the 1.07f step), and redrawing the map's lamps.
+
+Cost. One full-size RGBA16F target, plus a second of the same size that exists only so the composite can read the
+scene. At 2560×1440 and 4 samples each one is about 118 MB. The pass is one blit and one fullscreen draw, and only on
+a frame that captured a light.
+
+Check, 2026-11-26, offscreen on arm1. Camera `600 120 -40`, yaw 90, pitch -18 (the shot file records the eye at
+z -27). `om_fxplay environ/firelarge2 100 0 floor loop`. Window 1280×720, x=-1344, no focus, debug context, TAA and
+motion blur off. Two runs at the same game time, `r_om_fxradiance` 1 and 0.
+
+MSAA 4. The log says `r_om_fxradiance: linear light target 1280x720, 4 samples`. No shader, framebuffer or GL debug
+error. The ceiling and the left wall match (mean difference under 0.01, no pixel moved by more than a few levels),
+so a zero light copies the scene. In the fire crop the linear picture is darker by about 17, 23 and 22 in R, G and B.
+The door behind the sprites stays readable. With the switch off the same sprites wash out to white. The run with the
+switch off never creates the target.
+
+MSAA 0. The log says `linear light target 1280x720, 0 sample`. The ceiling and the wall again match. The fire crop is
+darker by about 13, 18 and 16. Same picture, no sample shading.
+
+The box in `docs/EFFECTS.md` is ticked with this commit: the switch is on by default on High and the arm1 check above
+is the in-game check. The gallery looks set the switch (`tools/fxgal/gallery.json`: `new` 1, `orig` 0). The menu row
+is in `om_video.tbl` and needs a pak rebuild before it shows in the video menu. The console cvar works without that pak.
 
 ## B3: living flame and smoke (r_om_fxheat, 2026-11-28)
 

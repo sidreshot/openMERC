@@ -687,7 +687,11 @@ static const char *ls_glsl =
 	"}\n"
 	/* GFX-modern r_om_pbr_models: how much of the shadowed lamps' light reaches a point of a model - each lamp in
 	   reach weighted by its light there, seen through the static layer (walls, crates: the legs behind a crate) and
-	   the dynamic one (other characters and props). The dynamic point steps a few units toward the lamp. The mesh is in that cube, and the near point laid the lamp shadow across the lit side. A texel-scaled step walked off a body into the next shadow when the lamp was far. 1 without lamps */
+	   the dynamic one (other characters and props). Both points step a few units toward the lamp.
+	   The mesh sits in the static cube too, and the near point laid that shadow across the lit side of a
+	   barrel as well as a body. A texel-scaled step walked off a body into the next shadow when the lamp
+	   was far. A lamp behind the surface does not vote: its sample sits inside the body and that shadow
+	   was multiplied onto the lamp in front. 1 without lamps */
 	"float omLsModelVis(vec3 wp, vec3 N)\n"
 	"{\n"
 	"	int n = int(omLsP.x + 0.5);\n"
@@ -717,16 +721,10 @@ static const char *ls_glsl =
 	"				c *= pow(ca, omLsA[i].z);\n"
 	"			}\n"
 	"		}\n"
-	"		float ci = max(max(omLsCol[i].r, omLsCol[i].g), omLsCol[i].b) * c;\n"
+	"		float ndl = dot(normalize(N), l);\n"
+	"		if (ndl <= 0.0) continue;\n"
+	"		float ci = max(max(omLsCol[i].r, omLsCol[i].g), omLsCol[i].b) * c * ndl;\n"
 	"		if (ci < 0.002) continue;\n"
-	"		vec3 p = wp + (N * 0.5 + l) * (3.0 * d * omLsP.w);\n"
-	"		vec3 v = p - omLsPos[i].xyz;\n"
-	"		vec3 a = abs(v);\n"
-	"		int f = (a.x >= a.y && a.x >= a.z) ? (v.x < 0.0 ? 1 : 0) : ((a.y >= a.z) ? (v.y < 0.0 ? 3 : 2) : (v.z < 0.0 ? 5 : 4));\n"
-	"		vec4 sc = omLsVP[i * 6 + f] * vec4(p, 1.0);\n"
-	"		vec3 uvz = sc.xyz / sc.w * 0.5 + 0.5;\n"
-	"		float layer = float(i * 12 + f);\n"
-	"		float st = texture(omLsMap, vec4(uvz.xy, layer, uvz.z));\n"
 	"		vec3 pd = wp + (N * 0.5 + l) * 4.0;\n"
 	"		vec3 vd = pd - omLsPos[i].xyz;\n"
 	"		vec3 ad = abs(vd);\n"
@@ -734,6 +732,7 @@ static const char *ls_glsl =
 	"		vec4 scd = omLsVP[i * 6 + fd] * vec4(pd, 1.0);\n"
 	"		vec3 uvd = scd.xyz / scd.w * 0.5 + 0.5;\n"
 	"		float layerd = float(i * 12 + fd);\n"
+	"		float st = texture(omLsMap, vec4(uvd.xy, layerd, uvd.z));\n"
 	"		float dy = 0.0;\n"
 	"		for (int k = 0; k < 4; k++)\n"
 	"			dy += texture(omLsMap, vec4(uvd.xy + omLsDisk[k * 4] * omLsP2.x * 1.5, layerd + 6.0, uvd.z));\n"
@@ -767,14 +766,7 @@ static const char *ls_glsl =
 	"	float d = length(L);\n"
 	"	if (d < 1.0 || d >= omLsPos[i].w) return 1.0;\n"
 	"	vec3 l = L / d;\n"
-	"	vec3 p = wp + (N * 0.5 + l) * (3.0 * d * omLsP.w);\n"
-	"	vec3 v = p - omLsPos[i].xyz;\n"
-	"	vec3 a = abs(v);\n"
-	"	int f = (a.x >= a.y && a.x >= a.z) ? (v.x < 0.0 ? 1 : 0) : ((a.y >= a.z) ? (v.y < 0.0 ? 3 : 2) : (v.z < 0.0 ? 5 : 4));\n"
-	"	vec4 sc = omLsVP[i * 6 + f] * vec4(p, 1.0);\n"
-	"	vec3 uvz = sc.xyz / sc.w * 0.5 + 0.5;\n"
-	"	float layer = float(i * 12 + f);\n"
-	"	float st = texture(omLsMap, vec4(uvz.xy, layer, uvz.z));\n"
+	"	if (dot(normalize(N), l) <= 0.0) return 1.0;\n"
 	"	vec3 pd = wp + (N * 0.5 + l) * 4.0;\n"
 	"	vec3 vd = pd - omLsPos[i].xyz;\n"
 	"	vec3 ad = abs(vd);\n"
@@ -782,6 +774,7 @@ static const char *ls_glsl =
 	"	vec4 scd = omLsVP[i * 6 + fd] * vec4(pd, 1.0);\n"
 	"	vec3 uvd = scd.xyz / scd.w * 0.5 + 0.5;\n"
 	"	float layerd = float(i * 12 + fd);\n"
+	"	float st = texture(omLsMap, vec4(uvd.xy, layerd, uvd.z));\n"
 	"	float dy = 0.0;\n"
 	"	for (int k = 0; k < 4; k++)\n"
 	"		dy += texture(omLsMap, vec4(uvd.xy + omLsDisk[k * 4] * omLsP2.x * 1.5, layerd + 6.0, uvd.z));\n"

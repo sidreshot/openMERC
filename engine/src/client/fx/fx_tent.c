@@ -820,11 +820,15 @@ TE_WeaponImpact(int type)
 		im.hole = 34;
 	}
 
-	/* style 1 with the debris flag: exactly one chunk with scale 25, before the type test,
-	   so type 7 throws it too (I5.5); the impact-chunk rules decide (chunk entry, 200 ms) */
-	if ((style == 1) && debris && (im.material >= 0) && (im.material <= 42))
+	/* style 1: one chunk with scale 25 when the debris flag is set, before the type test,
+	   so type 7 throws it too (I5.5). A bullet under the new look uses the short chip
+	   spray, so the wall mesh is not thrown on type 6. */
+	if ((style == 1) && (im.material >= 0) && (im.material <= 42))
 	{
-		FX_ImpactChunks(&im, im.material, 1, 25, -1);
+		if (!((type == 6) && FX_ImpactLook()) && debris)
+		{
+			FX_ImpactChunks(&im, im.material, 1, 25, -1);
+		}
 	}
 
 	if (im.material < 0)
@@ -965,6 +969,91 @@ static const char *fx_chunk_skin[35] = {
 	"flesh", "straw", "snow"
 };
 
+/* One drop of a hit spray. bldglob is already dark red (the dust card is
+   smoke2). The tint stays near white so that red is not multiplied away.
+   Unlit, so a shadow does not turn the drop black. */
+static void
+FX_BloodDrop(const vec3_t org, const vec3_t vel, float size, int bright, int alpha, float life)
+{
+	fx_puff_t pf;
+
+	FX_PuffInit(&pf);
+	pf.sprite = FX_irand(1, 3);
+	pf.w = pf.h = size;
+	pf.r = pf.g = pf.b = bright;
+	pf.a = alpha;
+	pf.life_ms = life;
+	VectorCopy(vel, pf.vel);
+	VectorSet(pf.accel, 0, 0, -640);
+	pf.rot = FX_RandRot();
+	pf.avel = FX_flrand(-6.0f, 6.0f);
+	pf.grow = size * 0.35f;
+	pf.arate = -(float)alpha / (life / 1000.0f);
+	FX_Puff(org, &pf);
+}
+
+/* A shot on a body used to throw chunks_rock. That model has no flesh skin
+   (brwn_lt, brwn_dk, grey_lt, grey_dk), so the bits kept the stone texture and
+   fell out of the wound like sand. This is a cone along the shot, a shorter
+   burst back toward the shooter, and a few heavy drops that arc. */
+static void
+FX_BloodSpray(const vec3_t org, const vec3_t dir)
+{
+	vec3_t axis, side, up, v, at;
+	int i;
+	float len, sp;
+
+	VectorCopy(dir, axis);
+	len = VectorNormalize(axis);
+
+	if (len < 0.2f)
+	{
+		VectorSet(axis, 0, 0, 1);
+	}
+
+	FX_Perpendicular(axis, side);
+	CrossProduct(axis, side, up);
+
+	for (i = 0; i < 18; i++)
+	{
+		sp = FX_flrand(220.0f, 520.0f);
+		VectorScale(axis, sp, v);
+		VectorMA(v, FX_flrand(-0.7f, 0.7f) * sp, side, v);
+		VectorMA(v, FX_flrand(-0.7f, 0.7f) * sp, up, v);
+		VectorMA(org, 10.0f, axis, at);
+		FX_BloodDrop(at, v, FX_flrand(2.8f, 6.0f), FX_irand(210, 255), FX_irand(210, 250),
+				FX_flrand(260.0f, 480.0f));
+	}
+
+	if (len >= 0.2f)
+	{
+		for (i = 0; i < 10; i++)
+		{
+			sp = FX_flrand(50.0f, 170.0f);
+			VectorScale(axis, -sp, v);
+			VectorMA(v, FX_flrand(-110.0f, 110.0f), side, v);
+			VectorMA(v, FX_flrand(-110.0f, 110.0f), up, v);
+			v[2] += FX_flrand(10.0f, 70.0f);
+			VectorMA(org, -14.0f, axis, at);
+			FX_BloodDrop(at, v, FX_flrand(3.5f, 8.0f), FX_irand(200, 255), FX_irand(220, 255),
+					FX_flrand(320.0f, 620.0f));
+		}
+	}
+
+	for (i = 0; i < 5; i++)
+	{
+		sp = FX_flrand(40.0f, 150.0f);
+		VectorScale(axis, (len >= 0.2f) ? FX_flrand(-30.0f, sp) : sp, v);
+		VectorMA(v, FX_flrand(-70.0f, 70.0f), side, v);
+		VectorMA(v, FX_flrand(-70.0f, 70.0f), up, v);
+		v[2] += FX_flrand(40.0f, 140.0f);
+		FX_BloodDrop(org, v, FX_flrand(6.5f, 11.0f), FX_irand(180, 230), 240,
+				FX_flrand(480.0f, 780.0f));
+	}
+
+	FX_TraceLog("  blood spray dir (%.2f %.2f %.2f)\n", axis[0], axis[1], axis[2]);
+}
+
 static void
 TE_Debris(void)
 {
@@ -1027,11 +1116,8 @@ TE_Debris(void)
 		size = 3;
 	}
 
-	/* Chunk type 32 (flesh): rock meshes + flesh.tga. A SINGLE part of
-	   ROCK_LG is 24-40 quake units (~half a player); ROCK_MED ~20.
-	   Owner still reported half-person meat after size-4->TINY alone, so any
-	   flesh TE 18 that picked LG/MED (size class 2/3 from retail or other
-	   emitters) stays huge. Force ROCK_TINY for all flesh debris. */
+	/* Chunk type 32 is drawn as the blood spray below, not as a rock.
+	   The model index stays ROCK_TINY so the trace log still names the old mesh. */
 	if (ctype == 32)
 	{
 		model = 10;
@@ -1044,6 +1130,14 @@ TE_Debris(void)
 			((model >= 0) && (model < FX_NUM_DEBRIS_MODELS)) ? fx_debris_models[model].file : "?",
 			org[0], org[1], org[2], dir[0], dir[1], dir[2],
 			ex, ey, ez);
+
+	/* Chunk type 32 is the flesh puff on a body hit. The rock mesh stays in the
+	   table for the log; the picture is the spray. */
+	if (ctype == 32)
+	{
+		FX_BloodSpray(org, dir);
+		count = 0;
+	}
 
 	for (i = 0; i < count; i++)
 	{

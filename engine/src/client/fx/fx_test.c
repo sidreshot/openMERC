@@ -418,6 +418,160 @@ FX_RunWeaponImpact(int material, int style, int debris)
 	FX_RunPayload(&sb, 6, false);
 }
 
+/* om_fxhit <material> <style> <debris>: the same TE 6 kind-3 payload as
+   FX_RunWeaponImpact, at a point in front of the view so a shot can see it.
+   Kind 3 keeps the material byte (kind 0 would re-trace and replace it). */
+void
+FX_Hit_f(void)
+{
+	byte data[64];
+	sizebuf_t sb;
+	vec3_t fwd, end, point, normal, scaled;
+	trace_t tr;
+	int hit, material, style, debris, parts, chunks, flags, power, plant;
+	int tint0, tint1, tint2, glass;
+	float dist, place;
+	const fx_debris_t *chunk;
+
+	if (Cmd_Argc() < 4)
+	{
+		Com_Printf("usage: om_fxhit <material> <style> <debris>\n");
+		return;
+	}
+
+	if (!cl.frame.valid)
+	{
+		Com_Printf("om_fxhit: need an active map\n");
+		return;
+	}
+
+	material = atoi(Cmd_Argv(1));
+	style = atoi(Cmd_Argv(2));
+	debris = atoi(Cmd_Argv(3));
+	power = (Cmd_Argc() >= 5) ? atoi(Cmd_Argv(4)) : 10;
+	plant = (Cmd_Argc() >= 6) && atoi(Cmd_Argv(5));
+
+	if (power < 0)
+	{
+		power = 0;
+	}
+
+	if (power > 255)
+	{
+		power = 255;
+	}
+
+	AngleVectors(cl.refdef.viewangles, fwd, NULL, NULL);
+	VectorMA(cl.refdef.vieworg, 4096, fwd, end);
+	FX_Trace(cl.refdef.vieworg, NULL, NULL, end, FXTR_WORLD, &tr, &hit);
+
+	/* close enough to read, and in front of a wall when one is nearer.
+	   plant puts the hit on the traced face, the way a bullet does. */
+	place = 72.0f;
+	dist = 0.0f;
+
+	if (tr.fraction < 1.0f)
+	{
+		VectorSubtract(tr.endpos, cl.refdef.vieworg, end);
+		dist = VectorLength(end);
+
+		if (!plant)
+		{
+			if (dist < place + 16.0f)
+			{
+				place = dist - 14.0f;
+			}
+
+			if (place < 28.0f)
+			{
+				place = dist * 0.45f;
+			}
+		}
+	}
+
+	if (plant && (tr.fraction < 1.0f))
+	{
+		VectorCopy(tr.endpos, point);
+		VectorCopy(tr.plane.normal, normal);
+		place = dist;
+	}
+	else
+	{
+		VectorMA(cl.refdef.vieworg, place, fwd, point);
+		/* toward the eye and a little up, so the puff grows into the frame
+		   instead of climbing out of the top */
+		VectorSet(normal, -fwd[0], -fwd[1], -fwd[2] + 0.35f);
+		VectorNormalize(normal);
+	}
+	VectorScale(normal, 1000.0f, scaled);
+
+	SZ_Init(&sb, data, sizeof(data));
+	MSG_WriteByte(&sb, 3);
+	MSG_WritePos(&sb, point);
+	MSG_WritePos(&sb, scaled);
+	MSG_WriteByte(&sb, material);
+	MSG_WritePos(&sb, scaled);
+	MSG_WriteByte(&sb, power);
+	MSG_WriteByte(&sb, style);
+	MSG_WriteByte(&sb, debris);
+	FX_RunPayload(&sb, 6, false);
+
+	parts = 0;
+	flags = 0;
+
+	{
+		int i;
+
+		for (i = 0; i < FX_MAX_PARTICLES; i++)
+		{
+			if (fx_parts[i].kind != FXK_FREE)
+			{
+				if (!parts)
+				{
+					flags = fx_parts[i].q.flags;
+				}
+
+				parts++;
+			}
+		}
+	}
+
+	chunks = 0;
+	tint0 = tint1 = tint2 = glass = 0;
+	chunk = NULL;
+
+	{
+		int i;
+
+		for (i = 0; i < FX_MAX_DEBRIS; i++)
+		{
+			const fx_debris_t *d = FX_DebrisAt(i);
+
+			if (!d)
+			{
+				continue;
+			}
+
+			if (!chunk)
+			{
+				chunk = d;
+				tint0 = d->tint[0];
+				tint1 = d->tint[1];
+				tint2 = d->tint[2];
+				glass = d->glass ? 1 : 0;
+			}
+
+			chunks++;
+		}
+	}
+
+	Com_Printf("om_fxhit: material %d style %d debris %d power %d plant %d look %d at %.0f %.0f %.0f "
+			"(%.0f ahead) parts %d flags 0x%x chunks %d tint %d %d %d glass %d lit %d\n",
+			material, style, debris, power, plant ? 1 : 0, FX_ImpactLook() ? 1 : 0,
+			point[0], point[1], point[2], place,
+			parts, flags, chunks, tint0, tint1, tint2, glass, (chunk && chunk->lit) ? 1 : 0);
+}
+
 /* the Verify items of SPEC-AMEND-005 E (I5.1-I5.18) that need no map */
 static void
 FX_TestAmend005(void)
@@ -681,9 +835,12 @@ FX_TestPool(void)
 
 	FX_Check(owners == 0, "pool full: no particle of the evicted effect points at the reused slot (%d)", owners);
 
+	/* farther than (farthest - 1024). The pool is FX_MAX_RUNNING, so the farthest
+	   fill sits near 3000+1022 after the own effect took the last slot; 2900 was
+	   only "not nearer" when the pool was 256. */
 	FX_DefaultParams(&prm);
 	VectorCopy(cl.refdef.vieworg, prm.origin);
-	prm.origin[0] += 2900;
+	prm.origin[0] += 3200;
 	slot2 = FX_StartEffect(&defp, &prm, FXS_GAME);
 	FX_Check((slot2 < 0) && (fx_pool_drop_world == dw0 + 1), "pool full: a far world effect is dropped (%d)", slot2);
 
@@ -748,6 +905,369 @@ FX_MeatDemo_f(void)
 	Com_Printf("om_fxmeatdemo: done (om_fxtrace 2 for model/scale lines)\n");
 }
 
+static int
+FX_CountDebris(void)
+{
+	int i, n = 0;
+
+	for (i = 0; i < FX_MAX_DEBRIS; i++)
+	{
+		if (FX_DebrisAt(i))
+		{
+			n++;
+		}
+	}
+
+	return n;
+}
+
+static void
+FX_ResetImpact(void)
+{
+	FX_ClearParticles();
+	FX_ClearDebris();
+	FX_ClearRunning();
+	FX_ClearDecals();
+	FX_ClearTempState();
+}
+
+/* one dust hit: material 2, style 0, power byte 10 -> 7 puffs, life 0.6 s, size 7 */
+static void
+FX_CheckDust(qboolean volume)
+{
+	const char *dirt = FX_SpriteName(9);
+	int i, n = 0;
+	qboolean ok = true;
+
+	FX_ResetImpact();
+	FX_RunWeaponImpact(2, 0, 0);
+
+	for (i = 0; i < FX_MAX_PARTICLES; i++)
+	{
+		fx_part_t *p = &fx_parts[i];
+
+		if (p->kind == FXK_FREE)
+		{
+			continue;
+		}
+
+		n++;
+		ok = ok && p->q.texname && dirt && !strcmp(p->q.texname, dirt);
+		ok = ok && (p->rgb[0] == 180) && (p->rgb[1] == 140) && (p->rgb[2] == 100) && (p->alpha == 250);
+		ok = ok && !(p->q.flags & AQ_ADDITIVE);
+
+		if (volume)
+		{
+			/* power 10 is 7 spec puffs, thickened to 8 of size 16 for 0.9 s */
+			ok = ok && (p->q.flags & AQ_VOLUME) && !(p->q.flags & (AQ_LIT | AQ_NOVOLUME));
+			ok = ok && FX_Near(p->die - p->spawn, 0.9f, 0.001f);
+			ok = ok && FX_Near(p->d1, 16.0f, 0.001f) && FX_Near(p->d2, 16.0f, 0.001f);
+		}
+		else
+		{
+			ok = ok && (p->q.flags & AQ_LIT) && !(p->q.flags & (AQ_VOLUME | AQ_NOVOLUME));
+			ok = ok && FX_Near(p->die - p->spawn, 0.6f, 0.001f);
+			ok = ok && FX_Near(p->d1, 7.0f, 0.001f) && FX_Near(p->d2, 7.0f, 0.001f);
+		}
+	}
+
+	FX_Check((n == (volume ? 8 : 7)) && ok && !FX_CountDebris(),
+			"E6 dust material 2 look %s: %d puffs, flags ok %d (want %d, no chunks)",
+			volume ? "on" : "off", n, ok, volume ? 8 : 7);
+}
+
+/* concrete shot: 3 grey puffs (material colour only when the look is on) and 2 dust puffs. No chunk. */
+static void
+FX_CheckConcrete(qboolean volume)
+{
+	const char *smoke = FX_SpriteName(0);
+	const char *powder = FX_SpriteName(12);
+	int i, ns = 0, np = 0, other = 0;
+	qboolean ok = true;
+
+	FX_ResetImpact();
+	FX_RunWeaponImpact(17, 1, 0);
+
+	for (i = 0; i < FX_MAX_PARTICLES; i++)
+	{
+		fx_part_t *p = &fx_parts[i];
+		qboolean flagsok;
+
+		if (p->kind == FXK_FREE)
+		{
+			continue;
+		}
+
+		if (volume)
+		{
+			flagsok = (p->q.flags & AQ_VOLUME) && !(p->q.flags & (AQ_LIT | AQ_NOVOLUME | AQ_ADDITIVE));
+		}
+		else
+		{
+			flagsok = (p->q.flags & AQ_LIT) && !(p->q.flags & (AQ_VOLUME | AQ_NOVOLUME | AQ_ADDITIVE));
+		}
+
+		if (p->q.texname && smoke && !strcmp(p->q.texname, smoke))
+		{
+			int c = volume ? 180 : 200;
+
+			ns++;
+			ok = ok && flagsok && (p->rgb[0] == c) && (p->rgb[1] == c) && (p->rgb[2] == c);
+			ok = ok && (p->alpha == (volume ? 190 : 100));
+			ok = ok && FX_Near(p->die - p->spawn, volume ? 0.9f : 0.6f, 0.001f);
+			ok = ok && FX_Near(p->d1, volume ? 18.0f : 15.0f, 0.001f) &&
+				FX_Near(p->d2, volume ? 18.0f : 15.0f, 0.001f);
+		}
+		else if (p->q.texname && powder && !strcmp(p->q.texname, powder))
+		{
+			np++;
+			ok = ok && flagsok && (p->rgb[0] == 180) && (p->rgb[1] == 180) && (p->rgb[2] == 180) && (p->alpha == 250);
+			ok = ok && FX_Near(p->die - p->spawn, volume ? 0.75f : 0.5f, 0.001f);
+			ok = ok && FX_Near(p->d1, volume ? 11.0f : 2.0f, 0.001f) &&
+				FX_Near(p->d2, volume ? 11.0f : 2.0f, 0.001f);
+		}
+		else
+		{
+			other++;
+		}
+	}
+
+	FX_Check((ns == 3) && (np == (volume ? 6 : 2)) && !other && ok &&
+			(FX_CountDebris() == (volume ? 3 : 0)),
+			"E6 concrete material 17 look %s: %d stone puffs, %d dust, %d other, %d chunks (want 3, %d, 0, %d)",
+			volume ? "on" : "off", ns, np, other, FX_CountDebris(), volume ? 6 : 2, volume ? 3 : 0);
+}
+
+/* style 1 debris on a wall: one lit chunk, and none from a second hit in the same 200 ms */
+static void
+FX_CheckChunk(qboolean look)
+{
+	const fx_debris_t *d;
+	int n;
+
+	FX_ResetImpact();
+	FX_RunWeaponImpact(17, 1, 1);
+	n = FX_CountDebris();
+	d = FX_DebrisAt(0);
+
+	if (look)
+	{
+		FX_Check((n == 3) && d && d->lit && !d->glass && (d->tint[0] == 180) && (d->tint[1] == 180) &&
+				(d->tint[2] == 180) && FX_Near(d->scale, 2.0f, 0.01f),
+				"E6 chunk material 17 look on: %d chunks, lit %d tint %d %d %d scale %.2f (want 3, 180, scale 2)",
+				n, d ? d->lit : 0, d ? d->tint[0] : -1, d ? d->tint[1] : -1, d ? d->tint[2] : -1,
+				d ? d->scale : 0.0f);
+	}
+	else
+	{
+		FX_Check((n == 1) && d && !d->lit && !d->glass && !d->tint[0] && !d->tint[1] && !d->tint[2],
+				"E6 chunk material 17 look off: %d chunks, lit %d tint %d %d %d (want 1, original)",
+				n, d ? d->lit : 0, d ? d->tint[0] : -1, d ? d->tint[1] : -1, d ? d->tint[2] : -1);
+	}
+
+	FX_RunWeaponImpact(17, 1, 1);
+	FX_Check(FX_CountDebris() == (look ? 3 : 1),
+			"E6 second chunk hit inside 200 ms, look %s: %d chunks (want %d)",
+			look ? "on" : "off", FX_CountDebris(), look ? 3 : 1);
+}
+
+/* materials with no chunk row still throw none, debris flag or not */
+static void
+FX_CheckNoChunk(void)
+{
+	FX_ResetImpact();
+	FX_RunWeaponImpact(0, 1, 1);
+	FX_Check(!FX_CountDebris(), "E6 material 0 (no chunk entry) debris flag: %d chunks (want 0)", FX_CountDebris());
+
+	FX_ResetImpact();
+	FX_RunWeaponImpact(1, 1, 1);
+	FX_Check(!FX_CountDebris(), "E6 material 1 metal debris flag: %d chunks (want 0)", FX_CountDebris());
+
+	FX_ResetImpact();
+	FX_RunWeaponImpact(2, 1, 1);
+	FX_Check(!FX_CountDebris(), "E6 material 2 dust debris flag: %d chunks (want 0)", FX_CountDebris());
+}
+
+static void
+FX_CheckGlass(qboolean look)
+{
+	int i, n = 0;
+	qboolean ok = true;
+
+	FX_ResetImpact();
+	FX_RunWeaponImpact(37, 0, 0);
+	n = FX_CountDebris();
+
+	for (i = 0; i < FX_MAX_DEBRIS; i++)
+	{
+		const fx_debris_t *d = FX_DebrisAt(i);
+
+		if (!d)
+		{
+			continue;
+		}
+
+		if (look)
+		{
+			ok = ok && d->glass && d->lit && (d->tint[0] == 250) && (d->tint[1] == 250) && (d->tint[2] == 250);
+		}
+		else
+		{
+			ok = ok && !d->glass && !d->lit && !d->tint[0] && !d->tint[1] && !d->tint[2];
+		}
+	}
+
+	FX_Check((n >= 4) && (n <= 6) && ok, "E6 glass material 37 look %s: %d shards, flags ok %d (want 4..6)",
+			look ? "on" : "off", n, ok);
+}
+
+/* a lit panel throws glass shards of its own material and wall chunks of material 18 */
+static void
+FX_CheckPanel(qboolean look)
+{
+	int i, g = 0, w = 0;
+	qboolean ok = true;
+
+	FX_ResetImpact();
+	FX_RunWeaponImpact(38, 0, 0);
+
+	for (i = 0; i < FX_MAX_DEBRIS; i++)
+	{
+		const fx_debris_t *d = FX_DebrisAt(i);
+
+		if (!d)
+		{
+			continue;
+		}
+
+		if (look && d->glass)
+		{
+			g++;
+			ok = ok && d->lit && (d->tint[0] == 250) && (d->tint[1] == 250) && (d->tint[2] == 250);
+		}
+		else if (look)
+		{
+			w++;
+			ok = ok && d->lit && !d->glass && (d->tint[0] == 90) && (d->tint[1] == 90) && (d->tint[2] == 90);
+		}
+		else
+		{
+			w++;
+			ok = ok && !d->glass && !d->lit && !d->tint[0] && !d->tint[1] && !d->tint[2];
+		}
+	}
+
+	if (look)
+	{
+		FX_Check((g >= 4) && (g <= 6) && (w == 6) && ok,
+				"E6 lit panel look on: %d glass shards, %d wall chunks (want 4..6 and 6 of material 18)", g, w);
+	}
+	else
+	{
+		FX_Check((w >= 10) && (w <= 12) && !g && ok,
+				"E6 lit panel look off: %d original pieces (want 10..12, no glass flag)", w);
+	}
+}
+
+/* armorhit: smoke and powder are the puff. Sparks stay additive lines. */
+static void
+FX_CheckArmor(qboolean look)
+{
+	fx_params_t prm;
+	fx_def_t *def;
+	int i, smoke = 0, powder = 0, spark = 0, other = 0;
+	qboolean ok = true;
+	float dt = 1.0f / 60.0f;
+
+	FX_ResetImpact();
+	fx_now = 200.0f;
+	def = FX_FindEffect("armorhit");
+
+	if (!def || !def->loaded)
+	{
+		FX_Check(false, "E6 armorhit: effects/armorhit.eft not loaded");
+		return;
+	}
+
+	FX_DefaultParams(&prm);
+	FX_StartEffect(def, &prm, FXS_GAME);
+	FX_FreeDeadParticles();
+	FX_UpdateRunning();
+	FX_RunParticles(dt);
+
+	for (i = 0; i < FX_MAX_PARTICLES; i++)
+	{
+		fx_part_t *p = &fx_parts[i];
+
+		if ((p->kind == FXK_FREE) || !p->q.texname)
+		{
+			continue;
+		}
+
+		if (strstr(p->q.texname, "gb_smoke01"))
+		{
+			smoke++;
+			ok = ok && (p->rgb[0] == 155) && (p->rgb[1] == 155) && (p->rgb[2] == 155);
+			ok = ok && FX_Near(p->die - p->spawn, 0.5f, 0.001f) && !(p->q.flags & (AQ_LIT | AQ_ADDITIVE));
+			ok = ok && (look ? ((p->q.flags & AQ_VOLUME) && !(p->q.flags & AQ_NOVOLUME))
+					: ((p->q.flags & AQ_NOVOLUME) && !(p->q.flags & AQ_VOLUME)));
+		}
+		else if (strstr(p->q.texname, "powder"))
+		{
+			powder++;
+			ok = ok && (p->rgb[0] == 255) && (p->rgb[1] == 255) && (p->rgb[2] == 255);
+			ok = ok && FX_Near(p->die - p->spawn, 0.2f, 0.001f) && !(p->q.flags & (AQ_LIT | AQ_ADDITIVE));
+			ok = ok && (look ? ((p->q.flags & AQ_VOLUME) && !(p->q.flags & AQ_NOVOLUME))
+					: ((p->q.flags & AQ_NOVOLUME) && !(p->q.flags & AQ_VOLUME)));
+		}
+		else if (strstr(p->q.texname, "sparkpart"))
+		{
+			spark++;
+			ok = ok && (p->q.flags & AQ_ADDITIVE) && !(p->q.flags & (AQ_VOLUME | AQ_NOVOLUME));
+			ok = ok && FX_Near(p->die - p->spawn, 0.2f, 0.001f);
+		}
+		else
+		{
+			other++;
+		}
+	}
+
+	FX_Check((smoke == 8) && (powder == 3) && (spark == 10) && !other && ok,
+			"E6 armorhit look %s: smoke %d powder %d sparks %d other %d (want 8, 3, 10)",
+			look ? "on" : "off", smoke, powder, spark, other);
+}
+
+static void
+FX_TestImpactLook(void)
+{
+	cvar_t *cv = Cvar_Get("r_om_fximpact", "-1", CVAR_ARCHIVE);
+	char saved[32];
+	float savednow = fx_now;
+
+	Q_strlcpy(saved, cv->string ? cv->string : "-1", sizeof(saved));
+
+	Cvar_Set("r_om_fximpact", "1");
+	FX_CheckDust(true);
+	FX_CheckConcrete(true);
+	FX_CheckChunk(true);
+	FX_CheckNoChunk();
+	FX_CheckGlass(true);
+	FX_CheckPanel(true);
+	FX_CheckArmor(true);
+
+	Cvar_Set("r_om_fximpact", "0");
+	FX_CheckDust(false);
+	FX_CheckConcrete(false);
+	FX_CheckChunk(false);
+	FX_CheckGlass(false);
+	FX_CheckPanel(false);
+	FX_CheckArmor(false);
+
+	Cvar_Set("r_om_fximpact", saved);
+	FX_ResetImpact();
+	fx_now = savednow;
+}
+
 void
 FX_SelfTest_f(void)
 {
@@ -760,6 +1280,7 @@ FX_SelfTest_f(void)
 	FX_TestPayloads();
 	FX_TestAmend005();
 	FX_TestPool();
+	FX_TestImpactLook();
 	fx_now = saved;
 	Com_Printf("om_fxselftest: %d passed, %d failed\n", fx_ok, fx_bad);
 }

@@ -472,6 +472,15 @@ FX_CreateParticle(fx_run_t *r, int prim, const vec3_t pos, qboolean attached,
 	   gives it one; without a sprite it is freed at the next frame */
 	p->noimage = (p->kind != FXK_GHOUL) && !d->graphic[0];
 
+	/* armour smoke and powder are unlit cards. With the look on they are a lit
+	   volume; with it off they refuse the global volume path and stay flat.
+	   The additive spark lines are left alone. */
+	if (r->def && !strcmp(r->def->name, "armorhit") &&
+		(flags & AQ_BILLBOARD) && !(flags & (AQ_ADDITIVE | AQ_ORIENTED)))
+	{
+		flags |= FX_ImpactLook() ? AQ_VOLUME : AQ_NOVOLUME;
+	}
+
 	p->q.texname = d->graphic;
 	p->q.flags = (unsigned short)flags;
 	p->q.color[0] = p->rgb[0];

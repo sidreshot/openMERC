@@ -249,6 +249,285 @@ FX_ImpactNamed(const fx_impact_t *im, const char *name)
 	FX_StartNamed(name, &p, FXS_GAME);
 }
 
+/* r_om_fximpact. Unset (-1) follows the quality preset: on only for High (3).
+   The renderer resolves -1 at startup; this read covers a frame before that. */
+qboolean
+FX_ImpactLook(void)
+{
+	static cvar_t *cv;
+
+	if (!cv)
+	{
+		cv = Cvar_Get("r_om_fximpact", "-1", CVAR_ARCHIVE);
+	}
+
+	if (cv->value < 0.0f)
+	{
+		cvar_t *preset = Cvar_Get("r_om_preset", "0", 0);
+
+		return (preset->value > 2.5f) && (preset->value < 3.5f);
+	}
+
+	return cv->value != 0.0f;
+}
+
+/* A speed along n, spread across the cone. n is a unit normal. */
+static void
+FX_HlCone(const vec3_t n, float speed, float spread, vec3_t out)
+{
+	vec3_t side, up;
+
+	FX_Perpendicular(n, side);
+	CrossProduct(n, side, up);
+	VectorScale(n, speed, out);
+	VectorMA(out, FX_flrand(-spread, spread) * speed, side, out);
+	VectorMA(out, FX_flrand(-spread, spread) * speed, up, out);
+}
+
+/* Lift a material byte toward white. Additive is texture times this colour, and
+   a dark texel on a dark wall would not read as dust. */
+static int
+FX_HlLift(int c)
+{
+	int v = (c * 2 + 255) / 3;
+
+	return v > 255 ? 255 : v;
+}
+
+/* Additive cards, the same kind the map's sparks draw. The volume bit does not
+   make a ball out of an additive card. The renderer uses it to skip the soft
+   fade, which wipes a card born on the face (the fade distance is about 24).
+   wide is the width/height of the card (smkwht is a 2:1 texture). */
+static void
+FX_HlCard(const vec3_t org, const vec3_t vel, int sprite, float size, float wide,
+		int r, int g, int b, float life, float grow, float az)
+{
+	fx_puff_t pf;
+	fx_part_t *p;
+
+	FX_PuffInit(&pf);
+	pf.sprite = sprite;
+	pf.blend = 1;
+	pf.volume = true;
+	pf.h = size;
+	pf.w = size * wide;
+	pf.r = r;
+	pf.g = g;
+	pf.b = b;
+	pf.a = 255;
+	pf.life_ms = life;
+	pf.grow = grow;
+	pf.arate = -255.0f / (life / 1000.0f);
+	VectorCopy(vel, pf.vel);
+	VectorSet(pf.accel, 0, 0, az);
+	p = FX_Puff(org, &pf);
+
+	if (p)
+	{
+		/* Follow fx time. A full 1/60 s step on every frame fades these
+		   before the clock has moved a third of their life. */
+		p->clocked = true;
+		p->a0 = (float)p->alpha;
+	}
+}
+
+/* smkwht peaks near white. Two additive cards stack, so one puff at a
+   pulled-down tint stays dust instead of a flash. */
+static int
+FX_HlDustByte(int c)
+{
+	return FX_HlLift(c) * 3 / 4;
+}
+
+/* Half-Life 2's dust capper lives 1.0–1.5 s and drifts off the face slowly
+   (2–24 units/s). Its size is a square radius of 4–8 that grows to four times
+   that. smkwht is a soft grey cloud. dirt's colour is flat noise, and additive
+   blending ignores the alpha, so dirt reads as speckles. */
+static void
+FX_HlDust(const fx_impact_t *im, const vec3_t n, int count, float smin, float smax)
+{
+	const fx_material_t *mat = &fx_materials[im->material];
+	int i;
+	int r = FX_HlDustByte(mat->rgba[0]);
+	int g = FX_HlDustByte(mat->rgba[1]);
+	int b = FX_HlDustByte(mat->rgba[2]);
+
+	for (i = 0; i < count; i++)
+	{
+		vec3_t org, vel;
+		float life = FX_flrand(1200.0f, 1500.0f);
+		float size = FX_flrand(smin, smax);
+		/* radius at death is four times the start, same as the capper */
+		float grow = size * 3.0f / (life / 1000.0f);
+
+		FX_HlCone(n, FX_flrand(8.0f, 28.0f), 0.8f, vel);
+		vel[2] -= FX_flrand(4.0f, 16.0f);
+		/* Half-Life 2 plants the capper about 2 units off the face. */
+		VectorMA(im->point, 2.0f, n, org);
+		FX_HlCard(org, vel, 53, size, 1.0f, r, g, b, life, grow, -40.0f);
+	}
+}
+
+/* Half-Life 2 flecks live 3 s at 64–128 units/s, gravity 800, and keep their
+   size. Shrinking them on top of a third-of-a-second life made the hit a blink. */
+static void
+FX_HlFlecks(const fx_impact_t *im, const vec3_t n, int count, float speed)
+{
+	const fx_material_t *mat = &fx_materials[im->material];
+	int i;
+	/* Dimmer than the puff. A full sparkpart core is a lamp, not a chip. */
+	int r = mat->rgba[0] * 3 / 4;
+	int g = mat->rgba[1] * 3 / 4;
+	int b = mat->rgba[2] * 3 / 4;
+
+	for (i = 0; i < count; i++)
+	{
+		vec3_t org, vel;
+		float life = 3000.0f;
+		/* fleck radius is 1 or 2; the quad's half-extent is that radius */
+		float size = FX_flrand(1.0f, 2.0f);
+
+		FX_HlCone(n, speed * FX_flrand(0.7f, 1.6f), 0.6f, vel);
+		/* flecks leave the face about 1 unit out */
+		VectorMA(im->point, 1.0f, n, org);
+		FX_HlCard(org, vel, 10, size, 1.0f, r, g, b, life, 0.0f, -800.0f);
+	}
+}
+
+/* A pane: small pale chips, not a dust ball. The shard models are separate. */
+static void
+FX_HlGlassGlints(const fx_impact_t *im, const vec3_t n)
+{
+	int i;
+
+	/* Shards in Half-Life 2 last 2.5–5 s. The glint is the part that reads. */
+	for (i = 0; i < 6; i++)
+	{
+		vec3_t org, vel;
+		float life = FX_flrand(1800.0f, 2800.0f);
+		/* a shard's edge is about 2–6, drawn here as a square of that span */
+		float size = FX_flrand(1.0f, 3.0f);
+
+		FX_HlCone(n, FX_flrand(40.0f, 220.0f), 0.8f, vel);
+		VectorMA(im->point, 2.0f, n, org);
+		/* pale and a little cool: sparkpart's own texture is warm */
+		FX_HlCard(org, vel, 10, size, 1.0f, 200, 230, 255, life, 0.0f, -800.0f);
+	}
+}
+
+/* Metal: a fan of hot sparks, not a dust ball. */
+static void
+FX_HlSparks(const fx_impact_t *im, const vec3_t n)
+{
+	int i;
+
+	for (i = 0; i < 9; i++)
+	{
+		vec3_t org, vel;
+		float life = FX_flrand(600.0f, 1000.0f);
+		/* a spark streak is 1–4 units thick; the dot stands in for that width */
+		float size = FX_flrand(0.5f, 2.0f);
+
+		FX_HlCone(n, FX_flrand(120.0f, 280.0f), 0.6f, vel);
+		VectorMA(im->point, 1.0f, n, org);
+		FX_HlCard(org, vel, 10, size, 1.0f, 255, FX_irand(150, 210), FX_irand(30, 60),
+				life, 0.0f, -800.0f);
+	}
+}
+
+/* Returns true when this hit was drawn the new way and the stock puff must not run. */
+static qboolean
+FX_HlImpact(const fx_impact_t *im, const fx_material_t *mat, qboolean shot)
+{
+	vec3_t n;
+	float len;
+
+	VectorCopy(im->normal, n);
+	len = VectorNormalize(n);
+
+	if (len < 0.2f)
+	{
+		VectorSet(n, 0, 0, 1);
+	}
+
+	switch (mat->effect)
+	{
+		case FXM_DUST:
+			FX_HlDust(im, n, 1, shot ? 4.0f : 2.0f, shot ? 8.0f : 4.0f);
+
+			if (shot)
+			{
+				FX_HlFlecks(im, n, 6, 100.0f);
+			}
+
+			FX_TraceLog("  hl dust x1 flecks %d\n", shot ? 6 : 0);
+			return true;
+
+		case FXM_CONCRETE:
+			if (!shot)
+			{
+				return false;
+			}
+
+			FX_HlDust(im, n, 1, 4.0f, 8.0f);
+			FX_HlFlecks(im, n, 8, 110.0f);
+			FX_TraceLog("  hl concrete dust x1 flecks x8\n");
+			return true;
+
+		case FXM_METAL:
+			if (!shot)
+			{
+				return false;
+			}
+
+			FX_HlSparks(im, n);
+			FX_TraceLog("  hl sparks x9\n");
+			return true;
+
+		default:
+			return false;
+	}
+}
+
+/* the new look: the same puff, drawn as a lit ball instead of a flat card */
+static void
+FX_PuffVolume(fx_puff_t *pf)
+{
+	if (!FX_ImpactLook())
+	{
+		return;
+	}
+
+	pf->lit = false;
+	pf->volume = true;
+}
+
+/* A volume puff is a ball of its own size. Born on the face, that ball is inside
+   the wall and the soft-particle fade (often 12–24 units) erases it. Step it out
+   by part of its size. The size and the life are the ones just set. */
+static void
+FX_SpawnPuff(const fx_impact_t *im, const fx_puff_t *pf)
+{
+	vec3_t org;
+	float lift;
+
+	VectorCopy(im->point, org);
+
+	if (pf->volume)
+	{
+		lift = pf->w * 0.5f;
+
+		if (lift < 3.0f)
+		{
+			lift = 3.0f;
+		}
+
+		VectorMA(org, lift, im->normal, org);
+	}
+
+	FX_Puff(org, pf);
+}
+
 /* the impact surface would accept a decal (SPEC-400 Decals item 1) */
 static qboolean
 FX_DecalSurface(const fx_impact_t *im)
@@ -287,9 +566,23 @@ FX_DustPuffs(const fx_impact_t *im, const vec3_t d, int p, int style, int count)
 	fx_puff_t pf;
 	const fx_material_t *mat = &fx_materials[im->material];
 	float f1, f2;
-	int N, i;
+	int N, specN, i;
 
 	N = (count >= 0) ? count : ((p <= 4) ? p : (int)((p - 4) / 2.0f + 4));
+	specN = N;
+
+	/* the new look is a burst you can read across a room: more puffs, each
+	   several times the original card, held near the hole instead of shot away */
+	if (FX_ImpactLook())
+	{
+		N = specN + 4;
+
+		if (N > 8)
+		{
+			N = 8;
+		}
+	}
+
 	f1 = FX_flrand(0.8f, 1.2f);
 	f2 = FX_flrand(0.8f, 1.2f);
 
@@ -299,7 +592,7 @@ FX_DustPuffs(const fx_impact_t *im, const vec3_t d, int p, int style, int count)
 		pf.sprite = st[style].sprite;
 		pf.lit = true;
 		pf.lightdir = FX_DirIndex(im->normal);
-		pf.w = pf.h = (float)N;
+		pf.w = pf.h = (float)specN;
 		pf.r = mat->rgba[0];
 		pf.g = mat->rgba[1];
 		pf.b = mat->rgba[2];
@@ -312,7 +605,31 @@ FX_DustPuffs(const fx_impact_t *im, const vec3_t d, int p, int style, int count)
 		VectorSet(pf.accel, 0, 0, st[style].C * i);
 		pf.grow = st[style].G * i / (st[style].L / 1000.0f);
 		pf.arate = -(float)pf.a / (pf.life_ms / 1000.0f);
-		FX_Puff(im->point, &pf);
+		FX_PuffVolume(&pf);
+
+		if (pf.volume)
+		{
+			float s = (float)specN * 4.0f;
+
+			if (s < 11.0f)
+			{
+				s = 11.0f;
+			}
+
+			if (s > 16.0f)
+			{
+				s = 16.0f;
+			}
+
+			pf.w = pf.h = s;
+			pf.life_ms = (style == 2) ? 750 : 900;
+			pf.arate = -(float)pf.a / (pf.life_ms / 1000.0f);
+			pf.grow = 3.0f * (float)i;
+			VectorScale(pf.vel, 0.4f, pf.vel);
+			pf.accel[2] *= 0.4f;
+		}
+
+		FX_SpawnPuff(im, &pf);
 	}
 
 	FX_TraceLog("  dust puffs style %d x%d\n", style, N);
@@ -331,8 +648,20 @@ FX_ConcretePuffs(const fx_impact_t *im, int p)
 		pf.lit = true;
 		pf.life_ms = 600;
 		pf.w = pf.h = p * 1.5f;
-		pf.r = pf.g = pf.b = 200;
 		pf.a = 100;
+
+		if (FX_ImpactLook() && (im->material >= 0) && (im->material < FX_NUM_MATERIALS))
+		{
+			const fx_material_t *mat = &fx_materials[im->material];
+
+			pf.r = mat->rgba[0];
+			pf.g = mat->rgba[1];
+			pf.b = mat->rgba[2];
+		}
+		else
+		{
+			pf.r = pf.g = pf.b = 200;
+		}
 
 		for (k = 0; k < 3; k++)
 		{
@@ -345,7 +674,31 @@ FX_ConcretePuffs(const fx_impact_t *im, int p)
 		pf.avel = C628;
 		pf.grow = p * 1.6667f;
 		pf.arate = -(float)pf.a / 0.6f;
-		FX_Puff(im->point, &pf);
+		FX_PuffVolume(&pf);
+
+		if (pf.volume)
+		{
+			float s = p * 3.5f;
+
+			if (s < 14.0f)
+			{
+				s = 14.0f;
+			}
+
+			if (s > 18.0f)
+			{
+				s = 18.0f;
+			}
+
+			pf.w = pf.h = s;
+			pf.a = 190;
+			pf.life_ms = 900;
+			pf.arate = -190.0f / 0.9f;
+			pf.grow = (float)p * 0.8f;
+			VectorScale(pf.vel, 0.65f, pf.vel);
+		}
+
+		FX_SpawnPuff(im, &pf);
 	}
 
 	FX_TraceLog("  concrete puffs x3 size %.1f\n", p * 1.5f);
@@ -395,6 +748,14 @@ FX_MaterialEffect(const fx_impact_t *im, const vec3_t dir, int power)
 
 	mat = &fx_materials[im->material];
 	shot = (im->markmode == 4) || (im->markmode == 5);
+
+	/* The new look replaces the cotton ball and the wall spark on a hit.
+	   A footstep on stone keeps the old puff. A footstep on dust is two wisps. */
+	if (FX_ImpactLook() && FX_HlImpact(im, mat, shot))
+	{
+		return;
+	}
+
 	VectorCopy(dir, d);
 
 	switch (mat->effect)
@@ -492,8 +853,30 @@ FX_MaterialEffect(const fx_impact_t *im, const vec3_t dir, int power)
 				break;
 			}
 
-			FX_DustPuffs(im, d, power, 2, (power <= 2) ? 1 : 2);
-			FX_GlassShards(im, 10, FX_irand(4, 6));
+			if (FX_ImpactLook())
+			{
+				vec3_t n;
+				float len;
+
+				/* shards only: the dust ball was the cotton on the hole.
+				   The pane model refracts the wall, so the break is the glints. */
+				VectorCopy(im->normal, n);
+				len = VectorNormalize(n);
+
+				if (len < 0.2f)
+				{
+					VectorSet(n, 0, 0, 1);
+				}
+
+				FX_HlGlassGlints(im, n);
+				FX_GlassShards(im, 8, FX_irand(4, 6));
+			}
+			else
+			{
+				FX_DustPuffs(im, d, power, 2, (power <= 2) ? 1 : 2);
+				FX_GlassShards(im, 10, FX_irand(4, 6));
+			}
+
 			FX_PlaySound(84, im->point, 0.6f, 1.0f, -1, 5, 0);
 			break;
 
@@ -548,7 +931,7 @@ static const char *fx_wall_skins[11] = {
 };
 
 static void
-FX_Chunk(const fx_impact_t *im, int model, const char *skin, float q)
+FX_Chunk(const fx_impact_t *im, int model, const char *skin, float q, int material)
 {
 	vec3_t right, up, org, vel, avel, zero = {0, 0, 0};
 	fx_debris_t *dbr;
@@ -560,7 +943,8 @@ FX_Chunk(const fx_impact_t *im, int model, const char *skin, float q)
 	VectorScale(im->normal, FX_flrand(0.1f * q, 2.0f * q), vel);
 	VectorMA(vel, FX_flrand(-q, q), right, vel);
 	VectorMA(vel, FX_flrand(-q, q), up, vel);
-	vel[2] += FX_flrand(100, 300);
+	/* the stock hop (100..300) leaves the frame. The new look arcs the chip out and lets it fall */
+	vel[2] += FX_ImpactLook() ? FX_flrand(45, 120) : FX_flrand(100, 300);
 
 	for (i = 0; i < 3; i++)
 	{
@@ -574,6 +958,34 @@ FX_Chunk(const fx_impact_t *im, int model, const char *skin, float q)
 		dbr->skin = skin;
 		dbr->settle = true;
 		dbr->part = FX_irand(0, FX_DebrisParts(model));
+
+		/* the chunk-argument material, not the surface, when a hit throws both
+		   (a lit panel's wall bits are material 18; its shards are the glass) */
+		if (FX_ImpactLook() && (material >= 0) && (material < FX_NUM_MATERIALS))
+		{
+			const fx_material_t *mat = &fx_materials[material];
+
+			dbr->tint[0] = mat->rgba[0];
+			dbr->tint[1] = mat->rgba[1];
+			dbr->tint[2] = mat->rgba[2];
+			dbr->glass = (skin != NULL) && !strcmp(skin, "glass");
+			/* A refractive shard in a dim room is the wall again. A pale unlit
+			   chip reads as broken glass. Other chips stay lit and small. */
+			if (dbr->glass)
+			{
+				/* Refractive glass copies the wall. The tint is applied only
+				   when the chip is lit, so a pale lit chip is the shard. */
+				dbr->glass = false;
+				dbr->lit = true;
+				dbr->tint[0] = dbr->tint[1] = dbr->tint[2] = 230;
+				dbr->scale = 1.2f;
+			}
+			else
+			{
+				dbr->lit = true;
+				dbr->scale = 0.55f;
+			}
+		}
 	}
 }
 
@@ -619,7 +1031,7 @@ FX_ImpactChunks(const fx_impact_t *im, int material, int count, float scale, int
 
 	for (i = 0; i < count; i++)
 	{
-		FX_Chunk(im, model, skin, scale);
+		FX_Chunk(im, model, skin, scale, material);
 	}
 }
 
@@ -632,7 +1044,7 @@ FX_GlassShards(const fx_impact_t *im, float scale, int count)
 
 	for (i = 0; i < count; i++)
 	{
-		FX_Chunk(im, 1, "glass", scale);
+		FX_Chunk(im, 1, "glass", scale, im->material);
 	}
 }
 

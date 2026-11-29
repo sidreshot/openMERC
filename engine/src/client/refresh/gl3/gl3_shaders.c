@@ -1714,7 +1714,7 @@ static const char* vertexSrcSoFfx = MULTILINE_STRING(
 		out float passFogDist;
 		out vec3 passFxWorld;
 		out float passLiqSky; // r_om_water: how open the sky is over the vertex (gl3_liquid.c, lightmap slot)
-		out vec2 passHeatFlow; // B3: UV flow of this card, or the haze column (origin z, height)
+		out vec2 passHeatFlow; // B3: UV flow of this card, or the haze column (origin z, half height)
 
 		uniform vec4 fogplane; // view forward and -forward . eye
 		uniform vec4 omLiq;    // r_om_water: x mode (0 off), y time
@@ -1783,6 +1783,7 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 
 		// OpenMerc GFX-modern (gl3_post.c): emissive output (x, y, z, mode) and soft particles
 		uniform vec4 omEmis;   // mode 0: (0, 0, 0, a), 1: colour * x, 2: constant xyz
+		uniform vec4 omFxLight; // B2 r_om_fxradiance: y gamma, z capture this draw, w copy colour into the light target
 		uniform vec4 omSoftP;  // projection C, D; depth range min, max
 		uniform vec4 omSoftV;  // 1 / framebuffer size, fade distance, mode (0 off, 1 alpha, 2 colour)
 		uniform vec4 omFxHeat; // B3 r_om_fxheat: x mode (0 off, 1 boil, 3 haze), zw 1/framebuffer size
@@ -2019,6 +2020,7 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 		void main()
 		{
 			vec4 c;
+			vec4 fxTex = vec4(0.0); // B3: the card sample, before fog, for the heat mask
 			vec3 liqN = vec3(0.0, 0.0, 1.0);
 			vec3 liqV = vec3(0.0, 0.0, 1.0);
 			vec4 liqT = vec4(1.0); // r_om_water: the texture sample (the water's colour)
@@ -2057,6 +2059,7 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 				if(omFxHeat.x > 0.5 && omFxHeat.x < 2.5)
 					fxUv = omFxBoilUv(passTexCoord, passHeatFlow, passFxWorld, mod(time, 48.0));
 				vec4 t = texture(tex, fxUv + liqN.xy * 0.03);
+				fxTex = t;
 				liqT = t;
 				c = (texmode == 1) ? t : t * passColor;
 				// A round spark still changes inside the card: the sample wobbles in brightness
@@ -2261,8 +2264,23 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 			// intensity is always 1 here; referenced so the uniCommon block stays active
 			outColor = vec4(c.rgb * intensity, c.a);
 
-			if(omEmis.w > 1.5) outEmissive = vec4(omEmis.xyz, outColor.a);
-			else if(omEmis.w > 0.5) outEmissive = vec4(outColor.rgb * omEmis.x, outColor.a);
+			// B2 r_om_fxradiance: a captured light leaves the scene black and sums in the linear target.
+			// A darkening or multiplying quad copies its colour, so the same blend hits the stored light.
+			if(omFxLight.z > 0.5)
+			{
+				vec3 omLin = pow(max(outColor.rgb, vec3(0.0)), vec3(max(omFxLight.y, 0.001)));
+				outFxLight = vec4(omLin, 1.0);
+				if(omEmis.w > 1.5) outEmissive = vec4(omEmis.xyz, outColor.a);
+				else if(omEmis.w > 0.5) outEmissive = vec4(omLin * omEmis.x, outColor.a);
+				else outEmissive = vec4(0.0, 0.0, 0.0, outColor.a);
+				outColor.rgb = vec3(0.0);
+			}
+			else
+			{
+				if(omEmis.w > 1.5) outEmissive = vec4(omEmis.xyz, outColor.a);
+				else if(omEmis.w > 0.5) outEmissive = vec4(outColor.rgb * omEmis.x, outColor.a);
+				if(omFxLight.w > 0.5) outFxLight = vec4(outColor.rgb, outColor.a);
+			}
 			// r_om_water: wetness 1 marks the rippled water for the traced reflection (it rebuilds the same normal)
 			if(omFxMat.x > 0.0) outMaterial = vec4(omFxMat.x, omFxMat.x * omFxMat.y, (omLiq.x > 0.5) ? 1.0 : 0.0, outColor.a);
 		}

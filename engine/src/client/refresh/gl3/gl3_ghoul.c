@@ -1206,6 +1206,14 @@ GL3_Ghoul_DrawEntity(entity_t *e, sofentity_t *se)
 		}
 	}
 
+	/* E6: the chunk's material colour, after the overbright scale of the light */
+	if (flags & SOF_RF_OMTINT)
+	{
+		P.lightColor[0] *= e->om_tint[0];
+		P.lightColor[1] *= e->om_tint[1];
+		P.lightColor[2] *= e->om_tint[2];
+	}
+
 	/* the GL state of the Ghoul call: fixed function, the view's matrices */
 	if (ff_emulated)
 	{
@@ -1430,12 +1438,14 @@ GL3_Ghoul_DrawEntity(entity_t *e, sofentity_t *se)
 
 	GL3_GhoulEmu_TakeRound();
 	GL3_CSM_SetCasterKey((short)(e->frame & 0xFFFF), e->origin);
+	GL3_GhoulEmu_Shard((flags & SOF_RF_OMGLASS) ? 1 : 0);
 	{
 		int mark = GL3_SoF_ModelLightMark();
 
 		Ghl_Draw(inst, &P);
 		GL3_SoF_ModelLightsDrawn(inst, mark);
 	}
+	GL3_GhoulEmu_Shard(0);
 	GL3_CSM_SetCasterKey(0, NULL);
 
 	if (ff_emulated)

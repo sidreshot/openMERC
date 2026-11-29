@@ -31,6 +31,8 @@ typedef sofquadchain_t sof_quadchain_t;
 #define AQ_DARKEN SOF_AQ_DARKEN
 #define AQ_NOZ SOF_AQ_NODEPTH
 #define AQ_DRAWN SOF_AQ_DRAWN         /* set by the renderer, never cleared */
+#define AQ_VOLUME SOF_AQ_VOLUME       /* lit as a ball even when r_om_fxvolume is off */
+#define AQ_NOVOLUME SOF_AQ_NOVOLUME   /* stay a flat card even when r_om_fxvolume is on */
 
 #define AQ_DIR_DEFAULT 255
 

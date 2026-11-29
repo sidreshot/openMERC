@@ -76,6 +76,10 @@ typedef struct entity_s {
 
 	struct image_s	*skin; /* NULL for inline skin */
 	int		flags;
+
+	/* OpenMerc: rgb 0..1, applied only when SOF_RF_OMTINT is set (a black
+	   material is a real tint, so 0,0,0 is not "no tint") */
+	float	om_tint[3];
 } entity_t;
 
 typedef struct {

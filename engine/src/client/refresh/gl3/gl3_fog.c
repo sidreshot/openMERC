@@ -1304,6 +1304,9 @@ GL3_Fog_NumRegions(void)
  * opacity, then 5 half-spaces (inside normal, dist) from the boundary planes;
  * unused ones are always inside. The extinction is 2 / the distance at which
  * the overlay reaches its maximum (start + range * max alpha, squared units).
+ * A short distance inside a long box is stretched along that box, so the march
+ * is not already opaque one doorway in. A floor or ceiling plane of a
+ * height-falloff box is left open: the march feathers 80 units above the top.
  */
 int
 GL3_Fog_VolumeRegions(float *out, int max)
@@ -1382,9 +1385,38 @@ GL3_Fog_VolumeRegions(float *out, int max)
 				float *o = out + written * 32;
 				float start, range, maxalpha, color[4], full;
 
+				float span, along;
+
 				Params(r, &start, &range, &maxalpha, color);
 				full = start + range * maxalpha;
-				full = (full > 1) ? sqrtf(full) : 1;
+				full = (full > 1.0f) ? sqrtf(full) : 1.0f;
+				/* range is squared units, so a range of 10 is full opacity in one doorway.
+				   In a long box the march reaches that same opacity along the box. */
+				span = bx[0] - bm[0];
+				if ((bx[1] - bm[1]) > span)
+				{
+					span = bx[1] - bm[1];
+				}
+
+				if ((full < 96.0f) && (span > full * 4.0f))
+				{
+					along = span * 0.30f;
+
+					if (along < 160.0f)
+					{
+						along = 160.0f;
+					}
+
+					if (along > 480.0f)
+					{
+						along = 480.0f;
+					}
+
+					if (along > full)
+					{
+						full = along;
+					}
+				}
 
 				VectorCopy(bm, o);
 				o[3] = 2.0f / full;
@@ -1407,6 +1439,13 @@ GL3_Fog_VolumeRegions(float *out, int max)
 						cplane_t *p = r->planes[k];
 						float lo = 1e30f, hi = -1e30f;
 						int c;
+
+						/* a height-falloff box feathers above its top in the march; a floor or
+						   ceiling plane would cut that feather back to the hard edge */
+						if ((r->flags & 2) && (fabsf(p->normal[2]) > 0.7f))
+						{
+							continue;
+						}
 
 						/* the inside is the side holding most of this pocket */
 						for (c = 0; c < 8; c++)

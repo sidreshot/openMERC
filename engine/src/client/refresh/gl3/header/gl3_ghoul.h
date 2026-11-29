@@ -175,6 +175,7 @@ extern float (*gl3_ghoul_trace)(const float *start, const float *end);
 qboolean GL3_GhoulEmu_FF(ghlff_t *out);
 void *GL3_GhoulEmu_Table(void);
 void GL3_GhoulEmu_Begin(void);
+void GL3_GhoulEmu_Shard(int on); /* E6: this entity's meshes reflect like glass */
 void GL3_GhoulEmu_SetEntityGlow(float glow);
 void GL3_GhoulEmu_SetRegionFog(qboolean on); /* E19 r_om_fogpix */
 void GL3_GhoulEmu_SetCsm(qboolean capture, qboolean replace);

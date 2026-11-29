@@ -178,6 +178,9 @@ GL3_SoF_RegisterCvars(void)
 	Get("r_om_bloom_ghoulmin", "0.5", CVAR_ARCHIVE);
 	Get("r_om_bloom_fullbright", "1", CVAR_ARCHIVE);
 	Get("r_om_bloom_fx", "1", CVAR_ARCHIVE);
+	Get("r_om_fxheat", "-1", CVAR_ARCHIVE); /* B3: -1 follows High; 0 is the original sprite */
+	Get("r_om_fxradiance", "1", CVAR_ARCHIVE); /* B2: additive effects summed as linear light */
+	Get("r_om_fximpact", "-1", CVAR_ARCHIVE); /* E6: -1 follows High; ApplyPreset resolves it */
 	Get("r_om_bloom_fromscene", "0", CVAR_ARCHIVE);
 	Get("r_om_volfog", "1", CVAR_ARCHIVE);
 	Get("r_om_volfog_quality", "1", CVAR_ARCHIVE); /* 2 looked the same */
@@ -205,7 +208,6 @@ GL3_SoF_RegisterCvars(void)
 	Get("r_om_softparticles", "0", CVAR_ARCHIVE);
 	Get("r_om_softparticles_dist", "12", CVAR_ARCHIVE);
 	Get("r_om_softparticles_add", "1", CVAR_ARCHIVE);
-	Get("r_om_fxheat", "-1", CVAR_ARCHIVE); /* B3: -1 follows High; 0 is the original sprite */
 	Get("r_om_ppfog", "1", CVAR_ARCHIVE); /* the SoF overlay rule per pixel, one batch (gl3_fog.c): default since the 2026-11-04 audit */
 	Get("r_om_overbright", "0", CVAR_ARCHIVE); /* non-original; menu must label it */
 	Get("r_om_overbright_scale", "2", CVAR_ARCHIVE);

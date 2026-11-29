@@ -1876,6 +1876,7 @@ CLFX_Init(void)
 	Cmd_AddCommand("fx_save", FX_Save_f);
 	Cmd_AddCommand("fx_load", FX_Load_f);
 	Cmd_AddCommand("om_fxselftest", FX_SelfTest_f); /* OpenMerc test vectors */
+	Cmd_AddCommand("om_fxhit", FX_Hit_f); /* the same TE 6 hit, placed in front of the view */
 	Cmd_AddCommand("om_fxpool", FX_Pool_f);
 	Cmd_AddCommand("om_fxmeatdemo", FX_MeatDemo_f);
 	Cmd_AddCommand("om_fxplay", FX_Play_f);
@@ -1901,6 +1902,7 @@ CLFX_Shutdown(void)
 	Cmd_RemoveCommand("fx_save");
 	Cmd_RemoveCommand("fx_load");
 	Cmd_RemoveCommand("om_fxselftest");
+	Cmd_RemoveCommand("om_fxhit");
 	Cmd_RemoveCommand("om_fxpool");
 	Cmd_RemoveCommand("om_fxmeatdemo");
 	Cmd_RemoveCommand("om_fxplay");
@@ -1974,6 +1976,8 @@ FX_Step(float dt)
 
 /* at most 0.2 s of catch-up per frame; every step integrates a full step,
    the clock is clamped to the client time (SPEC-400 Timebase item 2) */
+float fx_clock_dt;
+
 int
 FX_AdvanceClock(float *now, float ctime, float dt, void (*step)(float))
 {
@@ -1988,6 +1992,17 @@ FX_AdvanceClock(float *now, float ctime, float dt, void (*step)(float))
 	   client time (10 + 3/60 < 10.05f) and would run one step too many */
 	while (*now < ctime - 0.0001f)
 	{
+		float keep = ctime - *now;
+
+		/* The step below is still a full dt (1.07f). fx_clock_dt is only the
+		   slice the clock will keep, for cards that asked to follow fx time. */
+		if (keep > dt)
+		{
+			keep = dt;
+		}
+
+		fx_clock_dt = keep;
+
 		if (step)
 		{
 			step(dt);

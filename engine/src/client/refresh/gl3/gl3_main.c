@@ -2558,22 +2558,22 @@ GL3_RenderView(refdef_t *fd)
 	GL3_DrawWorld();
 	GL3_Post_ProfMark("world");
 
-	/* GFX-modern: depth of the world for soft particles */
-	GL3_Post_DepthCopy();
-	/* the volumetric fog's half-size march while the scene pass is broken for the copy anyway */
-	GL3_Post_VolFogMarch();
-
-	/* fog overlay for the faces collected by the world walk, with shimmer and far wall */
+	/* Fog overlay of the faces collected by the world walk, before solid models, so a model in
+	   front of a fogged face covers the overlay. With r_om_fogpix this pass only notes the far wall. */
 	GL3_Fog_DrawPass(true);
 	/* Models and the shadows they cast used to be drawn after the screen fog, so a body and its
-	   ground shadow sat on top of the fog. They are drawn first. The pass then fogs them with the
-	   world, from the depth they wrote. The view weapon stays in the sorted pass. */
-	if (GL3_FX_DrawCoveredEntities())
-	{
-		GL3_Post_DepthStale();
-	}
+	   ground shadow sat on top of the fog. They are drawn first. The view weapon stays in the sorted pass.
+	   They are also drawn before the depth copy: the volume march and the screen fog both read it.
+	   A door drawn after the march wore the fog of the wall behind it. */
+	GL3_FX_DrawCoveredEntities();
 
-	/* E19 r_om_fogpix: the regions' fog over the world, the solid models and the sky, per pixel */
+	/* Depth of the world and those models, for soft particles, the volume march and the screen fog. */
+	GL3_Post_DepthCopy();
+	/* Half-size march while the scene pass is already broken for the copy. */
+	GL3_Post_VolFogMarch();
+
+	/* E19 r_om_fogpix: the regions' fog over the world, the solid models and the sky, per pixel.
+	   When the march owns this frame it is skipped, so the same colour is not painted twice. */
 	GL3_Post_RegionFog();
 	GL3_Post_ProfMark("fogov");
 
@@ -2605,6 +2605,10 @@ GL3_RenderView(refdef_t *fd)
 	/* GFX-modern: ambient occlusion of the finished opaque view (r_om_ssao) */
 	GL3_Post_SSAO();
 	GL3_Post_ProfMark("ssao");
+
+	/* B2: additive fire and flashes, summed as linear light, once (r_om_fxradiance) */
+	GL3_FxLight_Composite();
+	GL3_Post_ProfMark("fxlight");
 
 	/* GFX-modern: screen-space reflections on reflective and wet faces (r_om_ssr) */
 	GL3_Post_SSR();
@@ -2679,6 +2683,8 @@ static const presetkey_t preset_minimal[] = {
 	{"r_om_tess", "0"}, {"r_om_ppl_models", "0"}, {"r_om_look", "0"}, {"r_om_worldlite", "1"},
 	{"r_om_ssao_full", "0"}, {"r_om_tess_models", "0"}, {"r_om_tess_round", "0"}, {"r_om_tess_weapon", "0"},
 	{"r_om_glints", "0"}, {"r_om_skyrays", "0"}, {"r_om_softparticles", "0"}, {"r_om_fxheat", "0"},
+	{"r_om_fxradiance", "0"},
+	{"r_om_fximpact", "0"},
 	{NULL, NULL}};
 
 static const presetkey_t preset_low[] = {
@@ -2700,6 +2706,8 @@ static const presetkey_t preset_low[] = {
 	{"r_om_worldlite", "1"},
 	{"r_om_ssao_full", "0"}, {"r_om_tess_models", "0"}, {"r_om_tess_round", "0"}, {"r_om_tess_weapon", "0"},
 	{"r_om_glints", "1"}, {"r_om_skyrays", "1"}, {"r_om_softparticles", "1"}, {"r_om_fxheat", "0"},
+	{"r_om_fxradiance", "0"},
+	{"r_om_fximpact", "0"},
 	{NULL, NULL}};
 
 static const presetkey_t preset_medium[] = {
@@ -2718,6 +2726,8 @@ static const presetkey_t preset_medium[] = {
 	{"r_om_tess", "8"}, {"r_om_ppl_models", "1"}, {"r_om_look", "1"}, {"r_om_worldlite", "0"},
 	{"r_om_ssao_full", "0"}, {"r_om_tess_models", "2"}, {"r_om_tess_round", "1"}, {"r_om_tess_weapon", "1"},
 	{"r_om_glints", "1"}, {"r_om_skyrays", "1"}, {"r_om_softparticles", "1"}, {"r_om_fxheat", "0"},
+	{"r_om_fxradiance", "1"},
+	{"r_om_fximpact", "0"},
 	{NULL, NULL}};
 
 static const presetkey_t preset_high[] = { /* every quality setting at the top of its menu range */
@@ -2736,6 +2746,8 @@ static const presetkey_t preset_high[] = { /* every quality setting at the top o
 	{"r_om_tess", "8"}, {"r_om_tess_models", "3"}, {"r_om_tess_round", "1"}, {"r_om_tess_weapon", "3"},
 	{"r_om_ppl_models", "1"}, {"r_om_look", "1"}, {"r_om_worldlite", "0"},
 	{"r_om_glints", "1"}, {"r_om_skyrays", "1"}, {"r_om_softparticles", "1"}, {"r_om_fxheat", "1"},
+	{"r_om_fxradiance", "1"},
+	{"r_om_fximpact", "1"},
 	{NULL, NULL}};
 
 /* the tone of the picture: on phones minimal and low get the bright, saturated one in the spirit of the PlayStation
@@ -2865,6 +2877,39 @@ PresetForGPU(void)
 }
 #endif
 
+/* r_om_fximpact -1 follows the preset already in the config: on for High, off otherwise.
+   A preset that was applied before this key existed does not run ApplyPresetKeys again. */
+static void
+ResolveImpactLook(cvar_t *preset)
+{
+	static cvar_t *impact;
+	static int done;
+
+	if (done)
+	{
+		return;
+	}
+
+	if (!impact)
+	{
+		impact = ri.Cvar_Get("r_om_fximpact", "-1", CVAR_ARCHIVE);
+	}
+
+	if (impact->value >= 0.0f)
+	{
+		done = 1;
+		return;
+	}
+
+#ifdef YQ2_GL3_GLES3
+	ri.Cvar_Set("r_om_fximpact", "0");
+	(void)preset;
+#else
+	ri.Cvar_Set("r_om_fximpact", ((int)preset->value == 3) ? "1" : "0");
+#endif
+	done = 1;
+}
+
 static void
 ApplyPreset(void)
 {
@@ -2900,8 +2945,8 @@ ApplyPreset(void)
 		preset->modified = true; /* a preset from the config applies at start */
 	}
 
-	/* B3: -1 follows this preset even when the key table is not applied again. */
 	GL3_FxHeat_Resolve();
+	ResolveImpactLook(preset);
 
 	if (!preset->modified)
 	{
@@ -2943,14 +2988,15 @@ ApplyPreset(void)
 	ApplyPresetKeys(set);
 
 #ifdef YQ2_GL3_GLES3
+	/* the shared High row would turn the new impact look on; GLES keeps the original */
+	ri.Cvar_Set("r_om_fximpact", "0");
+	ri.Cvar_Set("r_om_fxheat", "0"); /* B3: phones keep the original sprite */
 	ApplyPresetKeys(((p == 1) || (p == 4)) ? preset_tone_vivid : preset_tone_normal);
 
 	if ((p == 1) || (p == 4))
 	{
 		ApplyPresetKeys(preset_aa_light);
 	}
-
-	ri.Cvar_Set("r_om_fxheat", "0"); /* B3: phones keep the original sprite */
 #else
 	ApplyPresetKeys(preset_tone_normal);
 

@@ -39,6 +39,11 @@
 #define SOF_RF_CASTSHADOW 0x00001000
 #define SOF_RF_GHOUL 0x00400000
 #define SOF_RF_AMBIENTONLY 0x10000000
+/* OpenMerc: debris tint and a glass-shard reflection. High bits, not in the
+   SPEC-002 flag table, so a server renderfx copied onto entity_t.flags
+   (cl_ghoul.c, cl_entities.c) does not set them. */
+#define SOF_RF_OMTINT 0x01000000
+#define SOF_RF_OMGLASS 0x02000000
 
 /* frame flags (refdef rdflags) */
 #define SOF_RDF_UNDERWATER 0x1
@@ -58,6 +63,9 @@
 #define SOF_AQ_DARKEN 0x0400
 #define SOF_AQ_NODEPTH 0x0800
 #define SOF_AQ_DRAWN 0x1000
+/* OpenMerc: force or refuse the volume ball (gl3_fx.c). Free above DRAWN. */
+#define SOF_AQ_VOLUME 0x2000
+#define SOF_AQ_NOVOLUME 0x4000
 
 /* print levels of import 0x20 */
 #define SOF_PRINT_ALL 0
