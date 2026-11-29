@@ -425,7 +425,8 @@ static const char *fx_sprite_names[FX_NUM_SPRITES] = {
 	"bubble", "pipeleft", "bhole_glass3", "slash", "ring2", "beam", "flash1", "mflash3",
 	"mflash4", "flare2", "smoke3", "bhole_mtl", "bhole_wd", "minimiflash1",
 	"minimiflash2", "minimiflash3", "expfire1", "expfire2", "expfire3", "expfire4",
-	"smkgrn", "smkgry", "smkwht", "firestreak", "whitestreak", "puddle"
+	"smkgrn", "smkgry", "smkwht", "firestreak", "whitestreak", "puddle",
+	"omchip", "omchipb", "omfleck", "omfleckb", "omsmk", "omvista", "omvistab"
 };
 
 static char fx_sprite_paths[FX_NUM_SPRITES][MAX_QPATH];

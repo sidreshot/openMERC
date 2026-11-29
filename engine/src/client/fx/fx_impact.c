@@ -284,16 +284,6 @@ FX_HlCone(const vec3_t n, float speed, float spread, vec3_t out)
 	VectorMA(out, FX_flrand(-spread, spread) * speed, up, out);
 }
 
-/* Lift a material byte toward white. Additive is texture times this colour, and
-   a dark texel on a dark wall would not read as dust. */
-static int
-FX_HlLift(int c)
-{
-	int v = (c * 2 + 255) / 3;
-
-	return v > 255 ? 255 : v;
-}
-
 /* Additive cards, the same kind the map's sparks draw. The volume bit does not
    make a ball out of an additive card. The renderer uses it to skip the soft
    fade, which wipes a card born on the face (the fade distance is about 24).
@@ -331,66 +321,231 @@ FX_HlCard(const vec3_t org, const vec3_t vel, int sprite, float size, float wide
 	}
 }
 
-/* smkwht peaks near white. Two additive cards stack, so one puff at a
-   pulled-down tint stays dust instead of a flash. */
+/* Surface colour times a ramp, the way Half-Life 2 tints a fleck. A lift toward
+   white turns a dark wall into a pale cloud. */
 static int
-FX_HlDustByte(int c)
+FX_HlScale(int c, float lo, float hi)
 {
-	return FX_HlLift(c) * 3 / 4;
-}
+	int v = (int)((float)c * FX_flrand(lo, hi) + 0.5f);
 
-/* Half-Life 2's dust capper lives 1.0–1.5 s and drifts off the face slowly
-   (2–24 units/s). Its size is a square radius of 4–8 that grows to four times
-   that. smkwht is a soft grey cloud. dirt's colour is flat noise, and additive
-   blending ignores the alpha, so dirt reads as speckles. */
-static void
-FX_HlDust(const fx_impact_t *im, const vec3_t n, int count, float smin, float smax)
-{
-	const fx_material_t *mat = &fx_materials[im->material];
-	int i;
-	int r = FX_HlDustByte(mat->rgba[0]);
-	int g = FX_HlDustByte(mat->rgba[1]);
-	int b = FX_HlDustByte(mat->rgba[2]);
-
-	for (i = 0; i < count; i++)
+	if (v < 0)
 	{
-		vec3_t org, vel;
-		float life = FX_flrand(1200.0f, 1500.0f);
-		float size = FX_flrand(smin, smax);
-		/* radius at death is four times the start, same as the capper */
-		float grow = size * 3.0f / (life / 1000.0f);
-
-		FX_HlCone(n, FX_flrand(8.0f, 28.0f), 0.8f, vel);
-		vel[2] -= FX_flrand(4.0f, 16.0f);
-		/* Half-Life 2 plants the capper about 2 units off the face. */
-		VectorMA(im->point, 2.0f, n, org);
-		FX_HlCard(org, vel, 53, size, 1.0f, r, g, b, life, grow, -40.0f);
+		return 0;
 	}
+
+	return v > 255 ? 255 : v;
 }
 
-/* Half-Life 2 flecks live 3 s at 64–128 units/s, gravity 800, and keep their
-   size. Shrinking them on top of a third-of-a-second life made the hit a blink. */
+/* Half-Life 2 adds the spray per axis and does not renormalise, so a hard hit
+   on a slanted face stays wide. */
 static void
-FX_HlFlecks(const fx_impact_t *im, const vec3_t n, int count, float speed)
+FX_HlSpread(const vec3_t n, float spray, float speed, vec3_t vel)
+{
+	vel[0] = (n[0] + FX_flrand(-spray, spray)) * speed;
+	vel[1] = (n[1] + FX_flrand(-spray, spray)) * speed;
+	vel[2] = (n[2] + FX_flrand(-spray, spray)) * speed;
+}
+
+/* Alpha card on the face. NOVOLUME keeps the flat chip: the volume fan is the
+   round cloud. VOLUME is set as well so the soft fade (about 24 units) does
+   not erase a card born on the surface. */
+static fx_part_t *
+FX_HlFace(const vec3_t org, const vec3_t vel, int sprite, float size,
+		int r, int g, int b, int a, float life, float grow, float az)
+{
+	fx_puff_t pf;
+	fx_part_t *p;
+
+	FX_PuffInit(&pf);
+	pf.sprite = sprite;
+	pf.novolume = true;
+	pf.h = pf.w = size;
+	pf.r = r;
+	pf.g = g;
+	pf.b = b;
+	pf.a = a;
+	pf.life_ms = life;
+	pf.grow = grow;
+	pf.arate = -(float)a / (life / 1000.0f);
+	pf.rot = FX_flrand(0, 6.2832f);
+	pf.avel = FX_flrand(-6.0f, 6.0f);
+	VectorCopy(vel, pf.vel);
+	VectorSet(pf.accel, 0, 0, az);
+	p = FX_Puff(org, &pf);
+
+	if (p)
+	{
+		p->q.flags |= AQ_VOLUME;
+		p->clocked = true;
+		p->a0 = (float)p->alpha;
+	}
+
+	return p;
+}
+
+/* MIN(1, color * ramp) * 255. color is the material rgb, the stand-in for
+   GetColorForSurface (lit diffuse times the texture). */
+static int
+FX_HlTint(int base, float ramp)
+{
+	int v = (int)((float)base * ramp + 0.5f);
+
+	if (v < 0)
+	{
+		return 0;
+	}
+
+	return v > 255 ? 255 : v;
+}
+
+/* normal plus per-axis noise. FX_DebrisFlecks does not normalise this before
+   scaling it into a velocity. */
+static void
+FX_HlDir(const vec3_t n, float spread, vec3_t dir)
+{
+	dir[0] = n[0] + FX_flrand(-spread, spread);
+	dir[1] = n[1] + FX_flrand(-spread, spread);
+	dir[2] = n[2] + FX_flrand(-spread, spread);
+}
+
+/* HL2 2004 PC FX_DebrisFlecks (c_impact_effects.cpp), scale 1. Concrete, tile
+   and wood take this path. cl_new_impact_effects (the later impact_concrete
+   smoke at 400..800) is a different effect and is not this.
+   Flecks: 4..16, spray 0.4, speed (64..128)*(3-size), size 1..2, life 3 s,
+   gravity 800, dampen 0.3, colour = surface * (0.75..1.25). Born at +1 normal.
+   Dust, all particle/particle_smokegrenade, born at +2 normal:
+   two puffs, life 1 s, size (2..4) grown *8, speed (2..24)*(i+1) along
+   normal±0.8, then world z -= (8..32)*(i+1), alpha 100..200.
+   four grit, life 0.25..0.5, size (1..4) grown *4, speed 8..32, world z -=
+   8..64, alpha 255. Source draws these with effects/blood; that texture is a
+   red splat, so here they use the dust sprite and the surface colour.
+   one cap, life 1..1.5, size (4..8) grown *4, speed 2..24, world z replaced
+   by -2..2, alpha 100..200.
+   Dirt and sand in that file call FX_DustImpact, whose 250..1500 launch only
+   stays put because CDustParticle decays speed to 0.0001 inside 0.5 s. This
+   client has no such drag, so a sand shot uses this same slow dust. */
+static void
+FX_HlConcrete(const fx_impact_t *im, const vec3_t n)
+{
+	const byte *rgba = fx_materials[im->material].rgba;
+	int i, flecks = FX_irand(4, 16);
+	float spray = 0.4f;
+	vec3_t spawn, dustorg;
+	fx_part_t *p;
+
+	VectorMA(im->point, 1.0f, n, spawn);
+	VectorMA(im->point, 2.0f, n, dustorg);
+
+	for (i = 0; i < flecks; i++)
+	{
+		vec3_t dir, vel;
+		int size = FX_irand(1, 2);
+		float ramp = FX_flrand(0.75f, 1.25f);
+		float speed = FX_flrand(64.0f, 128.0f) * (float)(3 - size);
+
+		FX_HlDir(n, spray, dir);
+		VectorScale(dir, speed, vel);
+		p = FX_HlFace(spawn, vel, FX_irand(0, 1) ? 59 : 60, (float)size,
+				FX_HlTint(rgba[0], ramp), FX_HlTint(rgba[1], ramp),
+				FX_HlTint(rgba[2], ramp), 255, 3000.0f, 0.0f, -800.0f);
+
+		if (p)
+		{
+			p->physics = true;
+			p->elasticity = 0.3f;
+			VectorSet(p->bmin, -1.0f, -1.0f, -1.0f);
+			VectorSet(p->bmax, 1.0f, 1.0f, 1.0f);
+			/* m_flRollDelta is 0..360 and the renderer feeds it to SinCos. */
+			p->avel = FX_flrand(0.0f, 360.0f);
+		}
+	}
+
+	for (i = 0; i < 2; i++)
+	{
+		vec3_t dir, vel;
+		int start = FX_irand(2, 4);
+		float life = 1.0f;
+		float ramp = FX_flrand(0.5f, 1.25f);
+
+		FX_HlDir(n, 0.8f, dir);
+		VectorScale(dir, FX_flrand(2.0f, 24.0f) * (float)(i + 1), vel);
+		vel[2] -= FX_flrand(8.0f, 32.0f) * (float)(i + 1);
+		p = FX_HlFace(dustorg, vel, 61, (float)start,
+				FX_HlTint(rgba[0], ramp), FX_HlTint(rgba[1], ramp),
+				FX_HlTint(rgba[2], ramp), FX_irand(100, 200), life * 1000.0f,
+				(float)(start * 8 - start) / life, 0.0f);
+
+		if (p)
+		{
+			p->avel = FX_flrand(-1.0f, 1.0f);
+		}
+	}
+
+	for (i = 0; i < 4; i++)
+	{
+		vec3_t dir, vel;
+		int start = FX_irand(1, 4);
+		float life = FX_flrand(0.25f, 0.5f);
+		float ramp = FX_flrand(0.5f, 1.25f);
+
+		FX_HlDir(n, 0.8f, dir);
+		VectorScale(dir, FX_flrand(8.0f, 32.0f), vel);
+		vel[2] -= FX_flrand(8.0f, 64.0f);
+		p = FX_HlFace(dustorg, vel, 61, (float)start,
+				FX_HlTint(rgba[0], ramp), FX_HlTint(rgba[1], ramp),
+				FX_HlTint(rgba[2], ramp), 255, life * 1000.0f,
+				(float)(start * 4 - start) / life, 0.0f);
+
+		if (p)
+		{
+			p->avel = FX_flrand(-2.0f, 2.0f);
+		}
+	}
+
+	{
+		vec3_t dir, vel;
+		int start = FX_irand(4, 8);
+		float life = FX_flrand(1.0f, 1.5f);
+		float ramp = FX_flrand(0.5f, 1.25f);
+
+		FX_HlDir(n, 0.8f, dir);
+		VectorScale(dir, FX_flrand(2.0f, 24.0f), vel);
+		vel[2] = FX_flrand(-2.0f, 2.0f);
+		p = FX_HlFace(dustorg, vel, 61, (float)start,
+				FX_HlTint(rgba[0], ramp), FX_HlTint(rgba[1], ramp),
+				FX_HlTint(rgba[2], ramp), FX_irand(100, 200), life * 1000.0f,
+				(float)(start * 4 - start) / life, 0.0f);
+
+		if (p)
+		{
+			p->avel = FX_flrand(-2.0f, 2.0f);
+		}
+	}
+
+	FX_TraceLog("  hl concrete flecks %d dust 7\n", flecks);
+}
+
+/* A step on dust: two short wisps. The shot burst would read as a bullet hole. */
+static void
+FX_HlFoot(const fx_impact_t *im, const vec3_t n)
 {
 	const fx_material_t *mat = &fx_materials[im->material];
 	int i;
-	/* Dimmer than the puff. A full sparkpart core is a lamp, not a chip. */
-	int r = mat->rgba[0] * 3 / 4;
-	int g = mat->rgba[1] * 3 / 4;
-	int b = mat->rgba[2] * 3 / 4;
 
-	for (i = 0; i < count; i++)
+	for (i = 0; i < 2; i++)
 	{
 		vec3_t org, vel;
-		float life = 3000.0f;
-		/* fleck radius is 1 or 2; the quad's half-extent is that radius */
-		float size = FX_flrand(1.0f, 2.0f);
+		float life = FX_flrand(500.0f, 800.0f);
+		float size = FX_flrand(2.0f, 3.5f);
 
-		FX_HlCone(n, speed * FX_flrand(0.7f, 1.6f), 0.6f, vel);
-		/* flecks leave the face about 1 unit out */
-		VectorMA(im->point, 1.0f, n, org);
-		FX_HlCard(org, vel, 10, size, 1.0f, r, g, b, life, 0.0f, -800.0f);
+		FX_HlSpread(n, 0.5f, FX_flrand(4.0f, 14.0f), vel);
+		vel[2] -= FX_flrand(4.0f, 12.0f);
+		VectorMA(im->point, 2.0f, n, org);
+		FX_HlFace(org, vel, 53, size,
+				FX_HlScale(mat->rgba[0], 0.5f, 1.0f),
+				FX_HlScale(mat->rgba[1], 0.5f, 1.0f),
+				FX_HlScale(mat->rgba[2], 0.5f, 1.0f),
+				FX_irand(120, 180), life, size * 2.0f / (life / 1000.0f), -20.0f);
 	}
 }
 
@@ -453,14 +608,15 @@ FX_HlImpact(const fx_impact_t *im, const fx_material_t *mat, qboolean shot)
 	switch (mat->effect)
 	{
 		case FXM_DUST:
-			FX_HlDust(im, n, 1, shot ? 4.0f : 2.0f, shot ? 8.0f : 4.0f);
-
 			if (shot)
 			{
-				FX_HlFlecks(im, n, 6, 100.0f);
+				FX_HlConcrete(im, n);
+			}
+			else
+			{
+				FX_HlFoot(im, n);
 			}
 
-			FX_TraceLog("  hl dust x1 flecks %d\n", shot ? 6 : 0);
 			return true;
 
 		case FXM_CONCRETE:
@@ -469,9 +625,7 @@ FX_HlImpact(const fx_impact_t *im, const fx_material_t *mat, qboolean shot)
 				return false;
 			}
 
-			FX_HlDust(im, n, 1, 4.0f, 8.0f);
-			FX_HlFlecks(im, n, 8, 110.0f);
-			FX_TraceLog("  hl concrete dust x1 flecks x8\n");
+			FX_HlConcrete(im, n);
 			return true;
 
 		case FXM_METAL:

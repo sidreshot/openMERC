@@ -1481,7 +1481,7 @@ public:
 			}
 		}
 		// 11.5 hit effects (SPEC-AMEND-005 G3.7, G3.6): the per-hit debris puff — TE 18 at the damage point.
-		// Direction is the shot, so the client sprays blood through the wound instead of stone chips.
+		// Direction is the shot. The client turns it around and sprays blood back out of the wound.
 		// irand(0, 5) chunks (0 is sent too) of size class 4, flesh (32), no extents, material 35, through the
 		// game-wide TE 18 filter — then the blood splat (TE 3) from the blood point on every hit that has one
 		if (h.point[0] != 0 || h.point[1] != 0 || h.point[2] != 0)

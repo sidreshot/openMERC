@@ -985,17 +985,27 @@ FX_BloodDrop(const vec3_t org, const vec3_t vel, float size, int bright, int alp
 	pf.life_ms = life;
 	VectorCopy(vel, pf.vel);
 	VectorSet(pf.accel, 0, 0, -640);
+	pf.novolume = true;
 	pf.rot = FX_RandRot();
 	pf.avel = FX_flrand(-6.0f, 6.0f);
 	pf.grow = size * 0.35f;
 	pf.arate = -(float)alpha / (life / 1000.0f);
-	FX_Puff(org, &pf);
+	{
+		fx_part_t *p = FX_Puff(org, &pf);
+
+		if (p)
+		{
+			/* Same pair as a wall chip: no lit ball, and no soft fade into the body. */
+			p->q.flags |= AQ_VOLUME;
+			p->clocked = true;
+			p->a0 = (float)p->alpha;
+		}
+	}
 }
 
-/* A shot on a body used to throw chunks_rock. That model has no flesh skin
-   (brwn_lt, brwn_dk, grey_lt, grey_dk), so the bits kept the stone texture and
-   fell out of the wound like sand. This is a cone along the shot, a shorter
-   burst back toward the shooter, and a few heavy drops that arc. */
+/* A shot on a body used to throw chunks_rock, then a jet along the shot that
+   left the far side of the body. Half-Life 2 leaves the wound toward the
+   shooter. axis here is that way out. A gore burst has no shot, so it rises. */
 static void
 FX_BloodSpray(const vec3_t org, const vec3_t dir)
 {
@@ -1010,48 +1020,51 @@ FX_BloodSpray(const vec3_t org, const vec3_t dir)
 	{
 		VectorSet(axis, 0, 0, 1);
 	}
+	else
+	{
+		VectorScale(axis, -1.0f, axis);
+	}
 
 	FX_Perpendicular(axis, side);
 	CrossProduct(axis, side, up);
 
-	for (i = 0; i < 18; i++)
+	for (i = 0; i < 8; i++)
 	{
-		sp = FX_flrand(220.0f, 520.0f);
+		sp = FX_flrand(36.0f, 110.0f);
 		VectorScale(axis, sp, v);
-		VectorMA(v, FX_flrand(-0.7f, 0.7f) * sp, side, v);
-		VectorMA(v, FX_flrand(-0.7f, 0.7f) * sp, up, v);
-		VectorMA(org, 10.0f, axis, at);
-		FX_BloodDrop(at, v, FX_flrand(2.8f, 6.0f), FX_irand(210, 255), FX_irand(210, 250),
-				FX_flrand(260.0f, 480.0f));
+		VectorMA(v, FX_flrand(-0.45f, 0.45f) * sp, side, v);
+		VectorMA(v, FX_flrand(-0.45f, 0.45f) * sp, up, v);
+		v[2] += FX_flrand(8.0f, 36.0f);
+		VectorMA(org, 5.0f, axis, at);
+		FX_BloodDrop(at, v, FX_flrand(3.0f, 6.0f), FX_irand(200, 255), FX_irand(170, 220),
+				FX_flrand(220.0f, 400.0f));
 	}
 
-	if (len >= 0.2f)
+	for (i = 0; i < 12; i++)
 	{
-		for (i = 0; i < 10; i++)
-		{
-			sp = FX_flrand(50.0f, 170.0f);
-			VectorScale(axis, -sp, v);
-			VectorMA(v, FX_flrand(-110.0f, 110.0f), side, v);
-			VectorMA(v, FX_flrand(-110.0f, 110.0f), up, v);
-			v[2] += FX_flrand(10.0f, 70.0f);
-			VectorMA(org, -14.0f, axis, at);
-			FX_BloodDrop(at, v, FX_flrand(3.5f, 8.0f), FX_irand(200, 255), FX_irand(220, 255),
-					FX_flrand(320.0f, 620.0f));
-		}
+		sp = FX_flrand(80.0f, 200.0f);
+		VectorScale(axis, sp, v);
+		VectorMA(v, FX_flrand(-0.55f, 0.55f) * sp, side, v);
+		VectorMA(v, FX_flrand(-0.55f, 0.55f) * sp, up, v);
+		v[2] += FX_flrand(16.0f, 70.0f);
+		VectorMA(org, 4.0f, axis, at);
+		FX_BloodDrop(at, v, FX_flrand(2.2f, 4.6f), FX_irand(210, 255), FX_irand(210, 250),
+				FX_flrand(280.0f, 520.0f));
 	}
 
 	for (i = 0; i < 5; i++)
 	{
-		sp = FX_flrand(40.0f, 150.0f);
-		VectorScale(axis, (len >= 0.2f) ? FX_flrand(-30.0f, sp) : sp, v);
-		VectorMA(v, FX_flrand(-70.0f, 70.0f), side, v);
-		VectorMA(v, FX_flrand(-70.0f, 70.0f), up, v);
-		v[2] += FX_flrand(40.0f, 140.0f);
-		FX_BloodDrop(org, v, FX_flrand(6.5f, 11.0f), FX_irand(180, 230), 240,
-				FX_flrand(480.0f, 780.0f));
+		sp = FX_flrand(40.0f, 130.0f);
+		VectorScale(axis, sp, v);
+		VectorMA(v, FX_flrand(-0.4f, 0.4f) * sp, side, v);
+		VectorMA(v, FX_flrand(-0.4f, 0.4f) * sp, up, v);
+		v[2] += FX_flrand(40.0f, 120.0f);
+		VectorMA(org, 4.0f, axis, at);
+		FX_BloodDrop(at, v, FX_flrand(5.0f, 9.0f), FX_irand(180, 230), 230,
+				FX_flrand(420.0f, 700.0f));
 	}
 
-	FX_TraceLog("  blood spray dir (%.2f %.2f %.2f)\n", axis[0], axis[1], axis[2]);
+	FX_TraceLog("  blood spray out (%.2f %.2f %.2f)\n", axis[0], axis[1], axis[2]);
 }
 
 static void

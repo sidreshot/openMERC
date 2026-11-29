@@ -90,7 +90,7 @@ void FX_PlaySfx(struct sfx_s *sfx, const vec3_t org, float vol, float atten, int
 		int chan, float timeofs);
 
 /* client sprite list (SPEC-401) */
-#define FX_NUM_SPRITES 57
+#define FX_NUM_SPRITES 64
 const char *FX_SpriteName(int index);
 void FX_RegisterSprites(void);
 void FX_RegisterSpriteName(const char *name);
