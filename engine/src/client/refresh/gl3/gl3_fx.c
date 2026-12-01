@@ -1570,6 +1570,14 @@ HeatKindOf(const sofalphaquad_t *q, const gl3image_t *image)
 
 		if (q->engine[1] == OM_FXHEAT_HOT)
 		{
+			/* A smoke card on a fire effect stays smoke. The effect name is hot,
+			   and shading that grey sprite as flame paints a second fire. */
+			if (image && image->name[0] && (Q_strcasestr(image->name, "smoke") ||
+				Q_strcasestr(image->name, "fume") || Q_strcasestr(image->name, "steam")))
+			{
+				return 1;
+			}
+
 			return 2;
 		}
 
@@ -1749,7 +1757,9 @@ HeatDraw(const sofalphaquad_t *q, gl3fxstate_t *st, gl3fxvtx_t *v, int n, int ki
 			DrawHeatHaze(q, st);
 		}
 
-		st->heatmode = 1;
+		/* Hot billboards keep the stock sprite and are shaded per pixel.
+		   Smoke and everything else only boil. */
+		st->heatmode = ((kind == 2) && (q->flags & SOF_AQ_BILLBOARD)) ? 2 : 1;
 	}
 	else
 	{
@@ -1954,7 +1964,7 @@ DrawQuadChain(sofquadchain_t *chain)
 
 	kind = HeatKindOf(first, image);
 	HeatSoften(&st, kind, image);
-	st.heatmode = (GL3_FxHeat_Active() && (kind >= 1)) ? 1 : 0;
+	st.heatmode = 0;
 
 	GL3_FX_SetState(&st);
 

@@ -978,6 +978,16 @@ RecursiveWorldNode(entity_t *currententity, mnode_t *node, int clipflags)
 			do
 			{
 				(*mark)->visframe = gl3_framecount;
+
+				/* sib1's openings are listed on the leaf, and the node walk was not submitting them, so
+				   the box stayed empty and an opaque fog painted its colour over the hole. A visible leaf
+				   submits its own sky faces. The clip drops whatever is behind the eye. */
+				if ((gl3_worldmodel->bspversion == BSPVERSION_SOF) &&
+					((*mark)->texinfo->flags & SOFSURF_SKY))
+				{
+					GL3_AddSkySurface(*mark);
+				}
+
 				mark++;
 			}
 			while (--c);

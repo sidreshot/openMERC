@@ -1532,14 +1532,15 @@ SoF_ParseFrame(void)
 
 /* SPEC-201 section 1 payloads: p pos, d dir, b byte, s short, l long,
    I impact, N byte count + count x (short, byte) */
-static const char *sof_te_format[65] = {
+static const char *sof_te_format[66] = {
 	"pd", "p", "pbbbb", "I", "pl", "", "Ipbbb", "Ipbbb", "pbd", "bppbb",
 	"pd", "psb", "p", "I", "pd", "pl", "", "pl", "pdbbbbbbb", "I",
 	"p", "p", "", "pb", "ppN", "pp", "pb", "ppll", "pl", "I",
 	"I", "pd", "pdb", "pb", "pp", "sssb", "sssss", "ss", "p", "s",
 	"pb", "sssb", "sss", "pp", "pb", "pbbbb", "pbb", "ps", "ps", "pd",
 	"ppss", "p", "ps", "pl", "p", "pbb", "pbb", "pp", "p", "p",
-	"bbbpp", "bbbpp", "bbbpp", "bbpp", "ppbbb"
+	"bbbpp", "bbbpp", "bbbpp", "bbpp", "ppbbb",
+	"pp" /* 65: full-auto tracer, muzzle and impact */
 };
 
 static void
@@ -1584,7 +1585,7 @@ SoF_ParseTempEntity(void)
 {
 	int type = MSG_ReadByte(&net_message);
 
-	if ((type < 0) || (type > 64))
+	if ((type < 0) || (type > 65))
 	{
 		Com_Error(ERR_DROP, "SoF: temp entity type %d", type);
 		return;

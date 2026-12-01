@@ -4755,9 +4755,16 @@ static const char *volfog_fs =
 	"	vec4 w = invpv * vec4(vuv * 2.0 - 1.0, nz, 1.0);\n"
 	"	vec3 ro = eye.xyz;\n"
 	"	vec3 dv = w.xyz / w.w - ro;\n"
-	"	float tmax = length(dv);\n"
-	"	if (w.w <= 0.0) tmax = 1e6;\n"
-	"	vec3 rd = dv / max(tmax, 0.001);\n"
+	"	float tfull = length(dv);\n"
+	"	if (w.w <= 0.0) tfull = 1e6;\n"
+	"	float tmax = tfull;\n"
+	"	float skyray = (tfull > 30000.0 && tfull < 64000.0) ? 1.0 : 0.0;\n"
+	/* the sky box is about 37800 out and a cleared hole is the far plane. sib1's snow volume is split into
+	   pockets that overlap, and each one of a long ray goes opaque, so the mountains become a flat lid.
+	   Stop the sky-box ray early, and never let the stacked pockets erase it. A cleared hole stays past
+	   64000. A world surface is inside 30000, so the distant map stays hidden. */
+	"	if (skyray > 0.5) tmax = 320.0;\n"
+	"	vec3 rd = dv / max(tfull, 0.001);\n"
 	"	vec3 inv = 1.0 / (rd + sign(rd + 1e-9) * 1e-6);\n"
 	"	float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
 	"	int n = int(prm2.x + 0.5);\n"
@@ -4819,6 +4826,12 @@ static const char *volfog_fs =
 	"		if (ph > 0.001) col *= 1.0 + prm.w * 0.5 * ph * (lit / float(steps)) / max(dens, 0.001);\n"
 	"		acc += T * al * col;\n"
 	"		T *= 1.0 - al;\n"
+	"	}\n"
+	"	if (skyray > 0.5 && T < 0.45)\n"
+	"	{\n"
+	"		float keep = (1.0 - 0.45) / max(1.0 - T, 0.001);\n"
+	"		acc *= keep;\n"
+	"		T = 0.45;\n"
 	"	}\n"
 	"	outColor = vec4(acc, T);\n"
 	"	outEmissive = vec4(0.0, 0.0, 0.0, T);\n"

@@ -2088,6 +2088,9 @@ long. The change is how that card is drawn (`gl3_fxheat.c`, the effect shader, `
   wins over the shared sprite (`sparkpart` is both a campfire and a spark).
 * Edges of a living card fade where they meet the world. The signal-flare sprite stays hard. Stock size, timing,
   colour and sound are unchanged.
+* A hot billboard (fire, flare, burn) is that same sprite shaded per pixel: a yellow core where the paint is
+  dense, a darker red fringe, and a streak that scrolls along the card. Smoke on a fire effect stays the boil.
+  `r_om_fxheat` 0 is still the original vertex tint.
 * `r_om_fxheat` 0 is that original sprite: grow and fade, no boil, no haze. `-1` follows the preset. High, and a
   desktop preset left unset, turn it on. Low, Medium, Minimal and the GLES renderer leave it off. It also stays off
   when the scene copy is not available. The video menu row is Living Flame. The gallery looks set the switch

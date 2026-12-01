@@ -2606,6 +2606,9 @@ GL3_RenderView(refdef_t *fd)
 	GL3_Post_SSAO();
 	GL3_Post_ProfMark("ssao");
 
+	/* Full-auto tracers: a short refractive streak over the scene already drawn. */
+	GL3_AutoTracer_Draw();
+
 	/* B2: additive fire and flashes, summed as linear light, once (r_om_fxradiance) */
 	GL3_FxLight_Composite();
 	GL3_Post_ProfMark("fxlight");

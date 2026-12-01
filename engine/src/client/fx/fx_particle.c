@@ -1282,6 +1282,38 @@ FX_FillQuad(fx_part_t *p)
 	q->color[1] = p->rgb[1];
 	q->color[2] = p->rgb[2];
 	q->color[3] = (byte)p->alpha;
+	/* A stock card shrinks to nothing and stays bright, so the church fills with
+	   little dots. Fade only those spent cards. Tongues and a full-size card stay.
+	   Heat off does not come through here. */
+	if ((p->prim != FX_TONGUE_PRIM) && (p->fx >= 0) && (p->fx < FX_MAX_RUNNING) &&
+		fx_running[p->fx].inuse && fx_running[p->fx].def)
+	{
+		static cvar_t *fx_heat;
+		const char *nm = fx_running[p->fx].def->name;
+		float lim = 0.0f;
+
+		if (!fx_heat)
+		{
+			fx_heat = Cvar_Get("r_om_fxheat", "-1", CVAR_ARCHIVE);
+		}
+
+		if (fx_heat->value > 0.0f)
+		{
+			if (Q_strcasestr(nm, "firelarge"))
+			{
+				lim = 8.0f;
+			}
+			else if (Q_strcasestr(nm, "firesmall") || Q_strcasestr(nm, "gbfire"))
+			{
+				lim = 2.2f;
+			}
+		}
+
+		if ((lim > 0.0f) && (p->d1 < lim))
+		{
+			q->color[3] = (byte)(p->alpha * (p->d1 / lim));
+		}
+	}
 	q->next = NULL;
 
 	/* B3: this card's own motion, and whether the effect itself is hot. A quad that
@@ -1317,7 +1349,15 @@ FX_SubmitParticles(void)
 	{
 		p = &fx_parts[i];
 
-		if ((p->kind == FXK_FREE) || (p->kind == FXK_TIMER) || (p->fx >= 0))
+		if ((p->kind == FXK_FREE) || (p->kind == FXK_TIMER))
+		{
+			continue;
+		}
+
+		/* Emitter chains draw their own cards. A standing-fire tongue is owned
+		   by the run (the effect name, not "sparkpart", decides the heat) and
+		   is drawn here as its own card. */
+		if ((p->fx >= 0) && (p->prim != FX_TONGUE_PRIM))
 		{
 			continue;
 		}

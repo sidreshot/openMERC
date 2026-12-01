@@ -832,7 +832,20 @@ void SP_worldspawn(edict_t *ent)
 	} else
 		strncpy(level.level_name, level.mapname, sizeof(level.level_name) - 1);
 
-	gi.configstring(CS_SKY, st.sky && st.sky[0] ? st.sky : "none");
+	/* sib1's worldspawn says "none". Its 735 SURF_SKY faces (siberia/no_draw) are openings,
+	   and "none" loads six blank faces, so the box is never drawn. sib2, sib3 and tsr2
+	   already name pics/sky/sib.txt. A sky the map actually sets is left alone. */
+	{
+		const char *skyname = (st.sky && st.sky[0]) ? st.sky : "none";
+
+		if (!Q_stricmp(level.mapname, "sib1") && !Q_stricmp(skyname, "none"))
+		{
+			skyname = "sib";
+			gi.dprintf("sib1: sky was none, using sib\n");
+		}
+
+		gi.configstring(CS_SKY, skyname);
+	}
 	if (st.terrainset && st.terrainset[0])
 		gi.configstring(CS_TERRAINSET, st.terrainset);
 	gi.configstring(CS_SKYROTATE, va("%f", st.skyrotate));

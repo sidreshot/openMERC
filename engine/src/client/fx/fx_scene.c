@@ -131,6 +131,8 @@ CLFX_RenderFrame(refdef_t *rd)
 	const entity_t *e;
 	sofentity_t *se;
 
+	FX_AutoTracer_Submit();
+
 	if (!FX_SceneActive())
 	{
 		R_RenderFrame(rd);

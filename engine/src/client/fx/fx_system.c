@@ -413,6 +413,9 @@ FX_ReleaseRun(fx_run_t *r)
 		return;
 	}
 
+	/* tongues are not on an emitter list; a reused slot must not inherit them */
+	FX_ClearTongues((int)(r - fx_running));
+
 	for (j = 0; (j < FX_MAX_PRIMS) && r->def && (j < r->def->eft.count); j++)
 	{
 		for (idx = r->slot[j].head; (idx >= 0) && (idx < FX_MAX_PARTICLES); idx = next)
@@ -980,6 +983,355 @@ FX_UpdateOne(fx_run_t *r)
 	return pending || emitting || alive;
 }
 
+/* Standing fire only. A flamethrower stream and an explosion stay the stock
+   effect: those names are refused before the table. Sizes are half-extents. */
+typedef struct
+{
+	const char *token;
+	int count;
+	float h0, h1, w0, w1;
+	float life0, life1;
+	float rise0, rise1;
+	float ring;
+	float light;
+	int licks;                    /* of count: short tongues above the boil */
+	float lh0, lh1, lw0, lw1;
+} fx_flameprof_t;
+
+static const fx_flameprof_t fx_flames[] = {
+	/* Barrel mouth is ~22 across (radius ~11) and the drum ~30 tall. Heights,
+	   life and rise stay the layered boil. Width and the ring are the only
+	   change: a card's outer edge stays inside the lip. h/w are half-extents.
+	   count includes licks. */
+	{ "firesmall", 9, 4.5f, 7.5f, 5.0f, 6.6f, 0.32f, 0.55f, 2.5f, 6.0f, 5.0f, 165.0f,
+		4, 10.0f, 14.5f, 3.0f, 4.6f },
+	{ "firelarge", 5, 8.0f, 14.0f, 7.0f, 11.0f, 0.35f, 0.65f, 4.0f, 9.0f, 8.0f, 180.0f,
+		0, 0, 0, 0, 0 },
+	{ "gbfire", 6, 5.0f, 8.0f, 5.0f, 8.0f, 0.30f, 0.55f, 2.0f, 6.0f, 6.0f, 160.0f,
+		2, 9.0f, 13.0f, 3.0f, 5.0f },
+	{ "quickfireburst", 4, 6.0f, 11.0f, 6.0f, 10.0f, 0.25f, 0.45f, 4.0f, 10.0f, 3.5f, 150.0f,
+		0, 0, 0, 0, 0 },
+	{ "onfireburst", 4, 7.0f, 12.0f, 7.0f, 11.0f, 0.28f, 0.50f, 4.0f, 11.0f, 4.0f, 160.0f,
+		0, 0, 0, 0, 0 },
+};
+
+static cvar_t *fx_heat;
+
+static qboolean
+FX_HeatOn(void)
+{
+	if (!fx_heat)
+	{
+		fx_heat = Cvar_Get("r_om_fxheat", "-1", CVAR_ARCHIVE);
+	}
+
+	return fx_heat->value > 0.0f;
+}
+
+static const fx_flameprof_t *
+FX_FlameProf(const char *name)
+{
+	int i;
+
+	if (!name || !name[0])
+	{
+		return NULL;
+	}
+
+	if (Q_strcasestr(name, "thrower") || Q_strcasestr(name, "explod") ||
+		Q_strcasestr(name, "blast") || Q_strcasestr(name, "muzzle"))
+	{
+		return NULL;
+	}
+
+	for (i = 0; i < (int)(sizeof(fx_flames) / sizeof(fx_flames[0])); i++)
+	{
+		if (Q_strcasestr(name, fx_flames[i].token))
+		{
+			return &fx_flames[i];
+		}
+	}
+
+	return NULL;
+}
+
+static int
+FX_CountTongues(int fx)
+{
+	int i, n = 0;
+
+	for (i = 0; i < FX_MAX_PARTICLES; i++)
+	{
+		fx_part_t *p = &fx_parts[i];
+
+		if ((p->kind != FXK_FREE) && (p->fx == fx) && (p->prim == FX_TONGUE_PRIM))
+		{
+			n++;
+		}
+	}
+
+	return n;
+}
+
+void
+FX_ClearTongues(int fx)
+{
+	int i;
+
+	if ((fx < 0) || (fx >= FX_MAX_RUNNING))
+	{
+		return;
+	}
+
+	for (i = 0; i < FX_MAX_PARTICLES; i++)
+	{
+		fx_part_t *p = &fx_parts[i];
+
+		if ((p->kind != FXK_FREE) && (p->fx == fx) && (p->prim == FX_TONGUE_PRIM))
+		{
+			FX_FreeParticle(p);
+		}
+	}
+}
+
+/* lick: a tongue standing at the rim. Otherwise a fat lobe in the mouth.
+   slot/nslots spaces them around the opening so they cannot pile into one nose. */
+static void
+FX_SpawnTongue(fx_run_t *r, const fx_flameprof_t *pr, float agefrac, int lick, int slot, int nslots)
+{
+	fx_puff_t pf;
+	fx_part_t *p;
+	float life, age, halfh, halfw, rise, ring, ang, drift, left, lift;
+	int a;
+
+	life = FX_flrand(pr->life0, pr->life1);
+
+	if (life < 0.2f)
+	{
+		life = 0.2f;
+	}
+
+	if (agefrac < 0.0f)
+	{
+		agefrac = 0.0f;
+	}
+
+	if (agefrac > 0.70f)
+	{
+		agefrac = 0.70f;
+	}
+
+	age = life * agefrac;
+
+	if (lick)
+	{
+		halfh = FX_flrand(pr->lh0, pr->lh1);
+		halfw = FX_flrand(pr->lw0, pr->lw1);
+		ring = FX_flrand(pr->ring * 0.72f, pr->ring);
+		lift = halfh * 0.45f + 1.5f;
+	}
+	else
+	{
+		halfh = FX_flrand(pr->h0, pr->h1);
+		halfw = FX_flrand(pr->w0, pr->w1);
+		ring = FX_flrand(pr->ring * 0.42f, pr->ring * 0.82f);
+		lift = halfh * 0.40f + 1.0f;
+	}
+
+	rise = FX_flrand(pr->rise0, pr->rise1);
+
+	if (nslots > 1)
+	{
+		ang = ((float)slot + 0.5f) * 6.283185f / (float)nslots + FX_flrand(-0.28f, 0.28f);
+	}
+	else
+	{
+		ang = FX_flrand(0.0f, 6.283185f);
+	}
+
+	if (lick)
+	{
+		ang += 0.70f; /* between the fat lobes, not on top of them */
+	}
+
+	drift = FX_flrand(2.0f, 6.0f);
+
+	FX_PuffInit(&pf);
+	pf.sprite = 10; /* fx_sprite_names: sparkpart, the round card the flame shade cuts */
+	pf.h = halfh;
+	pf.w = halfw;
+	pf.r = pf.g = pf.b = 255.0f;
+	pf.a = 220;
+	pf.life_ms = life * 1000.0f;
+	pf.blend = 1;
+	pf.novolume = true;
+	pf.rot = FX_flrand(-0.18f, 0.18f);
+	pf.avel = FX_flrand(-0.25f, 0.25f);
+
+	p = FX_Puff(r->p.origin, &pf);
+
+	if (!p)
+	{
+		return;
+	}
+
+	p->fx = (int)(r - fx_running);
+	p->prim = FX_TONGUE_PRIM;
+	/* World up, not the bolt frame. A barrel bolt's up is not vertical, and a
+	   tongue stored in that frame climbs out sideways. */
+	p->attached = false;
+	/* Almost no growth. A fast stretch turned the boil into a spear. */
+	p->r1 = FX_flrand(-0.6f, 1.0f);
+	p->r2 = FX_flrand(-1.6f, -0.2f);
+	p->pos[0] = r->p.origin[0] + cosf(ang) * ring;
+	p->pos[1] = r->p.origin[1] + sinf(ang) * ring;
+	p->pos[2] = r->p.origin[2] + lift + rise * age;
+	p->vel[0] = cosf(ang) * drift * 0.35f;
+	p->vel[1] = sinf(ang) * drift * 0.35f;
+	p->vel[2] = rise;
+	p->spawn = fx_now - age;
+	p->die = p->spawn + life;
+	left = life - age;
+
+	if (left < 0.05f)
+	{
+		left = 0.05f;
+	}
+
+	a = (int)((lick ? 140.0f : 165.0f) * (left / life));
+
+	if (a < 45)
+	{
+		a = 45;
+	}
+
+	p->alpha = a;
+	p->arate = -(float)a / left;
+}
+
+static void
+FX_FireGlow(fx_run_t *r, float radius)
+{
+	vec3_t org;
+	float wob;
+	int slot = (int)(r - fx_running);
+
+	VectorCopy(r->p.origin, org);
+	org[2] += 16.0f; /* above the lip; a bolt's own up is not world up */
+	wob = 0.70f + 0.30f * sinf(fx_now * 9.0f + (float)slot * 1.7f);
+	/* Key stays on this run. Key 0 would allocate a new light every step. */
+	CL_SoF_AddLight(0x464C0000 + slot + 1, org, (int)(255.0f * wob), (int)(88.0f * wob),
+			(int)(18.0f * wob), radius, 250.0f, 0);
+}
+
+void
+FX_StandingFire(fx_run_t *r)
+{
+	const fx_flameprof_t *pr;
+	int slot, n, room, add, k;
+
+	if (!r || !r->inuse || !r->def)
+	{
+		return;
+	}
+
+	slot = (int)(r - fx_running);
+	pr = FX_FlameProf(r->def->name);
+
+	if (!pr || r->detached || !FX_HeatOn())
+	{
+		if (pr)
+		{
+			FX_ClearTongues(slot);
+		}
+
+		return;
+	}
+
+	n = FX_CountTongues(slot);
+	room = pr->count - n;
+
+	if (room > 0)
+	{
+		int wantLick = pr->licks;
+		int wantFat = pr->count - wantLick;
+		int nfat = 0, nlick = 0, i;
+		float lickAt = (wantLick > 0) ? (pr->lh0 - 0.25f) : 1.0e9f;
+
+		if (wantFat < 0)
+		{
+			wantFat = 0;
+		}
+
+		for (i = 0; i < FX_MAX_PARTICLES; i++)
+		{
+			fx_part_t *p = &fx_parts[i];
+
+			if ((p->kind == FXK_FREE) || (p->fx != slot) || (p->prim != FX_TONGUE_PRIM))
+			{
+				continue;
+			}
+
+			if (p->d1 >= lickAt)
+			{
+				nlick++;
+			}
+			else
+			{
+				nfat++;
+			}
+		}
+
+		/* A new fire fills at once, already at mixed ages, lobes around the
+		   mouth and tongues on the rim. Later, one of each kind is born as
+		   another dies, so the boil turns over instead of stacking. */
+		if (n == 0)
+		{
+			for (k = 0; k < wantFat; k++)
+			{
+				float u = ((float)k + FX_flrand(0.0f, 0.40f)) / (float)(wantFat > 0 ? wantFat : 1);
+
+				if (u > 0.70f)
+				{
+					u = 0.70f;
+				}
+
+				FX_SpawnTongue(r, pr, u, 0, k, wantFat);
+			}
+
+			for (k = 0; k < wantLick; k++)
+			{
+				float u = ((float)k + FX_flrand(0.0f, 0.40f)) / (float)wantLick;
+
+				if (u > 0.70f)
+				{
+					u = 0.70f;
+				}
+
+				FX_SpawnTongue(r, pr, u, 1, k, wantLick);
+			}
+		}
+		else
+		{
+			add = 0;
+
+			if ((nfat < wantFat) && (add < 2))
+			{
+				FX_SpawnTongue(r, pr, 0.0f, 0, FX_irand(0, wantFat > 1 ? wantFat - 1 : 0), wantFat);
+				add++;
+			}
+
+			if ((nlick < wantLick) && (add < 2))
+			{
+				FX_SpawnTongue(r, pr, 0.0f, 1, FX_irand(0, wantLick - 1), wantLick);
+				add++;
+			}
+		}
+	}
+
+	FX_FireGlow(r, pr->light);
+}
+
 void
 FX_UpdateRunning(void)
 {
@@ -997,7 +1349,12 @@ FX_UpdateRunning(void)
 
 		if (!FX_UpdateOne(r))
 		{
+			FX_ClearTongues(i);
 			r->inuse = false; /* every primitive fired or skipped, every emitter done */
+		}
+		else
+		{
+			FX_StandingFire(r);
 		}
 	}
 }
@@ -1928,6 +2285,7 @@ CLFX_ClearState(void)
 	fx_shake = 0;
 	fx_shake_decay = 0;
 	fx_now = cl.time * 0.001f;
+	FX_AutoTracer_Clear();
 }
 
 void

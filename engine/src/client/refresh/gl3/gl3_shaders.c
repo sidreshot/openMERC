@@ -1786,7 +1786,7 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 		uniform vec4 omFxLight; // B2 r_om_fxradiance: y gamma, z capture this draw, w copy colour into the light target
 		uniform vec4 omSoftP;  // projection C, D; depth range min, max
 		uniform vec4 omSoftV;  // 1 / framebuffer size, fade distance, mode (0 off, 1 alpha, 2 colour)
-		uniform vec4 omFxHeat; // B3 r_om_fxheat: x mode (0 off, 1 boil, 3 haze), zw 1/framebuffer size
+		uniform vec4 omFxHeat; // B3 r_om_fxheat: x mode (0 off, 1 boil, 2 hot sprite shaded per pixel, 3 haze), zw 1/framebuffer size
 		uniform sampler2D omDepth;
 
 		// r_om_ppfog: the SoF fog region overlay alpha per fragment (gl3_fog.c OverlayAlpha)
@@ -2017,6 +2017,43 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 			return clamp(uv + off, vec2(0.02), vec2(0.98));
 		}
 
+		// Hot fire cards (mode 2). The stock card stays. A hard edge on each card
+		// turns a church fire into little sparks hanging in the air. One tongue
+		// is a soft body that rocks: the air moves it, the cards layer it.
+		float omFxDens(vec4 s)
+		{
+			return max(max(s.r, s.g), max(s.b, s.a * 0.65));
+		}
+
+		vec4 omFxFirePx(vec4 base, vec4 src, vec2 uv, vec2 flow, vec3 wpos, float tim)
+		{
+			float sp = length(flow);
+			float phase = fract(wpos.x * 0.013 + wpos.y * 0.017 + wpos.z * 0.011);
+			float up = clamp(1.0 - uv.y, 0.0, 1.0);
+			// the whole tongue rocks. A cut inside the card is what made the clovers.
+			float air = tim * 1.35 + phase * 6.28318 + sp * 0.02;
+			float sway = sin(air) * (0.02 + 0.09 * up) + sin(air * 0.46 + 1.1) * 0.035 * up;
+			float bob = sin(air * 0.72 + phase * 4.0) * 0.03 * up;
+			float n1 = omLiqNoise(vec2(phase * 2.2 + 1.0, tim * 0.15));
+			vec2 o = vec2(sway + (n1 - 0.5) * 0.035, bob);
+			float dens = omFxDens(src);
+			dens += omFxDens(texture(tex, clamp(uv + o, vec2(0.02), vec2(0.98))));
+			dens += omFxDens(texture(tex, clamp(uv + o + vec2(0.10, 0.04), vec2(0.02), vec2(0.98))));
+			dens += omFxDens(texture(tex, clamp(uv + o + vec2(-0.09, 0.03), vec2(0.02), vec2(0.98))));
+			dens += omFxDens(texture(tex, clamp(uv + o + vec2(0.02, -0.08), vec2(0.02), vec2(0.98))));
+			dens *= 0.2;
+			// follow the soft sprite. Only the upper edge thins, and it thins slowly.
+			float shape = smoothstep(0.0, 0.85, dens);
+			shape *= 1.0 - 0.22 * smoothstep(0.6, 1.0, up);
+			shape = clamp(shape, 0.0, 1.0);
+			vec3 rgb = mix(vec3(0.70, 0.10, 0.0), vec3(1.0, 0.34, 0.02), smoothstep(0.08, 0.7, shape));
+			float hot = (1.0 - smoothstep(0.05, 0.55, up)) * shape;
+			rgb = mix(rgb, vec3(1.0, 0.50, 0.05), clamp(hot, 0.0, 0.28));
+			float authored = clamp(max(max(base.r, base.g), base.b), 0.0, 1.25);
+			rgb *= shape * authored * (0.95 + 0.12 * sin(air));
+			return vec4(rgb, base.a);
+		}
+
 		void main()
 		{
 			vec4 c;
@@ -2055,16 +2092,19 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 			{
 				// r_om_water: the texture moves with the ripples per pixel (the warp only moves the vertices).
 				// B3: a flame or a smoke card boils along its own motion. Mode 0 is the original sample.
+				// Mode 2 shades the hot card. The big boil is smoke only.
 				vec2 fxUv = passTexCoord;
-				if(omFxHeat.x > 0.5 && omFxHeat.x < 2.5)
+				if(omFxHeat.x > 0.5 && omFxHeat.x < 1.5)
 					fxUv = omFxBoilUv(passTexCoord, passHeatFlow, passFxWorld, mod(time, 48.0));
 				vec4 t = texture(tex, fxUv + liqN.xy * 0.03);
 				fxTex = t;
 				liqT = t;
 				c = (texmode == 1) ? t : t * passColor;
+				if(omFxHeat.x > 1.5 && omFxHeat.x < 2.5)
+					c = omFxFirePx(c, t, passTexCoord, passHeatFlow, passFxWorld, mod(time, 48.0));
 				// A round spark still changes inside the card: the sample wobbles in brightness
 				// along the same flow, so two nearby times are not a uniform fade.
-				if(omFxHeat.x > 0.5 && omFxHeat.x < 2.5)
+				else if(omFxHeat.x > 0.5 && omFxHeat.x < 1.5)
 				{
 					float sp = length(passHeatFlow);
 					vec2 nd = (sp > 0.001) ? passHeatFlow / sp : vec2(0.0, 1.0);

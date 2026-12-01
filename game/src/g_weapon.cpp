@@ -63,6 +63,19 @@ static const attack_t attacks[31] = {
 #define PROJ_MASK 0x06000083
 
 static int fxi(const char *name) { return name ? gi.effectindex(va("weapons/%s", name)) : 0; }
+
+/* Machine pistol, assault rifle, machine gun. Each shot gets its own tracer.
+   Pistol, sniper and the other beams stay on the stretched effect. */
+static bool FullAutoTracer(int a) { return a == 5 || a == 6 || a == 12; }
+
+static void SendAutoTracer(const vec3_t start, const vec3_t impact)
+{
+	gi.WriteByte(svc_temp_entity);
+	gi.WriteByte(65);
+	gi.WritePosition(start);
+	gi.WritePosition(impact);
+	gi.multicast(start, MULTICAST_PVS);
+}
 static int fxn(const char *name) { return gi.effectindex(name); }
 static bool DM() { return deathmatch->value != 0; }
 static bool RealisticDamage() { return ((int)dmflags->value & 16) || deathmatch->value == 5; }
@@ -595,8 +608,11 @@ static void FireBullet(edict_t *ent, int a, const vec3_t start_in, const vec3_t 
 		}
 		if (!ent->client)
 			CharacterShotFeedback(start, tr.endpos);
-		// characters' world hits show the tracer from the muzzle with probability 1/4 (SPEC-782 3 step 6)
-		if (!ent->client && attacks[a].tracer && (!tr.ent || tr.ent == world) && gix.irand(0, 3) == 0)
+		// characters' world hits show the tracer from the muzzle with probability 1/4 (SPEC-782 3 step 6).
+		// Full-auto shots do not: each of them sends its own short tracer below, for the player and for
+		// other shooters, and that one stops on a body as well as on a wall.
+		if (!FullAutoTracer(a) && !ent->client && attacks[a].tracer && (!tr.ent || tr.ent == world) &&
+		    gix.irand(0, 3) == 0)
 			FX_EffectBeam(fxi(attacks[a].tracer), start, tr.endpos, MULTICAST_PVS);
 	}
 	// the attack's alert was raised once by RunAttack (SPEC-782 2); a second raise here doubled it (G9: nyc1 meter
@@ -609,6 +625,8 @@ static void FireBullet(edict_t *ent, int a, const vec3_t start_in, const vec3_t 
 			VectorCopy(tr.endpos, impact);
 		else
 			VectorMA(start, len, dir, impact);
+		if (FullAutoTracer(a))
+			SendAutoTracer(start, impact);
 		BulletGlassWaterPass(ent, a, start, dir, impact);
 	}
 }

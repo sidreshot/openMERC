@@ -203,7 +203,7 @@ typedef struct
 	/* GFX-modern r_om_holes: the relief of a bullet hole - the world's up in the mark's texture axes (xy, length 1 on a
 	   wall, 0 on a floor), z strength (0 off) */
 	float relief[4];
-	int heatmode; /* B3 r_om_fxheat: 0 original sprite, 1 boil, 3 heat haze */
+	int heatmode; /* B3 r_om_fxheat: 0 original sprite, 1 boil, 2 hot sprite shaded per pixel, 3 heat haze */
 } gl3fxstate_t;
 qboolean GL3_Post_SSRActive(void);
 qboolean GL3_Post_TintHandled(void);
@@ -404,6 +404,7 @@ void GL3_Post_EndView(void);
 void GL3_Post_CaptureView(void);
 void GL3_Post_TAAJitter(hmm_mat4 *proj);
 void GL3_Post_SSAO(void);
+void GL3_AutoTracer_Draw(void); /* full-auto tracers: gl3_tracer.c om_tracer_fs */
 void GL3_Post_Weather(void);
 void GL3_Post_WeatherFrame(void);
 void GL3_Weather_MapLoad(const char *ents, int len);

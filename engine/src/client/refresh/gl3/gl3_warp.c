@@ -923,8 +923,24 @@ GL3_DrawSkyBox(void)
 
 			if (i == 6)
 			{
+				/* no sky face in this view: the holes are the fog's, not the skyline
+				   (tsr1, the gaps in the subway) */
 				wholeface = true;
 				fogfill = true;
+			}
+			else
+			{
+				/* a real opening (sib1's snow caps). The clipped piece of one face is a
+				   few texels stretched over the hole. The whole box lands only where the
+				   world left the depth clear, and the fog march stops short of wiping it. */
+				for (i = 0; i < 6; i++)
+				{
+					if (sky_images[i])
+					{
+						wholeface = true;
+						break;
+					}
+				}
 			}
 		}
 	}

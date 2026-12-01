@@ -1439,6 +1439,176 @@ FX_TestImpactLook(void)
 	fx_now = savednow;
 }
 
+static int
+FX_TongueCount(int fx)
+{
+	int i, n = 0;
+
+	for (i = 0; i < FX_MAX_PARTICLES; i++)
+	{
+		fx_part_t *p = &fx_parts[i];
+
+		if ((p->kind != FXK_FREE) && (p->fx == fx) && (p->prim == FX_TONGUE_PRIM))
+		{
+			n++;
+		}
+	}
+
+	return n;
+}
+
+/* Standing fire grows extra tongues and a light only while r_om_fxheat is on.
+   The stock cards are not allocated here. A stream is not a standing fire. */
+static void
+FX_TestTongues(void)
+{
+	cvar_t *cv = Cvar_Get("r_om_fxheat", "-1", CVAR_ARCHIVE);
+	char saved[64];
+	fx_def_t def;
+	fx_run_t *r;
+	int slot, i, n, bad;
+	float hmin, hmax, vmin;
+
+	Q_strlcpy(saved, cv->string ? cv->string : "-1", sizeof(saved));
+
+	for (slot = 0; slot < FX_MAX_RUNNING; slot++)
+	{
+		if (!fx_running[slot].inuse)
+		{
+			break;
+		}
+	}
+
+	if (slot >= FX_MAX_RUNNING)
+	{
+		FX_Check(false, "standing fire: no free effect slot");
+		return;
+	}
+
+	memset(&def, 0, sizeof(def));
+	def.loaded = true;
+	def.eft.count = 1;
+	def.eft.prims[0].type = FXP_EMITTER;
+	Q_strlcpy(def.name, "environ/firesmall1", sizeof(def.name));
+	r = &fx_running[slot];
+	memset(r, 0, sizeof(*r));
+	r->inuse = true;
+	r->def = &def;
+	VectorSet(r->p.fwd, 1, 0, 0);
+	VectorSet(r->p.right, 0, 1, 0);
+	VectorSet(r->p.up, 0, 0, 1);
+
+	Cvar_Set("r_om_fxheat", "0");
+	FX_StandingFire(r);
+	FX_Check(FX_TongueCount(slot) == 0, "heat off adds no tongues (%d)", FX_TongueCount(slot));
+
+	Cvar_Set("r_om_fxheat", "1");
+	FX_StandingFire(r);
+	n = FX_TongueCount(slot);
+	bad = 0;
+	hmin = 999.0f;
+	hmax = 0;
+	vmin = 999.0f;
+	{
+		int nfat = 0, nlick = 0;
+
+		for (i = 0; i < FX_MAX_PARTICLES; i++)
+		{
+			fx_part_t *p = &fx_parts[i];
+			float rad;
+
+			if ((p->kind == FXK_FREE) || (p->fx != slot) || (p->prim != FX_TONGUE_PRIM))
+			{
+				continue;
+			}
+
+			if (!(p->q.flags & AQ_ADDITIVE) || p->attached || !p->q.texname || !strstr(p->q.texname, "sparkpart"))
+			{
+				bad++;
+			}
+
+			rad = sqrtf(p->pos[0] * p->pos[0] + p->pos[1] * p->pos[1]);
+
+			/* Fat lobes fill the mouth. Licks stand on the rim, apart, and
+			   stay shorter than a spear (drum is ~30 tall). */
+			if (p->d1 >= 9.5f)
+			{
+				nlick++;
+
+				if ((p->d1 > 14.6f) || (p->d2 < 2.9f) || (p->d2 > 4.7f) || (rad < 3.4f) || (rad > 5.2f) ||
+					(p->vel[2] < 2.4f) || (p->vel[2] > 6.1f) || (p->pos[2] < 5.5f))
+				{
+					bad++;
+				}
+			}
+			else
+			{
+				nfat++;
+
+				if ((p->d1 < 4.4f) || (p->d1 > 7.6f) || (p->d2 < 4.9f) || (p->d2 > 6.7f) || (rad < 1.9f) ||
+					(rad > 4.3f) || (p->vel[2] < 2.4f) || (p->vel[2] > 6.1f) || (p->pos[2] < 2.5f))
+				{
+					bad++;
+				}
+			}
+
+			if (p->d1 < hmin)
+			{
+				hmin = p->d1;
+			}
+
+			if (p->d1 > hmax)
+			{
+				hmax = p->d1;
+			}
+
+			if (p->vel[2] < vmin)
+			{
+				vmin = p->vel[2];
+			}
+		}
+
+		FX_Check((n == 9) && (nfat == 5) && (nlick == 4) && !bad && (vmin >= 2.4f) && (vmin < 6.1f),
+				"firesmall: 5 fat lobes + 4 rim tongues, half-height %.1f..%.1f, slowest rise %.1f, bad %d (n %d fat %d lick %d)",
+				hmin, hmax, vmin, bad, n, nfat, nlick);
+	}
+	FX_StandingFire(r);
+	FX_Check(FX_TongueCount(slot) == 9, "firesmall tongues stay at 9 (%d)", FX_TongueCount(slot));
+
+	FX_ClearTongues(slot);
+	Q_strlcpy(def.name, "weapons/flamethrower", sizeof(def.name));
+	FX_StandingFire(r);
+	FX_Check(FX_TongueCount(slot) == 0, "flamethrower stream adds no tongues (%d)", FX_TongueCount(slot));
+
+	Q_strlcpy(def.name, "environ/firelarge3", sizeof(def.name));
+	FX_StandingFire(r);
+	n = FX_TongueCount(slot);
+	bad = 0;
+
+	for (i = 0; i < FX_MAX_PARTICLES; i++)
+	{
+		fx_part_t *p = &fx_parts[i];
+
+		if ((p->kind == FXK_FREE) || (p->fx != slot) || (p->prim != FX_TONGUE_PRIM))
+		{
+			continue;
+		}
+
+		if ((p->d1 < 7.9f) || (p->d1 > 14.1f) || (p->d2 < 6.9f) || (p->d2 > 11.1f))
+		{
+			bad++;
+		}
+	}
+
+	FX_Check((n == 5) && !bad, "firelarge: 5 tongues, none a spear (%d, bad %d)", n, bad);
+
+	FX_ClearTongues(slot);
+	FX_Check(FX_TongueCount(slot) == 0, "releasing the run drops its tongues (%d)", FX_TongueCount(slot));
+	r->inuse = false;
+	r->def = NULL;
+	Cvar_Set("r_om_fxheat", saved);
+}
+
 void
 FX_SelfTest_f(void)
 {
@@ -1452,6 +1622,7 @@ FX_SelfTest_f(void)
 	FX_TestAmend005();
 	FX_TestPool();
 	FX_TestImpactLook();
+	FX_TestTongues();
 	fx_now = saved;
 	Com_Printf("om_fxselftest: %d passed, %d failed\n", fx_ok, fx_bad);
 }

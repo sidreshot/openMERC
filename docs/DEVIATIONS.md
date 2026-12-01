@@ -151,6 +151,18 @@ thunderstorm on jpn2".
   and once-only rule stay). jpn2: the office lights (`officelt`, style 33, start off) came on from a line across the
   west corridor only; entered from the lift lobby the office stayed dark (owner 2026-11-02). The box now covers the
   office's lamps (x -1040..-240, y 840..1600). Only a new start of the map has it (a save keeps the old box).
+- **sib1 sky** (g_spawn.cpp SP_worldspawn, gl3_surf.c, gl3_warp.c, gl3_post.c): the map's worldspawn says
+  `sky none`, so the sky box loaded six blank faces and the 735 `SURF_SKY` openings (`siberia/no_draw`) showed
+  the colour buffer. sib2, sib3 and tsr2 already use `pics/sky/sib.txt`. sib1 now asks for that same sky. A sky
+  name the map sets itself is left as written. Those openings were also dropped by the node walk (the face is
+  drawn only when the node plane's side matches, and sib1's caps sit on the other side), so an opaque fog
+  decided nothing was sky and painted its own colour over the hole. A visible leaf now submits its own sky
+  faces. Inside that fog, a real opening draws the whole box, which lands only where the world left the depth
+  clear; a view with no sky face still fills its holes with the fog colour (tsr1). The volumetric march used
+  to follow a sky pixel out to the box (~37800) and through every overlapping pocket of the snow volume, and
+  the mountains came out a flat lid. A sky-box ray (between 30000 and 64000, not the cleared far plane and not
+  a world surface) stops at 320, and the stacked pockets cannot take it below 45% of the sky. The distant map
+  stays hidden.
 - **Severed limbs** (rg_special.cpp RgLimbAI, cvar g_limbtime, archived, menu Game > World): a limb fades after
   g_limbtime seconds (default 120) when nobody looks at it, or after twice that anyway; 0 = the original rule (30 s, or
   as soon as it is out of view). Original: a limb went as soon as it was unseen.

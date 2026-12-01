@@ -173,6 +173,12 @@ void FX_ClearRunning(void);
 /* OpenMerc pool statistics since the last level start (om_fxpool) */
 extern int fx_pool_drop_world, fx_pool_drop_own, fx_pool_evicted, fx_pool_slot_capped;
 void FX_UpdateRunning(void);
+/* Extra tongues on a standing fire. Not an emitter link: the run owns them
+   so the effect name wins the heat test, and they draw as their own cards.
+   Stock cards stay. Heat off, a stream and a blast spawn none. */
+#define FX_TONGUE_PRIM (-2)
+void FX_StandingFire(fx_run_t *r);
+void FX_ClearTongues(int fx);
 
 /* ---- emitters and particles (fx_emitter.c, fx_particle.c) ---------------- */
 
@@ -436,6 +442,12 @@ void FX_VecToAngles(const vec3_t v, vec3_t angles);
 #define FX_DEG2RAD(a) ((a) * ((float)M_PI / 180.0f))
 #define FX_RAD2DEG(a) ((a) * (180.0f / (float)M_PI))
 float FX_FrameRate(void);
+void FX_AutoTracer_Clear(void);
+void FX_AutoTracer_Add(const vec3_t muzzle, const vec3_t impact);
+int FX_AutoTracer_Count(void);
+qboolean FX_AutoTracer_Get(int index, vec3_t muzzle, vec3_t impact, float *born, float *life);
+qboolean FX_AutoTracer_Segment(int index, float now, vec3_t tail, vec3_t head, float *fade, float *age01);
+void FX_AutoTracer_Submit(void);
 const sofrefexport_t *FX_Ref(void);
 qboolean FX_SceneActive(void);
 void FX_RegisterSpriteImage(const char *name);

@@ -2383,7 +2383,7 @@ CLFX_ParseTempEntity(int type)
 
 	CLFX_Init();
 
-	if ((type < 0) || (type > 64))
+	if ((type < 0) || (type > 65))
 	{
 		Com_Error(ERR_DROP, "SoF: temp entity type %d", type);
 		return;
@@ -2652,6 +2652,14 @@ CLFX_ParseTempEntity(int type)
 
 		case 64:
 			TE_DebugBox();
+			break;
+
+		/* OpenMerc: one full-auto tracer. Two positions, the shot's muzzle and
+		   the first surface it hit. Not the stretched beam effect. */
+		case 65:
+			FX_ReadPos(org);
+			FX_ReadPos(v);
+			FX_AutoTracer_Add(org, v);
 			break;
 	}
 
