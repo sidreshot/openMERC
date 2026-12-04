@@ -182,6 +182,7 @@ GL3_SoF_RegisterCvars(void)
 	Get("r_om_fxradiance", "1", CVAR_ARCHIVE); /* B2: additive effects summed as linear light */
 	Get("r_om_fximpact", "-1", CVAR_ARCHIVE); /* E6: -1 follows High; ApplyPreset resolves it */
 	Get("r_om_bloom_fromscene", "0", CVAR_ARCHIVE);
+	Get("r_om_deluxe_intensity", "1", CVAR_ARCHIVE); /* baked highlight: 1 restored, 0 off, 4 ceiling */
 	Get("r_om_volfog", "1", CVAR_ARCHIVE);
 	Get("r_om_volfog_quality", "1", CVAR_ARCHIVE); /* 2 looked the same */
 	Get("r_om_volfog_intensity", "0.4", CVAR_ARCHIVE);

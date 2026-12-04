@@ -2306,12 +2306,14 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 
 			// B2 r_om_fxradiance: a captured light leaves the scene black and sums in the linear target.
 			// A darkening or multiplying quad copies its colour, so the same blend hits the stored light.
+			// The bloom, lens and lamp glints still read the display colour. The linear value is only the light target:
+			// writing it into the emissive target dropped those streaks under their threshold (0.2.5, owner 2026-12-04).
 			if(omFxLight.z > 0.5)
 			{
 				vec3 omLin = pow(max(outColor.rgb, vec3(0.0)), vec3(max(omFxLight.y, 0.001)));
 				outFxLight = vec4(omLin, 1.0);
 				if(omEmis.w > 1.5) outEmissive = vec4(omEmis.xyz, outColor.a);
-				else if(omEmis.w > 0.5) outEmissive = vec4(omLin * omEmis.x, outColor.a);
+				else if(omEmis.w > 0.5) outEmissive = vec4(outColor.rgb * omEmis.x, outColor.a);
 				else outEmissive = vec4(0.0, 0.0, 0.0, outColor.a);
 				outColor.rgb = vec3(0.0);
 			}

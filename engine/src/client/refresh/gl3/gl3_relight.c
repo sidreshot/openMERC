@@ -483,9 +483,20 @@ GL3_Relight_Apply(const char *mapname, byte *lightdata, int size, const byte *fa
 	deluxe = NULL;
 	deluxesize = 0;
 
-	if (!r_om_relight->value || !Relight_CacheName(mapname, cachename, sizeof(cachename)))
+	/* r_om_deluxe still wants the directions when the map keeps its own lightmaps */
 	{
-		return;
+		static cvar_t *r_om_deluxe;
+
+		if (!r_om_deluxe)
+		{
+			r_om_deluxe = ri.Cvar_Get("r_om_deluxe", "1", CVAR_ARCHIVE);
+		}
+
+		if ((!r_om_relight->value && !r_om_deluxe->value) ||
+			!Relight_CacheName(mapname, cachename, sizeof(cachename)))
+		{
+			return;
+		}
 	}
 
 	hash = Relight_Hash(lightdata, size);
@@ -512,6 +523,14 @@ GL3_Relight_Apply(const char *mapname, byte *lightdata, int size, const byte *fa
 				{
 					memcpy(deluxe, buf + RELIGHT_HEADER + size, size);
 					deluxesize = size;
+				}
+
+				/* directions only: the highlight of the baked lamps on the map's own lightmaps */
+				if (!r_om_relight->value)
+				{
+					ri.FS_FreeFile(buf);
+					R_Printf(PRINT_ALL, "relight: %s keeps its own lightmaps, lamp directions on\n", mapname);
+					return;
 				}
 
 				/* a bake whose light model fits the map's own lightmaps badly lights each face of a

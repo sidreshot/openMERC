@@ -1276,13 +1276,13 @@ static const char *emu_fs =
 	"		c *= k;\n"
 	"	}\n"
 	/* B2: a captured light is the visible colour (fog and the soft edge included), linear, and the scene
-	   gets black so the composite is the only add. Otherwise the bloom stays on omPre, as before. */
+	   gets black so the composite is the only add. The bloom stays on omPre either way, as in 0.2.5. */
 	"	if (omFxLight.z > 0.5)\n"
 	"	{\n"
 	"		vec3 omLin = pow(max(c.rgb, vec3(0.0)), vec3(max(omFxLight.y, 0.001)));\n"
 	"		outFxLight = vec4(omLin, 1.0);\n"
 	"		if (omEmis.w > 1.5) outEmissive = vec4(omEmis.xyz, c.a);\n"
-	"		else if (omEmis.w > 0.5) outEmissive = vec4(omLin * omEmis.x, c.a);\n"
+	"		else if (omEmis.w > 0.5) outEmissive = vec4(omPre * omEmis.x, c.a);\n"
 	"		else outEmissive = vec4(0.0, 0.0, 0.0, c.a);\n"
 	"		outColor = vec4(0.0, 0.0, 0.0, c.a);\n"
 	"	}\n"

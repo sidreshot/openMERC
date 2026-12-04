@@ -347,17 +347,26 @@ GL3_DynLight_SetupView(gl3Uni3D_t *u)
 
 	/* r_om_deluxe: the baked light's highlight, per view (a mirror pass has an eye of its own) */
 	{
-		static cvar_t *r_om_deluxe, *r_om_ssr_glint;
+		static cvar_t *r_om_deluxe, *r_om_deluxe_intensity, *r_om_ssr_glint;
 		float dlx[4] = {0, 0, 0, 0};
+		float strength;
 
 		if (!r_om_deluxe)
 		{
 			r_om_deluxe = ri.Cvar_Get("r_om_deluxe", "1", CVAR_ARCHIVE);
+			r_om_deluxe_intensity = ri.Cvar_Get("r_om_deluxe_intensity", "1", CVAR_ARCHIVE);
 			r_om_ssr_glint = ri.Cvar_Get("r_om_ssr_glint", "1", CVAR_ARCHIVE);
 		}
 
 		dlx[0] = (r_om_deluxe->value != 0) && GL3_LM_DeluxeOn() && !(r_newrefdef.rdflags & RDF_NOWORLDMODEL) ? 1.0f : 0.0f;
-		dlx[1] = Q_clamp(r_om_deluxe->value, -2.0f, 4.0f);
+		/* 1 is the restored look. 0 drops the highlight. Above 1 is stronger, and 4 is the old ceiling.
+		   Negative r_om_deluxe stays the debug views (-1 directions, -2 the highlight alone). */
+		strength = Q_clamp(r_om_deluxe->value, -2.0f, 4.0f);
+		if (strength > 0)
+		{
+			strength = Q_min(4.0f, strength * Q_clamp(r_om_deluxe_intensity->value, 0.0f, 4.0f));
+		}
+		dlx[1] = strength;
 		dlx[2] = (GL3_Post_SSRActive() && r_om_ssr_glint->value) ? 1.0f : 0.0f;
 		GL3_SoF_WorldViewUniforms(r_newrefdef.vieworg, dlx);
 	}

@@ -87,6 +87,7 @@ list | r_om_ssao | 0,1,1.5,2 | Off,Weak,Normal,Strong | Выкл,Слабое,О
 list | r_om_ssao_quality | 1,2,3 | Low,Medium,High | Низкое,Среднее,Высокое | AO Quality | Качество затенения | requires=r_om_ssao | pc
 list | r_om_ssao_full | 0,1 | Half resolution,Full resolution | Половинное разрешение,Полное разрешение | AO Resolution | Разрешение затенения | requires=r_om_ssao | pc
 list | r_om_ssr | 0,0.5,1,1.5 | Off,Weak,Normal,Strong | Выкл,Слабые,Обычные,Сильные | Screen-Space Reflections | Экранные отражения (SSR) | requires=r_om_ssr | tip=Reflections on polished floors, tiles, metal, glass, water and wet ground/Отражения на полированных полах, плитке, металле, стекле, воде и мокрой земле
+slider | r_om_deluxe_intensity | 0 | 4 | 0.1 | Baked Highlight | Сила бликов света | requires=r_om_deluxe_intensity | tip=How hard the baked lamps shine on glossy tiles. 1 is the usual look, 0 is off, 4 is the ceiling/Насколько сильно запечённые лампы блестят на глянцевой плитке. 1 — как сейчас, 0 — выкл, 4 — потолок
 list | r_om_ssr_quality | 1,2,3 | Low,Medium,High | Низкое,Среднее,Высокое | Reflection Quality | Качество отражений | requires=r_om_ssr
 list | r_om_ssr_wet | 0,1 | Off,On | Выкл,Вкл | Wet Ground in Rain | Мокрая земля под дождём | requires=r_om_ssr
 

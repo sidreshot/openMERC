@@ -2022,8 +2022,9 @@ is the material target or `GL_NONE`. A fragment output of location N writes draw
 would pour the material output into the light. A captured fragment writes `pow(colour, hdr_gamma)` (`OM_FxCfg_Live`,
 the same gamma the grade uses) and writes black into the scene colour, so the light is not added twice. Overlapping
 cards sum, because the additive blend is ONE, ONE on every target. The bloom weight is the one already used
-(`r_om_bloom_fx`, or the Ghoul glow). For a captured light the emissive target receives the linear colour times that
-weight, so a faint edge blooms less like milk. Cores were already at the 8-bit ceiling and stay there. Lamp bloom,
+(`r_om_bloom_fx`, or the Ghoul glow). For a captured light the emissive target receives the display colour times that
+weight, the same feed as 0.2.5. The linear colour stays in the light target only: putting it in the emissive target
+dropped the lamp streaks under the glint threshold (owner 2026-12-04). Lamp bloom,
 `SURF_LIGHT` and the grade's bloom add stay in display values. `r_om_bloom_fromscene` is not turned on.
 
 Where it is added. Once, after SSAO and before SSR. SSAO has darkened the walls and not the fire, because the fire was
