@@ -45,8 +45,15 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sdl3:x86-windows openal-soft:x86-windows
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # GitHub release asset tokens expire mid-redirect (HTTP 618). vcpkg does not retry that.
+          $ok = $false
+          for ($i = 1; $i -le 4; $i++) {
+            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sdl3:x86-windows openal-soft:x86-windows
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+            Write-Host "vcpkg install failed (attempt $i), retrying"
+            Start-Sleep -Seconds (20 * $i)
+          }
+          if (-not $ok) { exit 1 }
 
       - name: vcpkg binary cache (save)
         if: steps.vcpkg-cache.outputs.cache-hit != 'true'
