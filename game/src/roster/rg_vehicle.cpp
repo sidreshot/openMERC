@@ -411,9 +411,13 @@ static void veh_NextCommand(RgVehicle *v)
 	v->hascur = true;
 }
 
+static void veh_SetHull(edict_t *ent, bool sc, bool disabled);
+
 void RgVehicleAI::Think(edict_t *ent)
 {
 	RgVehicle *v = &this->v;
+	/* a driving hull turns under avelocity; refit before this think links it */
+	veh_SetHull(ent, v->snowcat, Body_VehicleDisabled(ent));
 	if (rg_cvar("ai_freeze"))
 		return; // the think is not re-armed either (§6 step 1)
 	if (Body_VehicleDisabled(ent)) {
@@ -455,6 +459,7 @@ void RgVehicleAI::Think(edict_t *ent)
 		if (ent->ghoulInst)
 			rg_Play(ent->ghoulInst, v->snowcat ? "snowcat" : "tank", moving ? kPlayLoop : kPlayStatic);
 	}
+	veh_SetHull(ent, v->snowcat, Body_VehicleDisabled(ent));
 	gi.linkentity(ent);
 }
 
@@ -550,6 +555,57 @@ static IGhoulInst *veh_Bolt(edict_t *ent, IGhoulInst *parent, const char *pbolt,
 	return c;
 }
 
+/* The spawn box is the hull in the model's own axes (length along +X). A SOLID_BBOX
+   is not rotated by the clip, so a tank parked at yaw 90 kept that length across the
+   street. irq1b `tankby` then filled the gap between the hull and the building; the
+   map's own clip of the mesh leaves the gap open. Turn the same box with the yaw.
+   Yaw 0 is the spec box. */
+static void veh_FitBox(edict_t *ent, const vec3_t lmin, const vec3_t lmax)
+{
+	float yaw = ent->s.angles[YAW] * ((float)M_PI / 180.0f);
+	float c = cosf(yaw);
+	float s = sinf(yaw);
+	float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+	float xs[2] = {lmin[0], lmax[0]};
+	float ys[2] = {lmin[1], lmax[1]};
+
+	for (int i = 0; i < 2; i++) {
+		for (int j = 0; j < 2; j++) {
+			float x = xs[i] * c - ys[j] * s;
+			float y = xs[i] * s + ys[j] * c;
+			if (x < minx)
+				minx = x;
+			if (y < miny)
+				miny = y;
+			if (x > maxx)
+				maxx = x;
+			if (y > maxy)
+				maxy = y;
+		}
+	}
+	VectorSet(ent->mins, minx, miny, lmin[2]);
+	VectorSet(ent->maxs, maxx, maxy, lmax[2]);
+}
+
+static void veh_SetHull(edict_t *ent, bool sc, bool disabled)
+{
+	vec3_t mn, mx;
+
+	if (sc) {
+		if (disabled) {
+			VectorSet(mn, -91, -66, -33);
+			VectorSet(mx, 91, 66, 58);
+		} else {
+			VectorSet(mn, -92, -67, -34);
+			VectorSet(mx, 92, 67, 58);
+		}
+	} else {
+		VectorSet(mn, -152, -85, -44);
+		VectorSet(mx, 152, 85, 80);
+	}
+	veh_FitBox(ent, mn, mx);
+}
+
 void rg_SpawnVehicle(edict_t *ent)
 {
 	bool sc = !Q_stricmp(ent->classname, "m_x_snowcat");
@@ -569,21 +625,12 @@ void rg_SpawnVehicle(edict_t *ent)
 	}
 	GG_FindModel("effects/explosion", "explode80", true);
 	WeaponPrecacheAttack(12);
-	// spawn values
-	if (sc) {
-		if (disabled) {
-			VectorSet(ent->mins, -91, -66, -33);
-			VectorSet(ent->maxs, 91, 66, 58);
-		} else {
-			VectorSet(ent->mins, -92, -67, -34);
-			VectorSet(ent->maxs, 92, 67, 58);
-		}
+	// spawn values. The hull is turned with the yaw (veh_SetHull); yaw 0 keeps the spec box.
+	veh_SetHull(ent, sc, disabled);
+	if (sc)
 		ent->health = ent->max_health = 1000;
-	} else {
-		VectorSet(ent->mins, -152, -85, -44);
-		VectorSet(ent->maxs, 152, 85, 80);
+	else
 		ent->health = ent->max_health = 500 * (T + 1);
-	}
 	ent->solid = SOLID_BBOX;
 	ent->takedamage = DAMAGE_YES;
 	ent->movetype = MOVETYPE_DAN;
