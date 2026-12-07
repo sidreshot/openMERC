@@ -521,8 +521,13 @@ void ClientEndServerFrame(edict_t *ent)
 
 	if (deathmatch->value) {
 		PModel_Animate(ent); // third-person animation and hand weapon (SPEC-780 16)
-		if (ent->g3body)
+		if (ent->g3body) {
 			ent->g3body->Think(); // body events, faces (SPEC-722)
+			/* Think returns before the floor seat while this edict still has a client,
+			   so a dead player hung at the standing origin until the body queue. */
+			if (ent->health <= 0)
+				ent->g3body->KeepOnFloor();
+		}
 	}
 	GM_ClientEndFrame(ent); /* G9: SPEC-780 11 step 13 game-mode end-frame hook */
 	if (c->inv && !c->pers.isbot) {

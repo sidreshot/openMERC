@@ -69,6 +69,7 @@ int Bot_ClientCommand(edict_t *ent);
 void Bot_SlotTaken(edict_t *ent);
 void Bot_SlotFreed(edict_t *ent);
 int Bot_IsBot(const edict_t *ent);
+int Bot_Fighting(const edict_t *ent);
 const char *Bot_Userinfo(const edict_t *ent);
 void Bot_SpawnSpot(edict_t *ent, edict_t *spot);
 void Bot_Killed(edict_t *victim, edict_t *attacker, int mod);

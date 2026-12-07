@@ -557,6 +557,7 @@ extern cvar_t *cl_protocol;
 void CL_SoF_Init (void);
 qboolean CL_SoF_Active (void);
 const char *CL_SoF_ConfigString (int index);
+int CL_SoF_PlayerSkin (int slot); /* configstring of a player slot, including the one past 32 */
 void CL_SoF_FrameAudio (int *ambientset, int *musicmode); /* I1a: sound host */
 void CL_SoF_NewAttempt (void);
 void CL_SoF_Reset (void);

@@ -120,7 +120,73 @@ MSP_ReleaseMenu(void)
 	msp_fill_tried = false;
 }
 
+/* Host page. The listen server has 34 seats: the player, up to 32 bots, and one
+   seat left open beside the host so another player can join.
+   The cvars are archived: the page opens on the last choice. */
+static void
+MSP_Host_f(void)
+{
+	char buf[512];
+	int bots = (int)Cvar_VariableValue("menu_bots");
+	float mode = Cvar_VariableValue("menu_deathmatch");
+	const char *mapn = Cvar_VariableString("menu_map");
+
+	if (bots < 0)
+	{
+		bots = 0;
+	}
+
+	if (bots > 32)
+	{
+		bots = 32;
+	}
+
+	if (mode < 1)
+	{
+		mode = 1;
+	}
+
+	if (!mapn || !mapn[0])
+	{
+		Com_Printf("pick a map first\n");
+		return;
+	}
+
+	Cvar_SetValue("menu_bots", bots);
+	Cvar_SetValue("maxclients", 34);
+	Cvar_SetValue("menu_maxclients", 34);
+	Cvar_SetValue("deathmatch", mode);
+	Cvar_SetValue("public", Cvar_VariableValue("menu_public"));
+	Cvar_SetValue("timelimit", Cvar_VariableValue("menu_timelimit"));
+	Cvar_SetValue("fraglimit", Cvar_VariableValue("menu_fraglimit"));
+	Cvar_SetValue("om_respawntime", Cvar_VariableValue("menu_respawn"));
+	/* fill packs every empty seat; otherwise the count is how many bots stay */
+	if (Cvar_VariableValue("menu_fill") != 0)
+	{
+		Cvar_SetValue("om_botquota", -1);
+		Cvar_SetValue("bot_fillserv", 1);
+	}
+	else
+	{
+		Cvar_SetValue("om_botquota", bots);
+		Cvar_SetValue("bot_fillserv", 0);
+	}
+	/* saveconfig before the map, so the last start is on disk even if the
+	   match is killed instead of quit */
+	Com_sprintf(buf, sizeof(buf), "saveconfig\nkillserver\nmenuoff\nhackkillbots\nmap %s\n", mapn);
+	Cbuf_AddText(buf);
+}
+
 void
 MSP_Init(void)
 {
+	Cvar_Get("menu_bots", "8", CVAR_ARCHIVE);
+	Cvar_Get("menu_fill", "0", CVAR_ARCHIVE);
+	Cvar_Get("menu_timelimit", "0", CVAR_ARCHIVE);
+	Cvar_Get("menu_fraglimit", "0", CVAR_ARCHIVE);
+	Cvar_Get("menu_respawn", "1", CVAR_ARCHIVE);
+	Cvar_Get("menu_deathmatch", "1", CVAR_ARCHIVE);
+	Cvar_Get("menu_public", "0", CVAR_ARCHIVE);
+	Cvar_Get("menu_map", "dm/raven", CVAR_ARCHIVE);
+	Cmd_AddCommand("om_host", MSP_Host_f);
 }

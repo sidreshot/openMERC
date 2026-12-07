@@ -19,7 +19,7 @@ void GM_Default_SetPlayerInfo(edict_t *ent)
 	const char *team = cl->teamname[0] ? cl->teamname : model;
 	char s[MAX_QPATH * 4];
 	Com_sprintf(s, sizeof(s), "%s\\%s\\%s\\%d", cl->pers.netname, team, model, cl->resp.team - 1);
-	gix.configstring(CS_PLAYERSKINS + GM_Slot(ent), s);
+	gix.configstring(OM_CS_PLAYER(GM_Slot(ent)), s);
 }
 
 } // extern "C"

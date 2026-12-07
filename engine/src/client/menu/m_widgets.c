@@ -1513,7 +1513,9 @@ Slider_Finish(mparse_t *p, mwidget_t *w)
 
 		if (w->split > 0)
 		{
-			w->w = MW_SplitWidth(w, MW_SW(d->atext, w->font), w->w, ML_ContentW(p->page) - 2 * w->bpad);
+			/* the digits sit to the right of the bar */
+			w->w = MW_SplitWidth(w, MW_SW(d->atext, w->font), w->w + MW_SW("000", w->font) + 8,
+					ML_ContentW(p->page) - 2 * w->bpad);
 			w->h = (MW_FH(w) > d->bh ? MW_FH(w) : d->bh) + MW_RowPad(w);
 		}
 
@@ -1576,6 +1578,22 @@ Slider_Store(mwidget_t *w, float v)
 		v = d->max;
 	}
 
+	/* the bar is continuous; the number drawn beside it is this step */
+	if (d->step > 0)
+	{
+		v = d->min + floorf((v - d->min) / d->step + 0.5f) * d->step;
+	}
+
+	if (v < d->min)
+	{
+		v = d->min;
+	}
+
+	if (v > d->max)
+	{
+		v = d->max;
+	}
+
 	MW_SetCvarValue(w->cvar, v);
 }
 
@@ -1608,6 +1626,7 @@ Slider_Draw(mpage_t *pg, mwidget_t *w, int x, int y)
 	slider_t *d = w->data;
 	float v = Slider_Value(w), range = d->max - d->min;
 	mcolor_t bc = MW_Disabled(w) ? ((w->tint & 0x00ffffff) | 0x60000000) : w->tint;
+	int rowx = x, rowy = y;
 
 	(void)pg;
 
@@ -1640,6 +1659,34 @@ Slider_Draw(mpage_t *pg, mwidget_t *w, int x, int y)
 		MR_FlatBox(x + 1, y + d->bh / 2 - 1, kx - x, 2, MW_Disabled(w) ? 0x80808080 : 0xFF2080FF, 0, 0, false);
 		MR_FlatBox(kx, y + (d->bh - d->kh) / 2, d->kw, d->kh,
 			MW_Disabled(w) ? 0x80A0A0A0 : (hot ? 0xFFFFFFFF : 0xFFD8DCD0), 0xFF100D0A, 0, false);
+
+		if (w->split > 0)
+		{
+			char num[16];
+			mcolor_t vc = (w->flags & WF_HOVER) ? w->atint : w->tint;
+
+			if (d->step >= 1.0f)
+			{
+				Com_sprintf(num, sizeof(num), "%d", (int)floorf(v + 0.5f));
+			}
+			else if (d->step >= 0.1f)
+			{
+				Com_sprintf(num, sizeof(num), "%.1f", v);
+			}
+			else
+			{
+				Com_sprintf(num, sizeof(num), "%.2f", v);
+			}
+
+			if (MW_Disabled(w))
+			{
+				vc = (w->tint & 0x00ffffff) | 0x60000000;
+			}
+
+			MR_DrawString(rowx + w->w - MW_SW(num, w->font) - 4, rowy + (w->h - MW_FH(w)) / 2,
+					num, vc, w->font, 0);
+		}
+
 		return;
 	}
 

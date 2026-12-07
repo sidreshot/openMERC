@@ -655,6 +655,20 @@ AirMove(pmx_t *x)
 	wishspeed = Normalize(wishdir);
 
 	maxspeed = ((pm->s.pm_flags & SOFPMF_DUCKED) && (pm->s.pm_flags & SOFPMF_ON_GROUND)) ? 75.0f : 300.0f;
+	/* The command was already multiplied by movescale. A run is still over 300, so a
+	   scale that leaves it there never shows up. Pull the cap down with the scale only
+	   while a 400-unit run would still clear 300 (scale above 0.75). Below that the
+	   command is already under the cap, and scaling the cap again would slow it twice.
+	   The network 15% sits above that line; single-player 0.5625 does not. */
+	if ((pm->s.move_scale > 0) && (pm->s.move_scale < 255))
+	{
+		float sc = (float)pm->s.move_scale * (1.0f / 255.0f);
+
+		if (sc > 0.75f)
+		{
+			maxspeed *= sc;
+		}
+	}
 
 	if (wishspeed > maxspeed)
 	{

@@ -54,6 +54,7 @@ cvar_t *dmflags;
 cvar_t *skill;
 cvar_t *fraglimit;
 cvar_t *timelimit;
+cvar_t *om_respawntime;
 cvar_t *password;
 cvar_t *spectator_password;
 cvar_t *maxclients;
@@ -348,6 +349,7 @@ static void InitGame(void)
 	dmflags = gi.cvar("dmflags", "0", CVAR_ARCHIVE | CVAR_SERVERINFO);
 	fraglimit = gi.cvar("fraglimit", "0", CVAR_ARCHIVE | CVAR_SERVERINFO);
 	timelimit = gi.cvar("timelimit", "0", CVAR_ARCHIVE | CVAR_SERVERINFO);
+	om_respawntime = gi.cvar("om_respawntime", "1", CVAR_ARCHIVE);
 	sv_suicidepenalty = gi.cvar("sv_suicidepenalty", "2", CVAR_ARCHIVE | CVAR_SERVERINFO);
 	password = gi.cvar("password", "", CVAR_USERINFO);
 	spectator_password = gi.cvar("spectator_password", "", CVAR_USERINFO);
@@ -705,6 +707,27 @@ void G_RunFrame(void)
 
 	if (deathmatch->value)
 		RankPlayers();
+
+	/* player_die waits a fixed second in deathmatch. The host page's delay replaces that on the
+	   frame the player dies, and is not touched again or the clock would never run out. */
+	if (deathmatch->value && om_respawntime) {
+		static unsigned char wasdead[65];
+		float delay = om_respawntime->value;
+		int nmax = game.maxclients;
+
+		if (delay < 0)
+			delay = 0;
+		if (nmax > 64)
+			nmax = 64;
+		for (int i = 1; i <= nmax; i++) {
+			edict_t *e = g_edicts + i;
+			int dead = e->inuse && e->client && (e->health <= 0 || e->deadflag);
+
+			if (dead && !wasdead[i])
+				e->client->respawn_time = level.time + delay;
+			wasdead[i] = dead ? 1 : 0;
+		}
+	}
 
 	ClientEndServerFrames();
 }

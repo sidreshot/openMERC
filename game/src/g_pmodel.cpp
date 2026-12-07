@@ -8,6 +8,7 @@
 #include "ghoulglue/gg_ghoul.h" /* G9: model records, instances, bolt-ons */
 #include "damage/damage_api.h"  /* G3: player bodies */
 #include "modes/g_modes.h"       /* G9: carried CTF flag */
+#include "bots/bot_api.h"        /* G5: a bot must not play a pose that points the gun off the shot */
 
 using namespace ghoul;
 
@@ -357,6 +358,137 @@ static void PM_AttachBoltons(GGInst *oi, PModel *pm)
 	}
 }
 
+/* pitch 0 is the verified -90 yaw (chest on the entity yaw). The aim pose points the gun along
+   model -Y, about 20 degrees up. Positive pitch mixes that -Y toward -Z, which drops the barrel
+   and leaves its yaw alone. An earlier pitch mixed model +X and swung the barrel sideways. */
+static float pm_gunpitch[64];
+
+static int PMSlot(const edict_t *ent)
+{
+	int n = (int)(ent - g_edicts);
+	if (n < 0 || n >= 64)
+		return 0;
+	return n;
+}
+
+static void PM_Root(edict_t *ent, float lift, float pitch)
+{
+	if (!ent->ghoulInst)
+		return;
+	float c = cosf(pitch), s = sinf(pitch);
+	Matrix4 m;
+	memset(&m, 0, sizeof(m));
+	m.m[0][1] = 1;
+	m.m[1][0] = -c;
+	m.m[1][2] = s;
+	m.m[2][0] = -s;
+	m.m[2][2] = c;
+	m.m[3][3] = 1;
+	m.m[3][2] = lift;
+	ent->ghoulInst->SetTransform(&m);
+}
+
+/* enemies move their origin onto the quake_ground bolt. A player's origin belongs to movement, so the
+   mesh is lifted until that bolt sits on the bottom of the collision box. */
+static void PM_PlantFeet(edict_t *ent)
+{
+	if (!ent->ghoulInst)
+		return;
+	float pitch = pm_gunpitch[PMSlot(ent)];
+	PM_Root(ent, 0, pitch);
+	vec3_t g;
+	float floorz = ent->s.origin[2] + ent->mins[2];
+	if (!GhoulBoltPos(ent, "quake_ground", g))
+		return;
+	PM_Root(ent, floorz - g[2], pitch);
+}
+
+/* the standing lift stays on the instance after death, and the knockdown is authored at the
+   standing origin, so the mesh hung in the air. Drop that lift until the lowest heel bolt
+   meets the floor. A bolt still on the entity origin is not in this sequence. */
+static void PM_SeatDead(edict_t *ent)
+{
+	if (!ent->ghoulInst)
+		return;
+	PM_Root(ent, 0, 0);
+	static const char *bolts[] = {"sbolt_heel_r", "sbolt_heel_l", "quake_ground"};
+	float lowest = 1.0e9f;
+	int n = 0;
+	for (int i = 0; i < 3; i++) {
+		vec3_t b, d;
+		if (!GhoulBoltPos(ent, bolts[i], b))
+			continue;
+		VectorSubtract(b, ent->s.origin, d);
+		if (VectorLength(d) < 2.0f)
+			continue;
+		n++;
+		if (b[2] < lowest)
+			lowest = b[2];
+	}
+	if (!n)
+		return;
+	vec3_t start, end;
+	VectorCopy(ent->s.origin, start);
+	start[2] = lowest + 16.0f;
+	VectorCopy(start, end);
+	end[2] = lowest - 96.0f;
+	trace_t tr = gi.trace(start, vec3_origin, vec3_origin, end, ent, MASK_SOLID);
+	float target = (tr.startsolid || tr.fraction >= 1.0f) ? ent->s.origin[2] + ent->mins[2] : tr.endpos[2];
+	PM_Root(ent, target - lowest, 0);
+}
+
+void PModel_SeatDead(edict_t *ent)
+{
+	PM_SeatDead(ent);
+}
+
+/* drop or raise the mesh until the hand-to-flash line matches the view pitch. Yaw stays the -90.
+   Only a bot who has a target leans. Roaming upright: the same lean on a walk looked hunched, and a
+   human's body is not tilted. */
+static void PM_MatchBarrel(edict_t *ent)
+{
+	gclient_t *c = ent->client;
+	if (!c || !ent->ghoulInst || ent->health <= 0)
+		return;
+	int slot = PMSlot(ent);
+	if (!Bot_IsBot(ent) || !Bot_Fighting(ent)) {
+		if (pm_gunpitch[slot] != 0) {
+			pm_gunpitch[slot] = 0;
+			PM_PlantFeet(ent);
+		}
+		return;
+	}
+	vec3_t hand, flash;
+	if (!GhoulBoltPos(ent, "wbolt_hand_r", hand))
+		return;
+	int found = 0;
+	int nc = ent->ghoulInst->NumChildren();
+	for (int i = 0; i < nc && !found; i++) {
+		ghoul::GhoulID bid = 0;
+		ghoul::IGhoulInst *ch = ent->ghoulInst->GetChild(i, &bid);
+		if (ch && GhoulInstBoltPos(ch, ent->s.origin, ent->s.angles, "flash", flash))
+			found = 1;
+	}
+	if (!found)
+		return;
+	vec3_t barrel, fwd;
+	VectorSubtract(flash, hand, barrel);
+	float horiz = sqrtf(barrel[0] * barrel[0] + barrel[1] * barrel[1]);
+	if (horiz < 1.0f)
+		return;
+	AngleVectors(c->v_angle, fwd, NULL, NULL);
+	float fh = sqrtf(fwd[0] * fwd[0] + fwd[1] * fwd[1]);
+	float delta = atan2f(fwd[2], fh > 0.01f ? fh : 0.01f) - atan2f(barrel[2], horiz);
+	if (fabsf(delta) < 0.02f)
+		return;
+	pm_gunpitch[slot] -= delta;
+	if (pm_gunpitch[slot] > 0.8f)
+		pm_gunpitch[slot] = 0.8f;
+	if (pm_gunpitch[slot] < -0.8f)
+		pm_gunpitch[slot] = -0.8f;
+	PM_PlantFeet(ent);
+}
+
 // SPEC-780 16: set up a player's model (userinfo change, spawn); deathmatch only
 void PModel_Setup(edict_t *ent)
 {
@@ -389,6 +521,8 @@ void PModel_Setup(edict_t *ent)
 	IGhoulInst *inst = GG_EngineInst(oi);
 	ent->ghoulInst = inst;
 	ent->s.renderfx |= RF_GHOUL;
+	pm_gunpitch[PMSlot(ent)] = 0;
+	PM_Root(ent, 0, 0);
 
 	// skins (material, skin [, part]) and part switches of the .gpm
 	int ns = pm->desc->NumSkins();
@@ -429,6 +563,7 @@ void PModel_Setup(edict_t *ent)
 	c->pm_flagbolt = NULL;
 	c->pm_flagseq[0] = 0;
 	PModel_Animate(ent);
+	PM_PlantFeet(ent);
 }
 
 // armour went from none to some or back (SPEC-780 16, SPEC-781): rebuild the model
@@ -525,10 +660,9 @@ static const char *PM_Locomotion(edict_t *ent, char *buf, int len)
 	if (speed == 0) {
 		if (crouched)
 			return PM_LocoName(LS_CCH_STILL, wc, "", buf, len);
-		// standing still: SPEC-722's standing choice "aiming at the target, level" for a player (who always has a
-		// hostile armed target): oracle pistol player `std_a_fwd_p_cb` (capture ui_orig), so P → p_cb and MP →
-		// p_2; knife and unarmed keep §16's idle
-		static const char *const aim[] = {"std_a_fwd_p_cb", "std_a_fwd_p_2", "std_ialert_n_p_n", "std_a_fwd_r_2",
+		/* standing aim (SPEC-722). A frozen first frame read as a hung pose while two bots
+		   traded shots, so the record plays. */
+		static const char *const aim[] = {"std_a_fwd_p_2", "std_a_fwd_p_2", "std_ialert_n_p_n", "std_a_fwd_r_2",
 		                                  "std_a_fwd_ms_2", "std_a_fwd_ms_2", "std_a_fwd_l_2"};
 		return aim[wc];
 	}
@@ -537,6 +671,10 @@ static const char *PM_Locomotion(edict_t *ent, char *buf, int len)
 	vec3_t f, r, flat = {0, ent->s.angles[YAW], 0};
 	AngleVectors(flat, f, r, NULL);
 	float cf = DotProduct(f, hv);
+	/* a strafe pose turns the gun off the facing. A standing player measured 0.95 along the view;
+	   a bot in another pose measured 0.11, about 80 degrees off the shot. */
+	if (Bot_IsBot(ent))
+		cf = 1;
 	bool run = (c->buttons & BUTTON_RUN) && !(c->ps.pmove.pm_flags & PMF_EXHAUSTED);
 	const char *side = DotProduct(r, hv) >= 0 ? "lt" : "rt";
 	int sit = cf >= 0.8f ? (run ? LS_RUN_FWD : LS_WALK_FWD)
@@ -633,6 +771,7 @@ void PModel_Animate(edict_t *ent)
 		int k = PM_SpeedClass(ent);
 		if (ent->ghoulInst->GetSpeed() != k)
 			ent->ghoulInst->SetSpeed(k);
+		PM_MatchBarrel(ent);
 	}
 }
 
@@ -682,7 +821,19 @@ static void PM_AnimateChoose(edict_t *ent)
 		// frame's movement or standing choice replaces it (below, also when the chosen name is unchanged)
 		return;
 	} else if (ent->health <= 0 || ent->deadflag) {
+		/* the lying autofire end is one short frame, classed as a death, so the corpse
+		   froze on it in the air. A knockdown plays instead when the model has it. */
 		anim = "lb_sautofire_end_n_n";
+		{
+			static const char *const fall[] = {"std_shead_2frnt_n_n", "std_sviolent_n_n_n"};
+			GGModel *obj = GG_InstModel(oi);
+			for (int i = 0; i < 2; i++) {
+				if (Anim_Human(fall[i]) && GG_FindSequence(obj, fall[i])) {
+					anim = fall[i];
+					break;
+				}
+			}
+		}
 		mode = kPlayOnce;
 	} else if (c->anim_priority == ANIM_ATTACK && level.time < c->anim_until) {
 		c->throw_pending = false; // the throw plays to its end; a wave asked for meanwhile is ignored
@@ -746,7 +897,7 @@ static void PM_AnimateChoose(edict_t *ent)
 	} else if (!ent->groundentity && hspeed > 250) {
 		vec3_t f, r, u;
 		AngleVectors(c->v_angle, f, r, u);
-		anim = DotProduct(f, hv) > 0 ? "std_jrun_fwd_a_a" : "std_ialert_n_p_n";
+		anim = (Bot_IsBot(ent) || DotProduct(f, hv) > 0) ? "std_jrun_fwd_a_a" : "std_ialert_n_p_n";
 	} else if (ent->groundentity && crouched != c->pm_crouched) {
 		// posture change: going down or standing up once, then the crouched / standing lists (AMEND-005 G18.26;
 		// the forward roll into the crouch, `std_xrolltocch_fwd_a_a`, has entity conditions that are UNVERIFIED and
@@ -760,22 +911,35 @@ static void PM_AnimateChoose(edict_t *ent)
 		return; // the posture change plays to its end
 	} else if (ent->groundentity)
 		anim = PM_Locomotion(ent, namebuf, sizeof(namebuf));
+	else if (Bot_IsBot(ent))
+		anim = PM_Locomotion(ent, namebuf, sizeof(namebuf)); // do not keep a pose that left the gun sideways
 	else
 		anim = c->pm_anim[0] ? c->pm_anim : "std_ialert_n_p_n"; // airborne: keep the current sequence
 	if ((c->anim_priority == ANIM_WAVE || c->anim_priority == ANIM_ATTACK) && level.time >= c->anim_until &&
 	    anim != c->pm_anim)
 		c->anim_priority = ANIM_BASIC;
 	const G3Anim *ga = body ? Anim_Human(anim) : NULL;
+	/* a standing aim is not a loop. Leaving it on the last frame read as no animation at all.
+	   A death plays once and is not started again. */
+	bool replay = ga && body && body->cur == ga && body->AnimDone() &&
+	              !(ga->flags & ANIMF_LOOP) && ga->cls != ANIMCLS_DEATH;
 	// the same name is not replayed — unless the body plays another record (a hit reaction G3 forced)
-	if (!strcmp(anim, c->pm_anim) && !(ga && body->cur && body->cur != ga))
+	if (!strcmp(anim, c->pm_anim) && !(ga && body->cur && body->cur != ga) && !replay) {
+		if (ent->health <= 0)
+			PM_SeatDead(ent);
 		return;
+	}
 	// played through the player's human body when the sequence is a record of the human animation table: the
 	// body applies the SPEC-722 playback rules, among them the hand open/closed parts of the record (G3 report:
 	// the original shows `_lopen/_ropen` on death and `_lclosed` with two-handed weapons)
 	if (ga) {
-		if (!body->SetAnim(ga, mode == kPlayOnce))
+		if (!body->SetAnim(ga, replay || mode == kPlayOnce))
 			return;
 		Com_sprintf(c->pm_anim, sizeof(c->pm_anim), "%s", anim);
+		if (ent->health > 0)
+			PM_PlantFeet(ent);
+		else
+			PM_SeatDead(ent);
 		return;
 	}
 	GhoulID seq = GG_FindSequence(GG_InstModel(oi), anim);

@@ -89,7 +89,7 @@ static const char *sofsvc_names[SOFSVC_COUNT] = {
 };
 
 /* configstring layout (SPEC-203) */
-#define SOF_MAX_CONFIGSTRINGS 3711 /* 1.07f's 3555 + the OpenMerc sound extension (game_api.h OM_MAX_SOUNDS) */
+#define SOF_MAX_CONFIGSTRINGS 3713 /* 1.07f's 3555 + the sound extension + two players past the 32-slot block */
 #define SOF_CS_LEN 64
 #define SOF_CS_MAPCHECK 6
 #define SOF_CS_MAXCLIENTS 31
@@ -214,6 +214,23 @@ CL_SoF_ConfigString(int index)
 	}
 
 	return sof_cs[index];
+}
+
+/* slot 0..31 keep the 1.07f skins at 1415. Slot 32 is the extra seat (game_api.h OM_CS_PLAYERSKIN). */
+int
+CL_SoF_PlayerSkin(int slot)
+{
+	if ((slot < 0) || (slot >= 34))
+	{
+		return 0;
+	}
+
+	if (slot < 32)
+	{
+		return SOF_CS_PLAYERSKINS + slot;
+	}
+
+	return 3711 + (slot - 32);
 }
 
 /* OpenMerc (I1a): player-state audio values of the current frame */
@@ -1767,12 +1784,12 @@ SoF_PlayerName(int slot)
 	static char name[64];
 	char *p;
 
-	if ((slot < 0) || (slot >= 32))
+	if ((slot < 0) || (slot >= 34))
 	{
 		return "?";
 	}
 
-	Q_strlcpy(name, sof_cs[SOF_CS_PLAYERSKINS + slot], sizeof(name));
+	Q_strlcpy(name, sof_cs[CL_SoF_PlayerSkin(slot)], sizeof(name));
 	p = strchr(name, '\\');
 
 	if (p)

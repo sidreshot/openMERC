@@ -55,7 +55,7 @@ struct cvar_s;
 #define SOF_TAG_LEVEL 766
 
 #define SOF_MAX_EDICTS 1024
-#define SOF_MAX_CLIENTS 32
+#define SOF_MAX_CLIENTS 34
 #define SOF_MAX_STATS 16
 #define SOF_MAX_ENT_CLUSTERS 32
 #define SOF_MAXTOUCH 32
@@ -96,8 +96,14 @@ struct cvar_s;
 #define OM_MAX_SOUNDS 512
 #define OM_CS_SOUNDS_EXT SOF_MAX_CONFIGSTRINGS
 #define OM_SOUNDS_EXT (OM_MAX_SOUNDS - SOF_MAX_SOUNDS)
-#define OM_MAX_CONFIGSTRINGS (OM_CS_SOUNDS_EXT + OM_SOUNDS_EXT)
+/* The 1.07f player block is 32 skins (1415..1446). One more sits after the sound
+   extension so a listen host and 32 bots fit, and no 1.07f index moves. */
+#define OM_LEGACY_CLIENTS 32
+#define OM_CS_CLIENTS_EXT (OM_CS_SOUNDS_EXT + OM_SOUNDS_EXT)
+#define OM_CLIENTS_EXT (SOF_MAX_CLIENTS - OM_LEGACY_CLIENTS)
+#define OM_MAX_CONFIGSTRINGS (OM_CS_CLIENTS_EXT + OM_CLIENTS_EXT)
 #define OM_CS_SOUND(i) (((i) < SOF_MAX_SOUNDS) ? (SOF_CS_SOUNDS + (i)) : (OM_CS_SOUNDS_EXT + (i) - SOF_MAX_SOUNDS))
+#define OM_CS_PLAYERSKIN(slot) ((slot) < OM_LEGACY_CLIENTS ? (SOF_CS_PLAYERSKINS + (slot)) : (OM_CS_CLIENTS_EXT + (slot) - OM_LEGACY_CLIENTS))
 
 /* multicast destinations (SPEC-001 #28/#29) */
 #define SOF_MULTICAST_ALL 0

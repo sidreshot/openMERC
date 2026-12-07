@@ -495,7 +495,7 @@ static cvar_t *spectator_cvar;
 
 static int hud_countdown;
 static char hud_layout[1024];
-static int name_cols[32]; /* svc_playernamecols values per slot */
+static int name_cols[34]; /* svc_playernamecols values per slot */
 
 typedef struct
 {
@@ -555,12 +555,12 @@ HUD_PlayerField(int slot, int field, char *out, size_t size)
 
 	out[0] = 0;
 
-	if ((slot < 0) || (slot >= 32))
+	if ((slot < 0) || (slot >= 34))
 	{
 		return;
 	}
 
-	s = CL_SoF_ConfigString(1415 + slot);
+	s = CL_SoF_ConfigString(CL_SoF_PlayerSkin(slot));
 
 	for ( ; *s; s++)
 	{
@@ -588,12 +588,12 @@ HUD_TeamDigit(int slot, char *out, size_t size)
 
 	out[0] = 0;
 
-	if ((slot < 0) || (slot >= 32))
+	if ((slot < 0) || (slot >= 34))
 	{
 		return;
 	}
 
-	Q_strlcpy(buf, CL_SoF_ConfigString(1415 + slot), sizeof(buf));
+	Q_strlcpy(buf, CL_SoF_ConfigString(CL_SoF_PlayerSkin(slot)), sizeof(buf));
 	p = strrchr(buf, '\\');
 	s = p ? p + 1 : "";
 	Q_strlcpy(out, s, size);
@@ -1718,7 +1718,7 @@ HUD_SetNameCols(int first, int last, int value)
 {
 	int i;
 
-	for (i = first; (i <= last) && (i < 32); i++)
+	for (i = first; (i <= last) && (i < 34); i++)
 	{
 		if (i >= 0)
 		{
@@ -1745,9 +1745,9 @@ HUD_DrawLabels(void)
 
 	maxclients = atoi(CL_SoF_ConfigString(31));
 
-	if (maxclients > 32)
+	if (maxclients > 34)
 	{
-		maxclients = 32;
+		maxclients = 34;
 	}
 
 	HUD_PlayerField(local, 1, myteam, sizeof(myteam));
@@ -1761,7 +1761,7 @@ HUD_DrawLabels(void)
 		const char *pic = NULL;
 		trace_t tr;
 
-		if ((i == local) || !CL_SoF_ConfigString(1415 + i)[0])
+		if ((i == local) || !CL_SoF_ConfigString(CL_SoF_PlayerSkin(i))[0])
 		{
 			continue;
 		}
@@ -2032,7 +2032,7 @@ HUD_DrawLayout(void)
 				flag = HUD_LayoutInt(&s);
 			}
 
-			if ((cn < 0) || (cn >= 32))
+			if ((cn < 0) || (cn >= 34))
 			{
 				Com_Error(ERR_DROP, "client >= MAX_CLIENTS");
 				return;
@@ -2070,7 +2070,7 @@ HUD_DrawLayout(void)
 			ping = HUD_LayoutInt(&s);
 			time = HUD_LayoutInt(&s);
 
-			if ((cn < 0) || (cn >= 32))
+			if ((cn < 0) || (cn >= 34))
 			{
 				Com_Error(ERR_DROP, "client >= MAX_CLIENTS");
 				return;
@@ -2097,7 +2097,7 @@ HUD_DrawLayout(void)
 			cn = HUD_LayoutInt(&s);
 			score = HUD_LayoutInt(&s);
 
-			if ((cn < 0) || (cn >= 32))
+			if ((cn < 0) || (cn >= 34))
 			{
 				Com_Error(ERR_DROP, "client >= MAX_CLIENTS");
 				return;
@@ -2202,12 +2202,12 @@ HUD_DrawRemoteOverlay(void)
  * section 15: client commands
  * --------------------------------------------------------------------- */
 
-static qboolean ignored[32];
+static qboolean ignored[34];
 
 qboolean
 HUD_IsIgnored(int slot)
 {
-	return (slot >= 0) && (slot < 32) && ignored[slot];
+	return (slot >= 0) && (slot < 34) && ignored[slot];
 }
 
 static int
@@ -2220,13 +2220,13 @@ HUD_FindClient(const char *arg)
 	{
 		n = atoi(arg);
 
-		if ((n < 0) || (n >= 32))
+		if ((n < 0) || (n >= 34))
 		{
 			Com_Printf("Bad client slot: %i\n", n);
 			return -1;
 		}
 
-		if (!CL_SoF_ConfigString(1415 + n)[0])
+		if (!CL_SoF_ConfigString(CL_SoF_PlayerSkin(n))[0])
 		{
 			Com_Printf("Client %i is not active\n", n);
 			return -1;
@@ -2235,7 +2235,7 @@ HUD_FindClient(const char *arg)
 		return n;
 	}
 
-	for (i = 0; i < 32; i++)
+	for (i = 0; i < 34; i++)
 	{
 		HUD_PlayerField(i, 0, name, sizeof(name));
 
@@ -2291,14 +2291,14 @@ HUD_ListIgnore_f(void)
 	int i, n = 0;
 	char name[64];
 
-	for (i = 0; i < 32; i++)
+	for (i = 0; i < 34; i++)
 	{
 		if (!ignored[i])
 		{
 			continue;
 		}
 
-		if (!CL_SoF_ConfigString(1415 + i)[0])
+		if (!CL_SoF_ConfigString(CL_SoF_PlayerSkin(i))[0])
 		{
 			ignored[i] = false; /* entries of empty slots are dropped */
 			continue;

@@ -467,11 +467,14 @@ float GM_MoveScale(edict_t *ent)
 		slow = 0;
 	if (slow > 0.5f)
 		slow = 0.5f;
+	float s;
 	switch (gm.mode) {
 	case GM_SP: return game.skill_spawning == 4 ? 1.0f : 0.5625f;
-	case GM_REALISTIC: return 0.5625f * (1.0f - slow);
-	default: return (g_movescale ? g_movescale->value : 1.0f) * (1.0f - slow);
+	case GM_REALISTIC: s = 0.5625f * (1.0f - slow); break;
+	default: s = (g_movescale ? g_movescale->value : 1.0f) * (1.0f - slow); break;
 	}
+	/* a network game, everyone: 15% slower than the mode's own scale */
+	return s * 0.85f;
 }
 
 float GM_SpreadAddon(edict_t *ent, int weapon, bool airbornelike)

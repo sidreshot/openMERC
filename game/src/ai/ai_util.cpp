@@ -30,6 +30,7 @@ void RegisterCvars(void)
 	cv.sv_gravity = gi.cvar("sv_gravity", "800", 0);
 	cv.ai_trace = gi.cvar("ai_trace", "0", 0); /* OpenMerc debug: per-think trace of characters to the console */
 	cv.ai_savetest = gi.cvar("ai_savetest", "0", 0); /* OpenMerc test: memory round trip of the AI block at 20 s */
+	cv.ai_cover = gi.cvar("ai_cover", "1", CVAR_ARCHIVE);
 }
 
 void Dbg(const char *fmt, ...)

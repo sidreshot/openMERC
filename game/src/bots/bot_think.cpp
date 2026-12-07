@@ -64,7 +64,14 @@ static bool Alive(edict_t *e) { return e->inuse && e->health > 0 && e->deadflag 
 static void TurnTowards(Bot *b, float goal)
 {
 	float ts = (float)BotP(b).turning_speed;
+	/* 35 degrees a frame whips the whole body. 8 was so slow that he coasted past the point
+	   still looking the other way. A wide error turns briskly; the last bit stays smooth. */
 	float d = AngleNorm180(goal - b->view_yaw);
+	if (fabsf(d) > 40.0f) {
+		if (ts > 18.0f)
+			ts = 18.0f;
+	} else if (ts > 10.0f)
+		ts = 10.0f;
 	if (d > ts)
 		d = ts;
 	if (d < -ts)
@@ -72,19 +79,30 @@ static void TurnTowards(Bot *b, float goal)
 	b->view_yaw = (float)SHORT2ANGLE(ANGLE2SHORT(anglemod(b->view_yaw + d)));
 }
 
-/* movement windows (11): w = side window */
+/* movement windows (11). w >= 90: already looking at an enemy, the point is where to go.
+   Otherwise the caller is turning to face the point. A side window at full speed crab-walks for
+   that whole turn and flips sign on the edge, which is the in-place strafe. */
 static void MoveWindows(Bot *b, const vec3_t from, const vec3_t target, float w)
 {
 	float rel = AngleNorm180(YawTo(from, target) - b->view_yaw);
+	float ad = fabsf(rel);
 	float mx = BotMax();
-	if (fabsf(rel) < 90)
+	if (w < 90.0f) {
+		/* side steps while the point is still off to the side are the crab. A right angle
+		   is walked through; only a node behind him stops him, or he stutters at every corner. */
+		b->side = 0;
+		if (ad < 110.0f)
+			b->fwd = mx;
+		return;
+	}
+	if (ad < 50.0f)
 		b->fwd = mx;
-	else if (fabsf(rel) > 90)
+	else if (ad > 130.0f)
 		b->fwd = -mx;
-	if (fabsf(AngleNorm180(rel + 90)) < w)
+	else if (rel > 20.0f)
+		b->side = -mx; /* point is to the left of the view */
+	else if (rel < -20.0f)
 		b->side = mx;
-	else if (fabsf(AngleNorm180(rel - 90)) < w)
-		b->side = -mx;
 }
 
 /* point probes */
@@ -113,6 +131,54 @@ static void DirPoint(edict_t *ent, float yaw, float dist, float dz, vec3_t out)
 	AngleVectors(ang, f, NULL, NULL);
 	VectorMA(ent->s.origin, dist, f, out);
 	out[2] += dz;
+}
+
+/* the body box, not a point. A point down the middle walks through a step the shoulders hit, and
+   hits a stair riser the body can step onto. startsolid means we are already in the geometry. */
+static bool HullBlocked(edict_t *ent, const vec3_t a, const vec3_t b)
+{
+	trace_t tr = gi.trace(a, ent->mins, ent->maxs, b, ent, MASK_PLAYERSOLID);
+	if (tr.startsolid)
+		return false;
+	if (tr.fraction >= 1.0f)
+		return false;
+	return !(tr.ent && tr.ent->client);
+}
+
+static bool RaisedClear(edict_t *ent, float yaw, float dist, float raise)
+{
+	vec3_t up, upend;
+	VectorCopy(ent->s.origin, up);
+	up[2] += raise;
+	trace_t tr = gi.trace(ent->s.origin, ent->mins, ent->maxs, up, ent, MASK_PLAYERSOLID);
+	if (tr.startsolid || tr.fraction < 1.0f)
+		return false;
+	DirPoint(ent, yaw, dist, raise, upend);
+	tr = gi.trace(up, ent->mins, ent->maxs, upend, ent, MASK_PLAYERSOLID);
+	return !tr.startsolid && tr.fraction >= 1.0f;
+}
+
+/* a riser the step-slide can walk: the body is blocked, and the same move 18 units up is clear */
+static bool WalkableStep(edict_t *ent, float yaw)
+{
+	vec3_t end;
+	DirPoint(ent, yaw, 32, 0, end);
+	if (!HullBlocked(ent, ent->s.origin, end))
+		return false;
+	return RaisedClear(ent, yaw, 32, 18);
+}
+
+/* taller than a step, clear at jump height, and there is floor to land on */
+static bool JumpableObstacle(edict_t *ent, float yaw)
+{
+	vec3_t end, land;
+	DirPoint(ent, yaw, 32, 0, end);
+	if (!HullBlocked(ent, ent->s.origin, end) || WalkableStep(ent, yaw))
+		return false;
+	if (!RaisedClear(ent, yaw, 48, 40))
+		return false;
+	DirPoint(ent, yaw, 48, 40, land);
+	return !BadFloor(ent, land, 96);
 }
 
 static bool Ducked(edict_t *e) { return e->client && (e->client->ps.pmove.pm_flags & PMF_DUCKED); }
@@ -152,7 +218,9 @@ static bool RetreatsFrom(Bot *b, edict_t *ent, edict_t *enemy)
 		return true;
 	if (enemy) {
 		int own = WeaponRank(BotCurWeapon(ent)), their = WeaponRank(BotCurWeapon(enemy));
-		if (own < their - 2 || own < 2)
+		/* a pistol is rank 1, so `own < 2` made every starting bot flee forever and never stand
+		   and shoot. Retreat only when the other gun is two ranks better. */
+		if (own < their - 2)
 			return true;
 		if (BotCurWeapon(ent) == WP_FLAMEGUN && Dist(ent->s.origin, enemy->s.origin) > 350)
 			return true;
@@ -215,11 +283,12 @@ static void Acquire(Bot *b, edict_t *ent)
 		if (!CandidateClient(b, ent, o))
 			continue;
 		float d = Dist(ent->s.origin, o->s.origin);
-		if (d > P.view_distance)
+		if (d > P.view_distance && d > 160.0f)
 			continue;
-		if (!BotAudible(b, ent, o) && !InFov(b, ent, o))
+		/* arm's length is a target even when the last turn left him looking past them */
+		if (d > 160.0f && !BotAudible(b, ent, o) && !InFov(b, ent, o))
 			continue;
-		if (!gi.inPVS(ent->s.origin, o->s.origin) || !BotVisible(ent, o))
+		if (d > 64.0f && (!gi.inPVS(ent->s.origin, o->s.origin) || !BotVisible(ent, o)))
 			continue;
 		if (!best || d < bd) {
 			best = o;
@@ -242,7 +311,8 @@ static void EnemyUpdate(Bot *b, edict_t *ent)
 	if (b->enemy) {
 		edict_t *e = b->enemy;
 		bool valid = e->inuse && e->client;
-		bool vis = valid && gi.inPVS(ent->s.origin, e->s.origin) && BotVisible(ent, e);
+		float ed = valid ? Dist(ent->s.origin, e->s.origin) : 1e9f;
+		bool vis = valid && (ed < 96.0f || (gi.inPVS(ent->s.origin, e->s.origin) && BotVisible(ent, e)));
 		if (valid && vis) {
 			if (!Alive(e) || Spectating(e) || OnSameTeam(ent, e) || e == ent || !BotMode_AssassinAllows(ent, e) ||
 			    (bot_notarget && bot_notarget->value))
@@ -367,9 +437,15 @@ static void Fire(Bot *b, edict_t *ent, edict_t *enemy)
 	float d = Dist(ent->s.origin, enemy->s.origin);
 	float to = YawTo(ent->s.origin, enemy->s.origin);
 	float off = fabsf(AngleNorm180(to - b->view_yaw));
-	int acc = P.accuracy < 0 ? 0 : P.accuracy > 160 ? 160 : P.accuracy;
-	bool cone = off <= acc + 10;
-	if (P.intelligence > 3 && P.accuracy < 20 && (w == WP_SLUGGER || w == WP_ROCKET) && off > 10)
+	/* the gun has to be on the person. The stock cone was accuracy+10 degrees (up to 170), so a
+	   poor bot fired while looking at the wall beside the target. */
+	int gate = abs(b->aim_err) + 6;
+	if (gate < 8)
+		gate = 8;
+	if (gate > 16)
+		gate = 16;
+	bool cone = off <= (float)gate;
+	if (P.intelligence > 3 && P.accuracy < 20 && (w == WP_SLUGGER || w == WP_ROCKET) && off > 8)
 		cone = false;
 	b->fire_pri = b->fire_alt = 0;
 	if (!cone || level.time < b->weapon_hold_until || level.time < b->no_ammo_until)
@@ -397,24 +473,60 @@ static void Aim(Bot *b, edict_t *ent, edict_t *enemy)
 	const BotPersonality &P = BotP(b);
 	vec3_t aim, eye, d, ang;
 	VectorCopy(enemy->s.origin, aim);
-	aim[2] -= 10;
+	/* the origin is the hips. Ten under that, from a head a hundred units away, aims through
+	   the floor at his feet: the box is clipped and the mesh ray misses. */
+	aim[2] += 16;
 	if (Ducked(enemy))
-		aim[2] -= 20;
+		aim[2] -= 28;
 	if (BotCurWeapon(ent) == WP_ROCKET)
-		aim[2] = enemy->s.origin[2] - 30;
+		aim[2] = enemy->s.origin[2] - 16;
 	Eye(ent, eye);
 	VectorSubtract(aim, eye, d);
 	vectoangles(d, ang);
 	b->view_pitch = ang[PITCH];
 	if (level.time >= b->aim_err_timer) {
-		b->aim_err = P.accuracy > 0 ? gix.irand(0, P.accuracy - 1) : 0;
+		/* accuracy stays the skill number from the bot file, but it is no longer a one-sided
+		   offset of that many degrees (a 90 meant the barrel sat 90 degrees off the target). */
+		int acc = P.accuracy < 0 ? 0 : P.accuracy;
+		int spread = acc / 8;
+		if (acc > 0 && spread < 2)
+			spread = 2;
+		if (spread > 4)
+			spread = 4;
+		b->aim_err = spread ? gix.irand(-spread, spread) : 0;
 		int in = P.intelligence;
-		float t = in < 2 ? gix.flrand(3, 5) : in == 2 ? gix.flrand(2, 4) : in == 3 ? gix.flrand(1, 2) : gix.flrand(0.5f, 1);
+		/* the mesh yaws with the view, so a new offset every half second turned the whole body.
+		   Hold one aim long enough to shoot, and ease it in below. */
+		float t = in < 2 ? gix.flrand(3, 5) : in == 2 ? gix.flrand(2, 4) : gix.flrand(1.5f, 2.5f);
 		b->aim_err_timer = level.time + t;
 	}
-	/* the error is always added counter-clockwise (both drawn signs add |e|) */
-	b->yaw_goal = ang[YAW] + (float)abs(b->aim_err);
-	TurnTowards(b, b->yaw_goal);
+	float step = (float)b->aim_err - b->aim_smooth;
+	if (step > 3)
+		step = 3;
+	if (step < -3)
+		step = -3;
+	b->aim_smooth += step;
+	b->bear_swing = fabsf(AngleNorm180(ang[YAW] - b->last_bear));
+	b->last_bear = ang[YAW];
+	b->yaw_goal = ang[YAW] + b->aim_smooth;
+	/* turning_speed is up to 35 degrees a frame. That acquires a target behind him, but once he is
+	   already looking their way it snaps the whole body. Track the last 50 degrees in small steps. */
+	{
+		float err = AngleNorm180(b->yaw_goal - b->view_yaw);
+		float cap = (float)P.turning_speed;
+		if (cap < 1)
+			cap = 1;
+		if (fabsf(err) > 40.0f) {
+			if (cap > 18.0f)
+				cap = 18.0f;
+		} else if (cap > 10.0f)
+			cap = 10.0f;
+		if (err > cap)
+			err = cap;
+		if (err < -cap)
+			err = -cap;
+		b->view_yaw = (float)SHORT2ANGLE(ANGLE2SHORT(anglemod(b->view_yaw + err)));
+	}
 }
 
 static bool LedgeReverse(Bot *b, edict_t *ent, float yaw)
@@ -462,22 +574,34 @@ static bool SideUnsafe(Bot *b, edict_t *ent, int dir)
 
 static void Strafe(Bot *b, edict_t *ent)
 {
-	const BotPersonality &P = BotP(b);
 	if (level.time < b->strafe_pause_until) {
 		b->strafe = 0;
 		return;
 	}
-	bool early = b->strafe && SideUnsafe(b, ent, b->strafe);
-	if (level.time >= b->strafe_switch || early) {
+	/* sliding while the gun is still coming around is a sideways look */
+	if (b->enemy) {
+		float off = fabsf(AngleNorm180(YawTo(ent->s.origin, b->enemy->s.origin) - b->view_yaw));
+		if (off > 18.0f) {
+			b->strafe = 0;
+			return;
+		}
+	}
+	/* a blocked side stops the slide. Reversing on the same frame shudders in a doorway. */
+	if (b->strafe && SideUnsafe(b, ent, b->strafe)) {
+		b->strafe = 0;
+		b->strafe_pause_until = level.time + 0.7f;
+		b->strafe_switch = b->strafe_pause_until;
+		return;
+	}
+	if (level.time >= b->strafe_switch) {
 		int nd = b->strafe ? -b->strafe : (gix.irand(0, 1) ? 1 : -1);
-		b->strafe = nd;
-		b->strafe_switch = level.time + 1 + (early ? gix.flrand(1, 5) : gix.flrand(1, 3));
-		if (!early) {
-			int chance = P.intelligence < 2 ? 5 : P.intelligence == 2 ? 3 : 0;
-			if (chance && gix.irand(1, 10) <= chance) {
-				b->strafe_pause_until = level.time + 0.5f + gix.flrand(0, 1);
-				b->strafe = 0;
-			}
+		if (SideUnsafe(b, ent, nd)) {
+			b->strafe = 0;
+			b->strafe_pause_until = level.time + 0.7f;
+			b->strafe_switch = b->strafe_pause_until;
+		} else {
+			b->strafe = nd;
+			b->strafe_switch = level.time + 1.6f + gix.flrand(0.0f, 1.2f);
 		}
 	}
 	if (b->strafe > 0)
@@ -510,7 +634,28 @@ static void Fight(Bot *b, edict_t *ent)
 		if (LedgeReverse(b, ent, b->view_yaw))
 			b->fwd = -b->fwd;
 	}
-	Strafe(b, ent);
+	/* A hard stop inside 200 cancelled the weapon's own close (a pistol still wants
+	   to walk in until about 120). Two bots planted there, just out of a sure hit, and the
+	   run/stand pose flipped every time the distance crossed the line. Strafe stays off:
+	   the mesh faces the gun, so a side step is a crab. */
+	float off = fabsf(AngleNorm180(YawTo(ent->s.origin, e->s.origin) - b->view_yaw));
+	if (off > 22.0f) {
+		b->fwd = 0;
+		b->side = 0;
+		b->strafe = 0;
+	} else
+		b->side = 0;
+	/* the mesh faces the gun, so a side step while shooting is a crab. Move only along the aim. */
+	b->strafe = 0;
+	if (d < 120 && fabsf(b->fwd) >= mx) {
+		float s = d / 120.0f;
+		if (s < 0.35f)
+			s = 0.35f;
+		b->fwd = (b->fwd > 0 ? 1.0f : -1.0f) * mx * 0.2f * s;
+	}
+	/* a crate in the way is jumped while chasing; a stair is left to the step-slide */
+	if (b->fwd > 0 && JumpableObstacle(ent, b->view_yaw))
+		b->jump_until = level.time + 0.1f;
 }
 
 //==========================================================================================
@@ -518,19 +663,9 @@ static void Fight(Bot *b, edict_t *ent)
 
 static bool NeedsJump(edict_t *ent, const vec3_t target)
 {
-	float yaw = YawTo(ent->s.origin, target);
-	vec3_t a, bpt, c, d;
-	DirPoint(ent, yaw, 0, 24, a);
-	DirPoint(ent, yaw, 50, 24, bpt);
-	DirPoint(ent, yaw, 0, -23, c);
-	DirPoint(ent, yaw, 50, -23, d);
-	if (!BlockedLine(ent, a, bpt) && BlockedLine(ent, c, d))
-		return true;
-	DirPoint(ent, yaw, 0, 40, a);
-	DirPoint(ent, yaw, 20, 40, bpt);
-	DirPoint(ent, yaw, 0, -10, c);
-	DirPoint(ent, yaw, 20, -10, d);
-	return !BlockedLine(ent, a, bpt) && BlockedLine(ent, c, d);
+	/* the point probe called every stair a jump (clear at the chest, blocked at the feet) and then
+	   the hop took them off the step-slide. Jump only what the body cannot walk up. */
+	return JumpableObstacle(ent, YawTo(ent->s.origin, target));
 }
 
 static void SideStepWalls(Bot *b, edict_t *ent)
@@ -544,9 +679,13 @@ static void SideStepWalls(Bot *b, edict_t *ent)
 		VectorMA(base, 50, f, end);
 		blocked[k + 1] = BlockedLine(ent, base, end);
 	}
-	if (blocked[2])
-		b->side = -BotMax(); /* right blocked -> step left */
-	else if (blocked[0] || blocked[1])
+	if (WalkableStep(ent, b->view_yaw))
+		return; /* the wall probe hit a stair; strafing walks them off it */
+	if (!blocked[1])
+		return; /* the way ahead is open; a side ray on a door frame is not a strafe */
+	if (blocked[2] && !blocked[0])
+		b->side = -BotMax(); /* right blocked, left open */
+	else if (blocked[0] && !blocked[2])
 		b->side = BotMax();
 }
 
@@ -633,6 +772,18 @@ static bool ItemGoal(Bot *b, edict_t *ent)
 		b->item = NULL;
 		b->item_retry = level.time + 10;
 		return false;
+	}
+	/* a straight line into a wall is the stop-and-turn. Let the waypoint route walk around it. */
+	{
+		trace_t wall = gi.trace(ent->s.origin, vec3_origin, vec3_origin, it->s.origin, ent, MASK_SOLID);
+		if (wall.fraction < 1.0f && wall.ent != it && g_wps.count >= 1 && !g_wps.roam) {
+			int n = BotWp_Nearest(it->s.origin, 256, false, NULL, false);
+			if (n) {
+				b->dest_wp = n;
+				VectorCopy(g_wps.wp[n].origin, b->dest_origin);
+			}
+			return false;
+		}
 	}
 	if (!b->enemy) {
 		b->view_pitch = 0;
@@ -770,6 +921,7 @@ static void PickCurrentWaypoint(Bot *b, edict_t *ent)
 	if (best) {
 		b->cur_wp = best;
 		b->wp_deadline = level.time + 30;
+		b->wp_hold_until = level.time + 0.8f;
 	}
 }
 
@@ -785,16 +937,39 @@ static void DropCurrentIfLost(Bot *b, edict_t *ent)
 {
 	if (!b->cur_wp)
 		return;
+	/* a neighbor 40 units away sits inside the arrival radius of this one. Dropping the
+	   goal on a flickered trace, then picking that neighbor, is the in-place spin. */
+	if (level.time < b->wp_hold_until)
+		return;
 	const BotWaypoint &w = g_wps.wp[b->cur_wp];
 	if (w.kind == WPK_VISIBLE)
+		return;
+	/* the shaft between a ladder's two waypoints is not a clear line, and the top can be out of the
+	   bottom's PVS. Dropping it made them step off the ladder and walk away. */
+	if (w.kind == WPK_LADDER_TOP || w.kind == WPK_LADDER_BOTTOM)
 		return;
 	if (!gi.inPVS(ent->s.origin, w.origin)) {
 		b->cur_wp = 0;
 		return;
 	}
 	trace_t tr = gi.trace(ent->s.origin, vec3_origin, vec3_origin, w.origin, ent, THINK_MASK);
-	if (tr.fraction < 1.0f && !(tr.ent && tr.ent->client) && !DoorAhead(ent, YawTo(ent->s.origin, w.origin)))
-		b->cur_wp = 0;
+	float face = YawTo(ent->s.origin, w.origin);
+	if (tr.fraction < 1.0f && !(tr.ent && tr.ent->client) && !DoorAhead(ent, face)) {
+		/* a stair blocks the line at foot height and the goal was dropped, so the next pick
+		   (nothing 5 units above) never went upstairs. A line that clears once it is raised is a step. */
+		bool step = false;
+		for (float raise = 18; raise <= 48 && !step; raise += 30) {
+			vec3_t up, dest;
+			VectorCopy(ent->s.origin, up);
+			VectorCopy(w.origin, dest);
+			up[2] += raise;
+			dest[2] += raise;
+			trace_t uptr = gi.trace(up, vec3_origin, vec3_origin, dest, ent, THINK_MASK);
+			step = uptr.fraction >= 1.0f;
+		}
+		if (!step)
+			b->cur_wp = 0;
+	}
 }
 
 /* roaming (no destination) on reaching waypoint c, SPEC-741 14.9 with SPEC-AMEND-005 G5.8; returns the next waypoint, or
@@ -895,6 +1070,19 @@ static bool MoverPresent(int w)
 	       !strcmp(tr.ent->classname, "func_plat");
 }
 
+/* eyes can see past a rail the body cannot walk through. Pushing forward there is a
+   stand-and-shoot into the rail. */
+static bool BodyBlocked(edict_t *ent, float yaw)
+{
+	/* raised off the floor. The box at the origin starts in the ground and every
+	   open hallway looked like a wall, so the fight never resumed. */
+	vec3_t a, b;
+	VectorCopy(ent->s.origin, a);
+	a[2] += 18;
+	DirPoint(ent, yaw, 48, 18, b);
+	return HullBlocked(ent, a, b);
+}
+
 static bool FollowWaypoints(Bot *b, edict_t *ent)
 {
 	if (g_wps.roam || g_wps.count < 1)
@@ -923,8 +1111,19 @@ static bool FollowWaypoints(Bot *b, edict_t *ent)
 		}
 	}
 	const BotWaypoint &w = g_wps.wp[b->cur_wp];
-	float reach = w.kind == WPK_LADDER_BOTTOM ? 5.0f : 30.0f;
-	if (Dist(ent->s.origin, w.origin) < reach) {
+	/* 30 left him circling a node he could not stand on: the closest he got was about 40.
+	   A pass within 64 counts, and the hold keeps the neighbour from flipping the same think. */
+	float reach = w.kind == WPK_LADDER_BOTTOM ? 48.0f : 64.0f;
+	float dx = ent->s.origin[0] - w.origin[0], dy = ent->s.origin[1] - w.origin[1];
+	/* a ladder bottom is arrived by its footprint. The 5-unit 3D test never fired: they jitter a few
+	   units off the point, and the moment they rise the 3D distance leaves the test for good. */
+	float here = w.kind == WPK_LADDER_BOTTOM ? sqrtf(dx * dx + dy * dy) : Dist(ent->s.origin, w.origin);
+	float faced = fabsf(AngleNorm180(YawTo(ent->s.origin, w.origin) - b->view_yaw));
+	/* coasting through the radius while looking elsewhere hands him a node behind his
+	   slide, and he spins. Advance when he is actually heading there, or once he has stopped. */
+	/* a fast pass used to miss this test, so he slid past the node, stopped, and turned
+	   around. Consume it while he is still looking at it. The hold stops the neighbour flip. */
+	if (here < reach && level.time >= b->wp_hold_until && faced < 100.0f) {
 		if (w.kind == WPK_JUMP)
 			b->jump_until = level.time + 1.0f;
 		b->left_jump_wp = w.kind == WPK_JUMP; /* SPEC-AMEND-005 G5.6 */
@@ -941,6 +1140,9 @@ static bool FollowWaypoints(Bot *b, edict_t *ent)
 		}
 		b->cur_wp = next;
 		b->wp_deadline = level.time + 30;
+		/* the next node is often still inside this arrival radius. Without a pause the
+		   goal flips every think and he turns in place. */
+		b->wp_hold_until = level.time + 0.8f;
 	}
 	if (!b->cur_wp)
 		return false;
@@ -949,8 +1151,9 @@ static bool FollowWaypoints(Bot *b, edict_t *ent)
 	/* SPEC-741 13.5 with SPEC-AMEND-005 G5.6: 10 < remaining < 29 (both strict); "the waypoint is a jump waypoint" =
 	 * the waypoint just reached (the one the bot is leaving) was kind 2 */
 	if (remaining > 10 && remaining < 29) {
-		bool jump = NeedsJump(ent, cw.origin) || b->left_jump_wp || (cw.kind == WPK_JUMP && remaining < 26) ||
-		            remaining < 15;
+		/* remaining < 15 used to jump for five seconds on a plain waypoint: a hop in place. Jump a
+		   jump pad, the pad just left, or a real obstacle. */
+		bool jump = NeedsJump(ent, cw.origin) || b->left_jump_wp || (cw.kind == WPK_JUMP && remaining < 26);
 		if (jump)
 			b->jump_until = level.time + 1.0f;
 		else if (level.time >= b->jump_until)
@@ -976,6 +1179,16 @@ static bool FollowWaypoints(Bot *b, edict_t *ent)
 	}
 	if (cw.kind == WPK_LADDER_TOP && b->prev_wp >= 1 && g_wps.wp[b->prev_wp].kind == WPK_LADDER_BOTTOM) {
 		TurnTowards(b, YawTo(ent->s.origin, cw.origin));
+		/* a ladder climbs only when the view looks up, or jump is held. Pitch stayed level and up
+		   was forced off, so they walked into the ladder and stood. */
+		b->view_pitch = -25;
+		b->fwd = BotMax();
+		b->up = 0;
+		return true;
+	}
+	if (cw.kind == WPK_LADDER_BOTTOM && b->prev_wp >= 1 && g_wps.wp[b->prev_wp].kind == WPK_LADDER_TOP) {
+		TurnTowards(b, YawTo(ent->s.origin, cw.origin));
+		b->view_pitch = 25;
 		b->fwd = BotMax();
 		b->up = 0;
 		return true;
@@ -985,12 +1198,19 @@ static bool FollowWaypoints(Bot *b, edict_t *ent)
 		TurnTowards(b, YawTo(ent->s.origin, cw.origin));
 		MoveWindows(b, ent->s.origin, cw.origin, 45);
 		RunTactic(b, ent);
+	} else if (BodyBlocked(ent, YawTo(ent->s.origin, b->enemy->s.origin))) {
+		/* the shot line may be open and the walk is not. Face the route until it is. */
+		b->view_pitch = 0;
+		TurnTowards(b, YawTo(ent->s.origin, cw.origin));
+		MoveWindows(b, ent->s.origin, cw.origin, 45);
 	} else {
 		Aim(b, ent, b->enemy);
 		GrenadeRule(b, ent);
 		Fire(b, ent, b->enemy);
 		MoveWindows(b, ent->s.origin, cw.origin, 90);
 	}
+	if (b->fwd > 0 && JumpableObstacle(ent, b->view_yaw))
+		b->jump_until = level.time + 0.1f;
 	if (cw.kind == WPK_CROUCH)
 		b->crouch_wp = 1;
 	return true;
@@ -1026,6 +1246,8 @@ static bool Chase(Bot *b, edict_t *ent)
 	b->view_pitch = 0;
 	TurnTowards(b, YawTo(ent->s.origin, t));
 	MoveWindows(b, ent->s.origin, t, 45);
+	if (b->fwd > 0 && JumpableObstacle(ent, b->view_yaw))
+		b->jump_until = level.time + 0.1f;
 	return false;
 }
 
@@ -1036,22 +1258,27 @@ static void Roam(Bot *b, edict_t *ent)
 {
 	b->view_pitch = 0;
 	vec3_t p;
-	DirPoint(ent, b->view_yaw, 50, 0, p);
+	DirPoint(ent, b->view_yaw, 36, 0, p);
+	/* side rays in a corridor are always blocked, so every heading counted as a wall and he spun. */
 	bool unsafe = BlockedLine(ent, ent->s.origin, p) || BadFloor(ent, p);
-	if (!unsafe)
-		for (int k = -1; k <= 1; k += 2) {
-			vec3_t base, f, r, ang = {0, b->view_yaw, 0}, end;
-			AngleVectors(ang, f, r, NULL);
-			VectorMA(ent->s.origin, 18.0f * k, r, base);
-			VectorMA(base, 50, f, end);
-			if (BlockedLine(ent, base, end))
-				unsafe = true;
-		}
-	if (unsafe) {
+	bool step = WalkableStep(ent, b->view_yaw);
+	bool hop = !step && JumpableObstacle(ent, b->view_yaw);
+	if (unsafe && !step && !hop) {
+		/* a new heading every frame is a spin. Turn to one and hold it before trying another. */
 		b->fwd = 0;
-		b->view_yaw = gix.flrand(0, 360);
-	} else
+		b->side = 0;
+		if (level.time >= b->strafe_switch) {
+			b->yaw_goal = anglemod(b->view_yaw + (gix.irand(0, 1) ? 90.0f : -90.0f));
+			b->strafe_switch = level.time + 0.7f;
+		}
+		TurnTowards(b, b->yaw_goal);
+	} else {
+		b->strafe_switch = 0;
+		b->yaw_goal = b->view_yaw;
 		b->fwd = BotMax();
+		if (hop)
+			b->jump_until = level.time + 0.1f;
+	}
 }
 
 //==========================================================================================
@@ -1138,7 +1365,12 @@ static void Finalize(Bot *b, edict_t *ent, usercmd_t *cmd)
 	 * dead bot); every other shot is requested through the fire-time values alone */
 	if (b->fire_pri != 0 && BotCurWeapon(ent) == WP_FLAMEGUN)
 		b->buttons |= BUTTON_ATTACK;
-	/* scaling (1.07f asymmetry: left strafes at full command) */
+	/* both sides use the same reduced command. The old left strafe stayed at sv_maxvelocity
+	   (2000) while forward and right were cut to a fifth, so a fighting bot slid hard to his left
+	   with the gun still along the view. */
+	/* the mesh faces the gun, so any side step in a fight reads as a crab */
+	if (b->enemy)
+		b->side = 0;
 	float fwd = b->fwd, side = b->side;
 	if (fwd >= mx)
 		fwd = 0.2f * mx;
@@ -1146,19 +1378,67 @@ static void Finalize(Bot *b, edict_t *ent, usercmd_t *cmd)
 		fwd = -0.2f * mx;
 	if (side >= mx)
 		side = 0.2f * mx;
+	else if (side <= -mx)
+		side = -0.2f * mx;
 	if (BotMode_Tired(b)) {
 		if (fwd)
 			fwd = fwd > 0 ? 0.1f * mx : -0.1f * mx;
 		if (side)
 			side = side > 0 ? 0.1f * mx : -0.1f * mx;
 	}
+	/* the run cycle, at the same speed: the player code doubles the move while the button is held */
+	if (fwd != 0 || side != 0) {
+		b->buttons |= BUTTON_RUN;
+		fwd *= 0.5f;
+		side *= 0.5f;
+	}
+	/* the facing can be twenty degrees off while the old run is still at full speed, so the
+	   gap grows around a corner. Stop and turn. A smaller slip keeps only the speed along the facing. */
+	if (b->enemy) {
+		float off = fabsf(AngleNorm180(YawTo(ent->s.origin, b->enemy->s.origin) - b->view_yaw));
+		float spd = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+		if (off > 22.0f) {
+			ent->velocity[0] = 0;
+			ent->velocity[1] = 0;
+		} else if (spd > 40.0f) {
+			float vy = vectoyaw(ent->velocity);
+			if (fabsf(AngleNorm180(vy - b->view_yaw)) > 12.0f) {
+				vec3_t ang = {0, b->view_yaw, 0}, f;
+				AngleVectors(ang, f, NULL, NULL);
+				float along = ent->velocity[0] * f[0] + ent->velocity[1] * f[1];
+				if (along < 0)
+					along = 0;
+				ent->velocity[0] = f[0] * along;
+				ent->velocity[1] = f[1] * along;
+			}
+		}
+	}
 	cmd->msec = 100;
 	cmd->buttons = (uint8_t)b->buttons;
+	/* touching a ladder and looking level does not climb, and backing up walks them off it */
+	{
+		vec3_t end;
+		DirPoint(ent, b->view_yaw, 16, 0, end);
+		trace_t tr = gi.trace(ent->s.origin, ent->mins, ent->maxs, end, ent, MASK_PLAYERSOLID);
+		if (tr.contents & CONTENTS_LADDER) {
+			if (b->view_pitch > -15 && b->view_pitch < 15)
+				b->view_pitch = -25;
+			if (fwd < 0)
+				fwd = -fwd;
+		}
+	}
 	cmd->forwardmove = (short)fwd;
 	cmd->sidemove = (short)side;
 	cmd->upmove = (short)(b->up > 32767 ? 32767 : b->up < -32768 ? -32768 : b->up);
-	cmd->angles[PITCH] = (short)ANGLE2SHORT(b->view_pitch);
-	cmd->angles[YAW] = (short)ANGLE2SHORT(b->view_yaw);
+	/* the movement code does view = command + delta_angles. Commanding the absolute yaw stacked the
+	   spawn angle on every frame, and the turn rate then yanked it back: a 30 degree whip, ten times a second. */
+	if (ent->client) {
+		cmd->angles[PITCH] = (short)(ANGLE2SHORT(b->view_pitch) - ent->client->ps.pmove.delta_angles[PITCH]);
+		cmd->angles[YAW] = (short)(ANGLE2SHORT(b->view_yaw) - ent->client->ps.pmove.delta_angles[YAW]);
+	} else {
+		cmd->angles[PITCH] = (short)ANGLE2SHORT(b->view_pitch);
+		cmd->angles[YAW] = (short)ANGLE2SHORT(b->view_yaw);
+	}
 	cmd->angles[ROLL] = 0;
 	/* the request goes straight into the client's stored pending fire times and into the command's fire-time fields:
 	 * 1.0 in the requested mode, 0 otherwise (the fire sequences then start at level time 1.0, SPEC-AMEND-005 G5.3) */
@@ -1167,8 +1447,6 @@ static void Finalize(Bot *b, edict_t *ent, usercmd_t *cmd)
 	if (ent->client) {
 		ent->client->firetime = b->fire_pri;
 		ent->client->altfiretime = b->fire_alt;
-		for (int i = 0; i < 3; i++)
-			ent->client->ps.pmove.delta_angles[i] = 0;
 	}
 }
 
@@ -1259,11 +1537,21 @@ void Bot_Think(Bot *b, edict_t *ent, usercmd_t *cmd)
 	}
 	if (!b->enemy)
 		BotChat_Idle(b, ent);
-	/* 4 fight */
+	/* 4 fight. A weapon lying within 512 units used to win this test, so he ran the pickup
+	   and shot across that route instead of at the player. The item is still there afterwards. */
 	bool fought = false;
-	if (b->enemy && !b->retreating && !b->item) {
-		Fight(b, ent);
-		fought = true;
+	if (b->enemy && !b->retreating) {
+		float ed = Dist(ent->s.origin, b->enemy->s.origin);
+		if (ed > 100.0f && BodyBlocked(ent, YawTo(ent->s.origin, b->enemy->s.origin))) {
+			int n = BotWp_Nearest(b->enemy->s.origin, 512, false, NULL, false);
+			if (n) {
+				b->dest_wp = n;
+				VectorCopy(g_wps.wp[n].origin, b->dest_origin);
+			}
+		} else {
+			Fight(b, ent);
+			fought = true;
+		}
 	}
 	/* 5 chase */
 	if (!fought && !b->enemy && Chase(b, ent)) {

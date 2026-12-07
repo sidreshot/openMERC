@@ -47,6 +47,10 @@ public:
 	bool last_plan_move = false;
 	int move_fails = 0;
 	float move_fail_time = -100;
+	/* (not saved) cover the combat plan is stepping to (DEVIATIONS.md "A soldier in the open steps into cover") */
+	vec3_t cover_goal = {0, 0, 0};
+	float cover_until = -100;
+	float cover_settle = -100;
 	/* search tail (kind 4) */
 	float heard_time = -100;
 	vec3_t heard_pos = {0, 0, 0};
@@ -85,6 +89,7 @@ public:
 	              bool strafing);
 	bool NavPoint(edict_t *ent, AI *ai, const vec3_t goal, int mode, vec3_t out);
 	bool Steer(edict_t *ent, AI *ai, vec3_t goal);
+	bool SeekCover(edict_t *ent, AI *ai, int code, bool may_attack);
 	bool PendingValid(edict_t *ent);
 	bool PendingExecutable(edict_t *ent);
 	bool ExecutePending(edict_t *ent, AI *ai);

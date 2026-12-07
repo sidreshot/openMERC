@@ -683,6 +683,270 @@ bool CombatDecision::Steer(edict_t *ent, AI *ai, vec3_t goal)
 	return true;
 }
 
+/* A soldier the enemy can see, and who is still too far to stand and shoot, steps to a nearby corner
+ * instead of running straight in. Already behind something, he leans out and fires. ai_cover 0 is the
+ * straight close-in (DEVIATIONS.md "A soldier in the open steps into cover"). */
+static bool CoverHidden(edict_t *ent, edict_t *target, const vec3_t spot)
+{
+	vec3_t from, to;
+	VectorCopy(spot, from);
+	from[2] += (ent->viewheight > 8) ? ent->viewheight : 22.0f;
+	EyePoint(target, to);
+	trace_t tr = Trace(from, nullptr, nullptr, to, ent, 0x2000081);
+	return !((tr.fraction > 0.95f && !tr.startsolid) || tr.ent == target);
+}
+
+static bool CoverStand(edict_t *ent, AI *ai, const vec3_t dir, float dist, vec3_t spot)
+{
+	vec3_t end, down;
+	VectorMA(ent->s.origin, dist, dir, end);
+	end[2] = ent->s.origin[2];
+	trace_t tr = Trace(ent->s.origin, ent->mins, ent->maxs, end, ent, 0x2020003);
+	if (tr.startsolid || tr.fraction < 0.85f)
+		return false;
+	VectorCopy(tr.endpos, down);
+	down[2] -= 48.0f;
+	trace_t fl = Trace(tr.endpos, ent->mins, ent->maxs, down, ent, 0x2020003);
+	if (fl.startsolid || fl.fraction >= 1.0f)
+		return false;
+	float drop = ent->s.origin[2] - fl.endpos[2];
+	float step = ai->step_height > 1.0f ? ai->step_height : 18.0f;
+	if (drop > step + 18.0f || drop < -step)
+		return false;
+	VectorCopy(fl.endpos, spot);
+	return true;
+}
+
+bool CombatDecision::SeekCover(edict_t *ent, AI *ai, int code, bool may_attack)
+{
+	if (CvarValue(cv.ai_cover) == 0.0f)
+		return false;
+	if (!target || OnCarryingProp(ent) || (ent->spawnflags & SF_STATIONARY) || (PFlags(ai) & 2))
+		return false;
+	if (move_fails >= 3)
+		return false;
+
+	vec3_t to_t;
+	VectorSubtract(target_pos, ent->s.origin, to_t);
+	to_t[2] = 0;
+	if (VectorNormalize(to_t) < 0.1f)
+		return false;
+	vec3_t side = {-to_t[1], to_t[0], 0};
+
+	/* just leaned out: shoot from here, do not dive straight back behind the wall */
+	if (code == 1 && Now() < cover_settle) {
+		PlanAttack(ent, ai, target, target_pos, CrouchAllowed(ai), nullptr);
+		return true;
+	}
+
+	if (Now() < cover_until) {
+		/* drop a goal that now runs at the player across the open. A side step stays, even if he can be seen. */
+		vec3_t toward;
+		VectorSubtract(cover_goal, ent->s.origin, toward);
+		toward[2] = 0;
+		float glen = VectorNormalize(toward);
+		bool at_player = glen > 1.0f && DotProduct(toward, to_t) > 0.45f && !CoverHidden(ent, target, cover_goal);
+		if (at_player)
+			cover_until = -100;
+		else if (glen > 28.0f) {
+			float step = glen < 36.0f ? glen : 36.0f;
+			vec3_t goal;
+			VectorMA(ent->s.origin, step, toward, goal);
+			last_plan_move = true;
+			PlanMove(ent, ai, goal, target->s.origin, true, false, false);
+			return true;
+		} else {
+			if (may_attack && ClearShotTo(ent, ai, nullptr, target, target_pos)) {
+				cover_until = -100;
+				cover_settle = Now() + 2.0f;
+				PlanAttack(ent, ai, target, target_pos, CrouchAllowed(ai), nullptr);
+				return true;
+			}
+			PlanStand(ent, ai, target->s.origin, target, false, nullptr);
+			return true;
+		}
+	}
+
+	if (code == 3 && CoverHidden(ent, target, ent->s.origin) && may_attack) {
+		for (int s = 0; s < 2; s++) {
+			vec3_t dir, spot, eye;
+			VectorCopy(side, dir);
+			if (s)
+				VectorNegate(dir, dir);
+			if (!CoverStand(ent, ai, dir, 48.0f, spot))
+				continue;
+			VectorCopy(spot, eye);
+			eye[2] += (ent->viewheight > 8) ? ent->viewheight : 22.0f;
+			if (!ClearShotTo(ent, ai, eye, target, target_pos))
+				continue;
+			VectorCopy(spot, cover_goal);
+			cover_until = Now() + 1.2f;
+			cover_settle = Now() + 2.0f;
+			last_plan_move = true;
+			PlanAttack(ent, ai, target, target_pos, false, spot);
+			if (CvarValue(cv.ai_trace) >= 2)
+				Dbg("ai %d cover: peek (%.0f %.0f %.0f)\n", G_EdictNum(ent), spot[0], spot[1], spot[2]);
+			return true;
+		}
+		return false;
+	}
+	if (code == 2) {
+		/* too close: step back to cover instead of only the flee point. No spot behind him: the old retreat runs. */
+		bool found = false;
+		float best = -1.0e9f;
+		vec3_t best_spot = {0, 0, 0};
+		static const float backd[2] = {72.0f, 128.0f};
+		for (int i = 0; i < 8; i++) {
+			float a = (float)i * ((float)M_PI / 4.0f);
+			vec3_t dir = {cosf(a), sinf(a), 0};
+			if (DotProduct(dir, to_t) > 0.15f)
+				continue;
+			for (int k = 0; k < 2; k++) {
+				vec3_t spot;
+				if (!CoverStand(ent, ai, dir, backd[k], spot) || !CoverHidden(ent, target, spot))
+					continue;
+				float score = 300.0f - backd[k] - DotProduct(dir, to_t) * 80.0f;
+				if (score > best) {
+					best = score;
+					VectorCopy(spot, best_spot);
+					found = true;
+				}
+			}
+		}
+		if (!found)
+			return false;
+		VectorCopy(best_spot, cover_goal);
+		cover_until = Now() + 1.6f;
+		if (CvarValue(cv.ai_trace) >= 2)
+			Dbg("ai %d cover: back (%.0f %.0f %.0f)\n", G_EdictNum(ent), best_spot[0], best_spot[1], best_spot[2]);
+		vec3_t d, goal;
+		VectorSubtract(cover_goal, ent->s.origin, d);
+		d[2] = 0;
+		float len = VectorNormalize(d);
+		float step = len < 36.0f ? len : 36.0f;
+		VectorMA(ent->s.origin, step, d, goal);
+		last_plan_move = true;
+		PlanMove(ent, ai, goal, target->s.origin, true, false, false);
+		return true;
+	}
+	if (code != 1)
+		return false;
+
+	bool found = false;
+	float best = -1.0e9f;
+	vec3_t best_spot = {0, 0, 0};
+	static const float dists[4] = {72.0f, 128.0f, 192.0f, 256.0f};
+	for (int i = 0; i < 8; i++) {
+		float a = (float)i * ((float)M_PI / 4.0f);
+		vec3_t dir = {cosf(a), sinf(a), 0};
+		for (int k = 0; k < 4; k++) {
+			vec3_t spot, peekpt;
+			if (!CoverStand(ent, ai, dir, dists[k], spot))
+				continue;
+			if (!CoverHidden(ent, target, spot))
+				continue;
+			float score = 200.0f - dists[k];
+			VectorMA(spot, 40.0f, to_t, peekpt);
+			peekpt[2] = spot[2];
+			if (!CoverHidden(ent, target, peekpt))
+				score += 500.0f;
+			if (DotProduct(dir, to_t) > 0.6f)
+				score -= 120.0f;
+			if (score > best) {
+				best = score;
+				VectorCopy(spot, best_spot);
+				found = true;
+			}
+		}
+	}
+	/* only a corner: a wall he cannot shoot around is not a place to camp */
+	if (!found || best < 400.0f) {
+		/* no corner in reach: step sideways toward the nearer wall instead of across the open */
+		float wall_best = 1.0e9f;
+		vec3_t wall_spot = {0, 0, 0};
+		bool wall = false;
+		for (int s = 0; s < 2; s++) {
+			vec3_t dir, spot, end;
+			VectorCopy(side, dir);
+			if (s)
+				VectorNegate(dir, dir);
+			if (!CoverStand(ent, ai, dir, 64.0f, spot))
+				continue;
+			VectorMA(spot, 80.0f, to_t, end);
+			end[2] = spot[2] + ((ent->viewheight > 8) ? ent->viewheight : 22.0f);
+			vec3_t from;
+			VectorCopy(spot, from);
+			from[2] = end[2];
+			trace_t tr = Trace(from, nullptr, nullptr, end, ent, 0x2000081);
+			float hit = tr.fraction;
+			if (CoverHidden(ent, target, spot))
+				hit -= 2.0f; /* a side that actually hides beats a nearer post */
+			if (hit < wall_best) {
+				wall_best = hit;
+				VectorCopy(spot, wall_spot);
+				wall = true;
+			}
+		}
+		if (!wall || wall_best > 0.75f)
+			return false;
+		VectorCopy(wall_spot, best_spot);
+		if (CvarValue(cv.ai_trace) >= 2)
+			Dbg("ai %d cover: slide (%.0f %.0f %.0f)\n", G_EdictNum(ent), best_spot[0], best_spot[1], best_spot[2]);
+	} else if (CvarValue(cv.ai_trace) >= 2)
+		Dbg("ai %d cover: step to (%.0f %.0f %.0f)\n", G_EdictNum(ent), best_spot[0], best_spot[1], best_spot[2]);
+	VectorCopy(best_spot, cover_goal);
+	cover_until = Now() + 2.5f;
+	vec3_t d, goal;
+	VectorSubtract(cover_goal, ent->s.origin, d);
+	d[2] = 0;
+	float len = VectorNormalize(d);
+	float step = len < 36.0f ? len : 36.0f;
+	VectorMA(ent->s.origin, step, d, goal);
+	last_plan_move = true;
+	PlanMove(ent, ai, goal, target->s.origin, true, false, false);
+	return true;
+}
+
+/* the nav step would leave cover and walk into the shot. Move along the wall, staying hidden,
+ * toward the side that gets closer to the enemy. If neither side stays hidden, hold. */
+static bool HoldEdge(edict_t *ent, AI *ai, CombatDecision *self, const vec3_t to_t)
+{
+	vec3_t side = {-to_t[1], to_t[0], 0};
+	float best = 1.0e9f;
+	vec3_t best_spot = {0, 0, 0};
+	bool found = false;
+	for (int s = 0; s < 2; s++) {
+		vec3_t dir, spot;
+		VectorCopy(side, dir);
+		if (s)
+			VectorNegate(dir, dir);
+		if (!CoverStand(ent, ai, dir, 64.0f, spot))
+			continue;
+		if (!CoverHidden(ent, self->target, spot))
+			continue;
+		vec3_t delta;
+		VectorSubtract(self->target_pos, spot, delta);
+		delta[2] = 0;
+		float d = VectorLength(delta);
+		if (d < best) {
+			best = d;
+			VectorCopy(spot, best_spot);
+			found = true;
+		}
+	}
+	if (found) {
+		self->last_plan_move = true;
+		self->PlanMove(ent, ai, best_spot, self->target->s.origin, true, false, false);
+		if (CvarValue(cv.ai_trace) >= 2)
+			Dbg("ai %d cover: along (%.0f %.0f %.0f)\n", G_EdictNum(ent), best_spot[0], best_spot[1], best_spot[2]);
+		return true;
+	}
+	self->PlanStand(ent, ai, self->target->s.origin, self->target, false, nullptr);
+	if (CvarValue(cv.ai_trace) >= 2)
+		Dbg("ai %d cover: hold edge\n", G_EdictNum(ent));
+	return true;
+}
+
 /* C5 */
 void CombatDecision::NonIdealPlan(edict_t *ent, AI *ai, int code)
 {
@@ -722,6 +986,8 @@ void CombatDecision::NonIdealPlan(edict_t *ent, AI *ai, int code)
 		move_fails = 0;
 	bool stuck = move_fails >= 3 && code != 4;
 	if (code == 2 || code == 8) {
+		if (code == 2 && !stuck && SeekCover(ent, ai, code, may_attack))
+			return;
 		vec3_t P = {0, 0, 0};
 		bool retreat = !stuck && NavPoint(ent, ai, target_pos, NAV_FLEE, P);
 		vec3_t r = {0, 0, 0};
@@ -829,6 +1095,8 @@ void CombatDecision::NonIdealPlan(edict_t *ent, AI *ai, int code)
 		return;
 	}
 	/* too far, out of time, no clear shot, flee (4), search (7) */
+	if (kind == DK_COMBAT && (code == 1 || code == 3) && SeekCover(ent, ai, code, may_attack))
+		return;
 	vec3_t pathpt;
 	bool on_train = TrainRoofPoint(ent, target_pos, pathpt);
 	if (on_train) {
@@ -887,6 +1155,11 @@ void CombatDecision::NonIdealPlan(edict_t *ent, AI *ai, int code)
 		VectorMA(ent->s.origin, 500, dir, face);
 	bool far_enough = dist_t > 50 || code == 4;
 	if (stepd * stepd >= 2 && far_enough && !((PFlags(ai) & 2) && code != 4)) {
+		if (kind == DK_COMBAT && CvarValue(cv.ai_cover) != 0.0f && (code == 1 || code == 3) && target &&
+		    CoverHidden(ent, target, ent->s.origin) && !CoverHidden(ent, target, goal)) {
+			HoldEdge(ent, ai, this, to_t);
+			return;
+		}
 		if (Steer(ent, ai, goal)) {
 			last_plan_move = code != 4;
 			PlanMove(ent, ai, goal, face, true, may_attack && !(PFlags(ai) & 128) && code != 4 && code != 7, strafe);

@@ -1,0 +1,6 @@
+# Host page rows. UTF-8; the engine picks EN or RU. Saved in the archived menu_* cvars.
+slider | menu_bots | 0 | 32 | 1 | Bots | Боты | tip=How many bots to keep. The server holds 34 seats: you, up to 32 bots, and one seat left open so someone else can join. 0 is none. Used only when Fill is No/Сколько ботов держать. На сервере 34 места: вы, до 32 ботов и одно свободное, чтобы мог зайти ещё игрок. 0 — без ботов. Число используется, только если «Заполнять» — Нет
+list | menu_fill | 0,1 | No,Yes | Нет,Да | Fill the server | Заполнять сервер | tip=Yes fills every empty seat and ignores the count. No keeps exactly that many bots and leaves the rest open/Да заполняет все свободные места и не смотрит на число. Нет — ровно столько ботов, остальные места свободны
+slider | menu_timelimit | 0 | 60 | 1 | Time (min) | Время (мин) | tip=Minutes until the match ends. 0 means no time limit/Минуты до конца матча. 0 — без ограничения по времени
+slider | menu_fraglimit | 0 | 100 | 1 | Score limit | Лимит очков | tip=Frags until the match ends. These modes have no rounds. 0 means no score limit/Очки до конца матча. Отдельных раундов в этих режимах нет. 0 — без лимита
+slider | menu_respawn | 0 | 30 | 1 | Respawn (sec) | Возрождение (сек) | tip=Seconds after death before you can respawn/Секунды после смерти, затем можно возродиться

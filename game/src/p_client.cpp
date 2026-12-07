@@ -54,7 +54,7 @@ static void PlayerInfoConfigstring(edict_t *ent, bool shortform)
 		Com_sprintf(buf, sizeof(buf), "%s\\%s%s\\%s%s\\%d", c->pers.netname, c->team_star ? "*" : "", team,
 		            c->skin_star ? "*" : "", PlayerModelName(c), teamnum);
 	}
-	gi.configstring(CS_PLAYERSKINS + slot, buf);
+	gi.configstring(OM_CS_PLAYER(slot), buf);
 }
 
 // the game-mode code rewrites the entry when it changes a team (G9, modes/g_modes.h)
@@ -261,12 +261,17 @@ void InitBodyQue(void)
 }
 
 // thinks every 0.1 s and disappears once its death animation has finished (SPEC-780 10)
+void PModel_SeatDead(edict_t *ent);
 static void body_think(edict_t *self)
 {
 	G3Body *b = Body_Of(self);
-	if (self->ghoulInst && (!b || !b->finished) && level.time < self->delay) {
+	/* finished used to win before Think, so a death that ended on its first frame was
+	   thrown away still in the air. The body stays through the queue delay, and Think
+	   seats it while the fall plays. */
+	if (self->ghoulInst && level.time < self->delay) {
 		if (b)
 			b->Think();
+		PModel_SeatDead(self);
 		self->nextthink = level.time + 0.1f;
 		return;
 	}
@@ -1066,7 +1071,7 @@ static void ClientLeave(edict_t *ent)
 	ent->inuse = false;
 	ent->classname = (char *)"disconnected";
 	ent->client->pers.connected = false;
-	gi.configstring(CS_PLAYERSKINS + (G_EdictNum(ent) - 1), "");
+	gi.configstring(OM_CS_PLAYER(G_EdictNum(ent) - 1), "");
 	GM_ClientDisconnected(ent); /* G9: SPEC-780 3 game-mode disconnect hook */
 }
 

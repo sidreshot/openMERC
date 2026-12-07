@@ -516,8 +516,8 @@ INDEX 84
 INDEX 85
 {
    REFERENCE START_TICK
-   TEXT_ENGLISH "*** NAME THE SERVER, PICK THE MAPS AND THE MODE, THEN START ***"
-   TEXT_RUSSIAN "*** мюгнбхре яепбеп, бшаепхре йюпрш х пефхл, гюрел гюосярхре ***"
+   TEXT_ENGLISH "*** PICK THE MAP AND THE RULES. THEY STAY NEXT TIME ***"
+      TEXT_RUSSIAN "*** бшаепх йюпрс х опюбхкю. нмх янупюмъчряъ ***"
 }
 INDEX 86
 {

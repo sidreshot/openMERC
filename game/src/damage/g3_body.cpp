@@ -361,7 +361,7 @@ bool G3Body::SetAnim(const G3Anim *a, bool force)
 	           matchPhase, reversed);
 	playStart = start;
 	// 8
-	if (before != seq || restart) {
+	if (before != seq || restart || !cur) {
 		finished = false;
 		if (owner) {
 			Matrix4 m;
@@ -587,7 +587,10 @@ void G3Body::OnNote(int note, const char *arg)
 	case NOTE_KNEE: eventFlags |= BODYEV_THUD; break;
 	case NOTE_INAIR:
 		eventFlags |= BODYEV_INAIR;
-		Pause(1, G3_Time());
+		/* a monster holds the in-air frame while the entity falls. A player and his
+		   corpse play the clip in place, so the same note froze the fall in the air. */
+		if (!(ent && (ent->client || (ent->classname && !strcmp(ent->classname, "bodyque")))))
+			Pause(1, G3_Time());
 		break;
 	case NOTE_THROW: eventFlags |= BODYEV_THROW; break;
 	case NOTE_DROPWEAPON:

@@ -20,7 +20,7 @@ bool g_bot_active;
 float g_bot_wp_init_time;
 
 cvar_t *bot_waypoints, *bot_wp_edit, *bot_wp_info, *bot_listfile, *bot_random, *bot_fillserv, *bot_configexec,
-	*bot_chat, *bot_wppref, *bot_hunt, *bot_notarget, *bot_runtact;
+	*bot_chat, *bot_wppref, *bot_hunt, *bot_notarget, *bot_runtact, *om_botquota;
 
 /* slot table (cvars bot_name0..31, bot_team0..31) */
 struct BotSlot {
@@ -121,6 +121,8 @@ static void RegisterCvars(void)
 	bot_listfile = gi.cvar("bot_listfile", "botlist.txt", 0);
 	bot_random = gi.cvar("bot_random", "1", 0);
 	bot_fillserv = gi.cvar("bot_fillserv", "0", 0);
+	/* -1: the old fill-the-server rule. The host page sets 0..32. */
+	om_botquota = gi.cvar("om_botquota", "-1", CVAR_ARCHIVE);
 	bot_configexec = gi.cvar("bot_configexec", "1", 0);
 	bot_chat = gi.cvar("bot_chat", "0", 0);
 	bot_wppref = gi.cvar("bot_wppref", "1", 0);
@@ -276,7 +278,7 @@ void Bot_RemoveClient(Bot *b, bool resetslot)
 	if (gix.SP_Print)
 		gix.SP_Print(NULL, BOTMSG(BM_DISCONNECTED), name);
 	BotLeaveQuiet(ent);
-	gi.configstring(CS_PLAYERSKINS + b->clientnum - 1, "");
+	gi.configstring(OM_CS_PLAYER(b->clientnum - 1), "");
 	if (b->slot >= 0 && b->slot < MAX_CLIENTS) {
 		if (g_slots[b->slot].bot == b->clientnum)
 			g_slots[b->slot].bot = 0;
@@ -422,7 +424,9 @@ static void Manage(void)
 	int P = PendingRequests();
 	if (H + R >= maxc && P > 0)
 		Drop(P);
-	else if (bot_fillserv->value && gap && H + R < maxc - 1) {
+	else if (gap && ((om_botquota && (int)om_botquota->value >= 0)
+				? ((int)om_botquota->value > 0 && R < (int)om_botquota->value && H + R < maxc)
+				: (bot_fillserv->value && H + R < maxc - 1))) {
 		for (int k = 0; k < MAX_CLIENTS; k++) {
 			BotSlot &sl = g_slots[k];
 			if (sl.bot || sl.request || strcmp(sl.name->string, BOT_UNSET))
@@ -528,6 +532,12 @@ void Bot_SlotFreed(edict_t *ent)
 }
 
 int Bot_IsBot(const edict_t *ent) { return BotFor(ent) != NULL; }
+
+int Bot_Fighting(const edict_t *ent)
+{
+	Bot *b = BotFor(ent);
+	return b && b->enemy && b->enemy->inuse && b->enemy->health > 0;
+}
 
 const char *Bot_Userinfo(const edict_t *ent)
 {

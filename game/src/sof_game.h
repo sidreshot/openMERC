@@ -257,6 +257,8 @@ static_assert(sizeof(sizebuf_t) == 20, "SPEC-003 sizebuf is 20 bytes");
 #define CS_IMAGES 903
 #define CS_LIGHTS 1159
 #define CS_PLAYERSKINS 1415
+/* must match game_api.h OM_CS_PLAYERSKIN: slot 32 is past the 1.07f block */
+#define OM_CS_PLAYER(slot) ((slot) < 32 ? (CS_PLAYERSKINS + (slot)) : (3711 + (slot) - 32))
 #define CS_DMICONS 1447
 #define CS_STRINGPACKAGES 1463
 #define CS_WELCOME 1493
@@ -266,5 +268,5 @@ static_assert(sizeof(sizebuf_t) == 20, "SPEC-003 sizebuf is 20 bytes");
 #define MAX_MODELS 256
 #define MAX_SOUNDS 356
 #define MAX_LIGHTSTYLES 256
-#define MAX_CLIENTS 32
+#define MAX_CLIENTS 34
 #define MAX_EDICTS 1024

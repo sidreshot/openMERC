@@ -186,6 +186,9 @@ struct Bot {
 	float view_yaw, view_pitch;
 	float yaw_goal;
 	int aim_err;
+	float aim_smooth; /* the offset actually on the view; aim_err eases into it */
+	float last_bear;  /* last yaw of the line to the enemy */
+	float bear_swing; /* how far that line moved since the previous think */
 	float aim_err_timer;
 	float next_fire;
 	int strafe;              /* 1 right, -1 left, 0 none */
@@ -201,6 +204,7 @@ struct Bot {
 	float item_retry;
 	/* waypoints */
 	int cur_wp;
+	float wp_hold_until;     /* do not drop or re-pick cur_wp before this; stops a cluster flipping the goal */
 	int last_wp;             /* refreshed every think (SPEC-AMEND-005 G5.7 "Start") */
 	int prev_wp;             /* the waypoint reached last (ladder rule) */
 	bool left_jump_wp;       /* the waypoint reached last was kind 2 (SPEC-AMEND-005 G5.6) */

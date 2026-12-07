@@ -19,6 +19,7 @@ struct AICvars {
 	cvar_t *ai_maxcorpses, *ai_corpselife, *ai_editdir, *aidec_show, *aipoints_show, *sv_gravity;
 	cvar_t *ai_trace;
 	cvar_t *ai_savetest;
+	cvar_t *ai_cover; /* OpenMerc: 0 restores the straight close-in (DEVIATIONS.md) */
 };
 extern AICvars cv;
 void RegisterCvars(void);

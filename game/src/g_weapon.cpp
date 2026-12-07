@@ -371,12 +371,28 @@ static int ShotFilter(trace_t *tr)
 		float dist;
 		vec3_t pt;
 		if (!GhoulRayHit(e, g_shotstart, g_shotdir, 1e9f, &dist, pt)) {
+			/* the mesh ray misses a shot that already hit the body box. At arm's length that is a
+			   hit: the muzzle is inside the body, or the posed mesh has a gap the crosshair is on.
+			   Farther away the gap is a real miss and the shot still goes through. */
+			bool close = false;
+			if (e->client || (e->svflags & SVF_MONSTER)) {
+				bool inside = true;
+				for (int i = 0; i < 3; i++)
+					if (g_shotstart[i] < e->absmin[i] - 8 || g_shotstart[i] > e->absmax[i] + 8)
+						inside = false;
+				vec3_t gap;
+				VectorSubtract(tr->endpos, g_shotstart, gap);
+				/* 48 was inside the body. Two bots stand and shoot at about 100, and the posed
+				   mesh still has a gap the crosshair is on. */
+				close = inside || VectorLength(gap) < 128.0f;
+			}
 			if (gi.cvar("om_shotdebug", "0", 0)->value)
-				gi.dprintf("OMGHOUL miss %s start %s dir %s\n", e->classname ? e->classname : "?", vtos(g_shotstart),
-				           vtos(g_shotdir));
-			return 0;
-		}
-		VectorCopy(pt, tr->endpos);
+				gi.dprintf("OMGHOUL miss %s start %s dir %s close %d\n", e->classname ? e->classname : "?",
+				           vtos(g_shotstart), vtos(g_shotdir), close ? 1 : 0);
+			if (!close)
+				return 0;
+		} else
+			VectorCopy(pt, tr->endpos);
 		return 1;
 	}
 	if (tr->contents & CONTENTS_WINDOW)
@@ -582,8 +598,26 @@ static void FireBullet(edict_t *ent, int a, const vec3_t start_in, const vec3_t 
 			           vtos(tr.endpos), tr.ent ? (int)tr.ent->takedamage : -1);
 	}
 	if (tr.ent && tr.ent != world && tr.ent->takedamage && !g_attack_nodamage &&
-	    CharacterShotHurts(ent, tr.ent, start, tr.endpos))
-		T_Damage(tr.ent, ent, ent, dir, tr.endpos, start, dmg, dmg, flags | 0x200, attacks[a].mod);
+	    CharacterShotHurts(ent, tr.ent, start, tr.endpos)) {
+		/* A projectile flag forces the mesh-hit list. At arm's length that list is empty: the
+		   muzzle is inside the body, or the pose has a gap on the crosshair, and the damage
+		   model then deals nothing. Without the flag the bullet is a spread hit and it lands.
+		   Farther away the mesh list stays the hit. */
+		int use = flags | 0x200;
+		if (tr.ent->client || (tr.ent->svflags & SVF_MONSTER)) {
+			vec3_t chest, gap;
+			bool in = true;
+			VectorCopy(tr.ent->s.origin, chest);
+			chest[2] += 28;
+			VectorSubtract(start, chest, gap);
+			for (int i = 0; i < 3; i++)
+				if (start[i] < tr.ent->absmin[i] - 12 || start[i] > tr.ent->absmax[i] + 12)
+					in = false;
+			if (in || VectorLength(gap) < 128.0f)
+				use = flags & ~0x200;
+		}
+		T_Damage(tr.ent, ent, ent, dir, tr.endpos, start, dmg, dmg, use, attacks[a].mod);
+	}
 
 	/* SPEC-701 6 alert sounds of a bullet: a body hit alerts the characters within 300 units of the body (emitter
 	   the body: a guard next to a player under fire hears the player), a world hit those within 60 of the impact
@@ -1294,6 +1328,13 @@ static void RunAttack(edict_t *ent, int a, const vec3_t start_in, const vec3_t d
 		if (mz && !ent->g3body->MuzzleEffect(va("weapons/%s", mz)))
 			FX_EffectDir(fxi(mz), start, dir, MULTICAST_PVS);
 	}
+	/* a client's own gun is the view-model note, which only that client hears. Everyone else, including a
+	   bot shooting at you, needs the third-person muzzle or the shot is silent. Not sent back to the shooter. */
+	if (c) {
+		const char *mz = DM() ? attacks[a].D : attacks[a].S;
+		if (mz)
+			FX_EffectDir(fxi(mz), start, dir, MULTICAST_PVS, ent);
+	}
 
 	vec3_t mins2 = {-2, -2, -3}, maxs2 = {2, 2, 3}, mins1 = {-1, -1, -1}, maxs1 = {1, 1, 1};
 	switch (a) {
@@ -1597,6 +1638,21 @@ static void AimAssist(edict_t *ent, const vec3_t eye, vec3_t ang)
 	}
 }
 
+/* a bot has no view model, so the flash bolt is on the gun in his hand */
+static bool BodyMuzzle(edict_t *ent, vec3_t muzzle)
+{
+	if (!ent->ghoulInst)
+		return false;
+	int nc = ent->ghoulInst->NumChildren();
+	for (int i = 0; i < nc; i++) {
+		ghoul::GhoulID bid = 0;
+		ghoul::IGhoulInst *ch = ent->ghoulInst->GetChild(i, &bid);
+		if (ch && GhoulInstBoltPos(ch, ent->s.origin, ent->s.angles, "flash", muzzle))
+			return true;
+	}
+	return false;
+}
+
 void WeaponFire(edict_t *ent, PlayerInventory *inv, int alt)
 {
 	if (!ent || !ent->client || !inv)
@@ -1651,25 +1707,33 @@ void WeaponFire(edict_t *ent, PlayerInventory *inv, int alt)
 	AngleVectors(ang, fwd, NULL, NULL);
 	VectorCopy(fwd, dir);
 
-	vec3_t start;
+	vec3_t start, muzzle;
 	VectorCopy(eye, start);
-	if (wd->FiresFromMuzzle()) {
+	bool fromBody = false;
+	/* a pistol does not set the muzzle flag, so a bot's shot stayed on his eyes. The flash
+	   bolt is on the gun in his hand either way. */
+	if (Bot_IsBot(ent) && BodyMuzzle(ent, muzzle)) {
+		fromBody = true;
+		VectorCopy(muzzle, start);
+	} else if (wd->FiresFromMuzzle()) {
 		ghoul::IGhoulInst *vi = InvViewInst(inv);
-		vec3_t muzzle;
 		if (vi && GhoulInstBoltPos(vi, eye, c->v_angle, "flash", muzzle)) {
 			vec3_t d;
 			VectorSubtract(muzzle, eye, d);
 			float along = DotProduct(d, dir);
 			VectorMA(muzzle, -along, dir, start);
 		}
-		/* OpenMerc (DEVIATIONS): the MPG and flamethrower streams also go to the point under the crosshair - from the
-		   muzzle, parallel to the view, they passed a character's +-8 box beside it and never hurt anyone */
-		if (wd->Converges() || weapon == WP_MPG || weapon == WP_FLAMEGUN) {
-			vec3_t end;
-			VectorMA(eye, 2048, dir, end);
-			trace_t tr = gi.trace(eye, NULL, NULL, end, ent, SHOT_MASK);
+	}
+	/* OpenMerc (DEVIATIONS): from the muzzle, parallel to the view, a shot passes a character beside the
+	   crosshair. Leave the barrel and aim at what the eyes hit. */
+	if (fromBody || wd->Converges() || weapon == WP_MPG || weapon == WP_FLAMEGUN) {
+		vec3_t end;
+		VectorMA(eye, 2048, dir, end);
+		trace_t tr = gi.trace(eye, NULL, NULL, end, ent, SHOT_MASK);
+		if (tr.fraction > 0.02f) {
 			VectorSubtract(tr.endpos, start, dir);
-			VectorNormalize(dir);
+			if (VectorNormalize(dir) < 0.01f)
+				AngleVectors(ang, dir, NULL, NULL);
 		}
 	}
 
