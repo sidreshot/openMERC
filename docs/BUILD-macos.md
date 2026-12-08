@@ -88,4 +88,4 @@ the player to `brew install sdl3 openal-soft libomp`.
 
 The `macos` job of `.github/workflows/build.yml` runs `tools/build/build-macos.sh` with the unit tests on every
 push and pull request, packs `release/` with `tools/build/package-macos.sh`, and on a tag `v*` attaches that
-archive to the GitHub release. Same for the Linux arm64 package. The Android package is not attached.
+archive to the GitHub release. Same for the Linux arm64 package. The Android APK is uploaded to that release when its build finishes.

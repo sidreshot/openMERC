@@ -3,7 +3,7 @@
 # as workflow artifacts.
 # A pushed tag v* attaches the Windows, Linux x86_64, Linux arm64 and macOS arm64 packages (+ .sha256)
 # to the GitHub release of that tag, when the release exists (create it, as a draft, before pushing the tag).
-# The Android package is not attached.
+# The Android APK is built outside this workflow and uploaded to that release when its build finishes.
 name: build
 
 on:
