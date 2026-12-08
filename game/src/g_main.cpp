@@ -457,7 +457,7 @@ extern "C" OM_EXPORT const char *OpenMerc_Module(void)
 }
 
 void TripMine_ClaimPlastids(void);
-void TripMine_Throw(edict_t *ent);
+bool TripMine_Throw(edict_t *ent);
 
 static void SpawnEntitiesMines(const char *mapname, const char *entities, const char *spawnpoint)
 {

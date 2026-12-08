@@ -1898,16 +1898,20 @@ static void c4_touch(edict_t *self, edict_t *other, cplane_t *plane, csurface_t 
 }
 
 bool TripMine_Spend(edict_t *ent);
-void TripMine_Throw(edict_t *ent);
+bool TripMine_Throw(edict_t *ent);
 
 int WeaponUseC4(edict_t *ent, ItemSlot *slot)
 {
 	/* LM is a separate item. The same use callback throws it; a real C4 stays a C4. */
 	if (slot && slot->type == IT_LM) {
 		PModel_ThrowUsed(ent);
-		TripMine_Throw(ent);
-		G_Sound(ent, CHAN_VOICE, "Weapons/gren/throw.wav", 0.6f, ATTN_NORM);
-		return 1;
+		if (TripMine_Throw(ent)) {
+			G_Sound(ent, CHAN_VOICE, "Weapons/gren/throw.wav", 0.6f, ATTN_NORM);
+			return 1;
+		}
+		/* the slot has not been decremented yet; a refund here would add a second LM */
+		G_Sound(ent, CHAN_VOICE, "Weapons/C4/Beep.wav", 0.6f, ATTN_NORM);
+		return 0;
 	}
 	PModel_ThrowUsed(ent); // third-person throw (SPEC-780 16)
 	vec3_t fwd, right, up, vel, start;
@@ -2126,6 +2130,10 @@ static edict_t *mine_lamp_who;
 static edict_t *mine_lamp_look;
 static int mine_lamp_corner;
 static edict_t *mine_plant_who;
+static edict_t *mine_aim_who;
+static int mine_throw_why;
+static vec3_t mine_throw_pos;
+static vec3_t mine_throw_n;
 static edict_t *mine_plant_look;
 static edict_t *mine_plant_good;
 static edict_t *mine_plant_bad;
@@ -3128,6 +3136,7 @@ void TripMine_Reset(void)
 	mine_lamp_look = NULL;
 	mine_lamp_logged = false;
 	mine_plant_who = NULL;
+	mine_aim_who = NULL;
 	mine_plant_look = NULL;
 	mine_plant_good = NULL;
 	mine_plant_bad = NULL;
@@ -3965,12 +3974,109 @@ static void TripMine_LampTest(edict_t *ent)
 	w->nextthink = level.time + 0.1f;
 }
 
+static void MineAimEye(edict_t *who, float ex, float ey, float ez, float yaw, float pitch)
+{
+	who->viewheight = 24;
+	VectorSet(who->s.origin, ex, ey, ez - 24);
+	VectorClear(who->velocity);
+	who->client->v_angle[PITCH] = pitch;
+	who->client->v_angle[YAW] = yaw;
+	who->client->v_angle[ROLL] = 0;
+	VectorCopy(who->client->v_angle, who->s.angles);
+	VectorCopy(who->client->v_angle, who->client->ps.viewangles);
+	for (int i = 0; i < 3; i++)
+		who->client->ps.pmove.origin[i] = (short)(who->s.origin[i] * 8);
+	gi.linkentity(who);
+}
+
+static edict_t *MineNewest(void)
+{
+	edict_t *best = NULL;
+	for (int i = 1; i < globals.num_edicts; i++) {
+		edict_t *e = &g_edicts[i];
+		if (e->inuse && e->classname && !strcmp(e->classname, "tripmine"))
+			best = e;
+	}
+	return best;
+}
+
+/* om_mineaim only. Place where the crosshair points, then one lower, then a miss and a flat reject.
+   The player's game does not set this. */
+static void MineAimWatch(edict_t *self)
+{
+	edict_t *who = mine_aim_who;
+	if (!who || !who->inuse || !who->client) {
+		gi.AddCommandString("quit\n");
+		G_FreeEdict(self);
+		return;
+	}
+	if (MineWorldSeen() == mine_seen_base && level.time < self->timestamp) {
+		self->nextthink = level.time + 0.1f;
+		return;
+	}
+	MineAimEye(who, -1812, -1920, 56, 0, 0);
+	bool planted = TripMine_Throw(who);
+	bool wall = mine_throw_pos[0] < -1696.0f && mine_throw_pos[0] > -1730.0f &&
+	            fabsf(mine_throw_pos[1] + 1920.0f) < 16.0f && mine_throw_n[0] < -0.7f;
+	if (mine_throw_why == 1 || !wall) {
+		gi.dprintf("OMMINE aim noface\n");
+		gi.AddCommandString("quit\n");
+		G_FreeEdict(self);
+		return;
+	}
+	if (!planted || mine_throw_why != 0) {
+		gi.dprintf("OMMINE aim result z0 0 z1 0 dz 0 miss 0 flat 0 mines %d\n", MineLiveCount());
+		gi.AddCommandString("quit\n");
+		G_FreeEdict(self);
+		return;
+	}
+	float z0 = mine_throw_pos[2];
+	edict_t *a = MineNewest();
+	MineAimEye(who, -1812, -1920, 56, 0, 23);
+	planted = TripMine_Throw(who);
+	float z1 = (planted && mine_throw_why == 0) ? mine_throw_pos[2] : 0;
+	edict_t *b = MineNewest();
+	int n = MineLiveCount();
+	MineAimEye(who, -1872, -1920, 56, 0, 0);
+	bool missed = !TripMine_Throw(who) && mine_throw_why == 1 && MineLiveCount() == n;
+	n = MineLiveCount();
+	MineAimEye(who, -1760, -1974, 57, 0, 0);
+	bool flat = !TripMine_Throw(who) && mine_throw_why == 2 && MineLiveCount() == n;
+	int mines = MineLiveCount();
+	bool both = a && b && a != b && a->inuse && b->inuse && a->classname && b->classname &&
+	            !strcmp(a->classname, "tripmine") && !strcmp(b->classname, "tripmine");
+	if (!both)
+		mines = MineLiveCount();
+	gi.dprintf("OMMINE aim result z0 %.0f z1 %.0f dz %.0f miss %d flat %d mines %d\n", z0, z1, z0 - z1,
+	           missed ? 1 : 0, flat ? 1 : 0, mines);
+	gi.AddCommandString("quit\n");
+	G_FreeEdict(self);
+}
+
+static void TripMine_AimTest(edict_t *ent)
+{
+	static cvar_t *aim;
+	if (!aim)
+		aim = gi.cvar("om_mineaim", "0", 0);
+	if (!aim->value || mine_chain_who || mine_plant_who || mine_aim_who || !ent || !ent->client)
+		return;
+	mine_aim_who = ent;
+	edict_t *w = G_Spawn();
+	if (!w)
+		return;
+	w->classname = (char *)"mineaim";
+	w->think = MineAimWatch;
+	w->timestamp = level.time + 12.0f;
+	w->nextthink = level.time + 0.1f;
+}
+
 void TripMine_GrabTest(edict_t *ent)
 {
 	MineCvars();
 	TripMine_ChainTest(ent);
 	TripMine_PlantTest(ent);
 	TripMine_LampTest(ent);
+	TripMine_AimTest(ent);
 	static cvar_t *grab;
 	if (!grab)
 		grab = gi.cvar("om_minegrab", "0", 0);
@@ -4025,20 +4131,51 @@ void TripMine_GrabTest(edict_t *ent)
 	w->nextthink = level.time + 0.1f;
 }
 
-void TripMine_Throw(edict_t *ent)
+bool TripMine_Throw(edict_t *ent)
 {
+	mine_throw_why = 1;
+	VectorClear(mine_throw_pos);
+	VectorClear(mine_throw_n);
 	if (!ent)
-		return;
-	vec3_t fwd, right, up, vel, start;
-	AngleVectors(ent->client ? ent->client->v_angle : ent->s.angles, fwd, right, up);
-	VectorScale(fwd, 410, vel);
-	VectorMA(vel, 160, up, vel);
-	VectorCopy(ent->s.origin, start);
-	start[2] += ent->viewheight ? ent->viewheight : 24;
-	edict_t *m = G_Spawn();
-	if (!m)
-		return;
-	MineThrowBody(m, ent, start, vel, true);
+		return false;
+	vec3_t fwd, eye, end;
+	AngleVectors(ent->client ? ent->client->v_angle : ent->s.angles, fwd, NULL, NULL);
+	VectorCopy(ent->s.origin, eye);
+	eye[2] += ent->viewheight ? ent->viewheight : 24;
+	VectorMA(eye, 128.0f, fwd, end);
+	trace_t tr = gi.trace(eye, vec3_origin, vec3_origin, end, ent, MASK_SOLID);
+	if (tr.startsolid || tr.fraction >= 1.0f || !tr.ent ||
+	    (tr.ent != world && tr.ent != g_edicts && tr.ent->solid != SOLID_BSP)) {
+		gi.dprintf("OMMINE aim miss\n");
+		return false;
+	}
+	VectorCopy(tr.endpos, mine_throw_pos);
+	VectorCopy(tr.plane.normal, mine_throw_n);
+	edict_t *mine = G_Spawn();
+	if (!mine)
+		return false;
+	if (!MineBody(mine)) {
+		G_FreeEdict(mine);
+		return false;
+	}
+	mine->owner = ent;
+	mine->movetype = MOVETYPE_NONE;
+	mine->health = 0;
+	VectorClear(mine->velocity);
+	VectorClear(mine->avelocity);
+	int why = MinePlantOK(mine, tr.plane.normal, tr.endpos);
+	if (why) {
+		mine_throw_why = why == 1 ? 2 : 3;
+		gi.dprintf("OMMINE %d reject %s at %.0f %.0f %.0f span %.1f margin %.1f\n", (int)(mine - g_edicts), why == 1 ? "flat" : "fit",
+		           tr.endpos[0], tr.endpos[1], tr.endpos[2], mine_fit_span, mine_fit_margin);
+		G_FreeEdict(mine);
+		return false;
+	}
+	mine_throw_why = 0;
+	gi.dprintf("OMMINE %d plant at %.0f %.0f %.0f span %.1f margin %.1f\n", (int)(mine - g_edicts), tr.endpos[0],
+	           tr.endpos[1], tr.endpos[2], mine_fit_span, mine_fit_margin);
+	MineStick(mine, tr.plane.normal, tr.endpos, false);
+	return true;
 }
 
 void TripMine_TestPlayer(edict_t *ent)
