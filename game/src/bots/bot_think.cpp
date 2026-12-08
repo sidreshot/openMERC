@@ -312,7 +312,12 @@ static void EnemyUpdate(Bot *b, edict_t *ent)
 		edict_t *e = b->enemy;
 		bool valid = e->inuse && e->client;
 		float ed = valid ? Dist(ent->s.origin, e->s.origin) : 1e9f;
-		bool vis = valid && (ed < 96.0f || (gi.inPVS(ent->s.origin, e->s.origin) && BotVisible(ent, e)));
+		float hdx = valid ? e->s.origin[0] - ent->s.origin[0] : 0;
+		float hdy = valid ? e->s.origin[1] - ent->s.origin[1] : 0;
+		float hdist = sqrtf(hdx * hdx + hdy * hdy);
+		/* standing on him: the eye trace hits the ceiling, and a height test of 15 then forgot the target */
+		bool overhead = valid && hdist < 128.0f && (e->s.origin[2] - ent->s.origin[2]) > 24.0f;
+		bool vis = valid && (ed < 96.0f || overhead || (gi.inPVS(ent->s.origin, e->s.origin) && BotVisible(ent, e)));
 		if (valid && vis) {
 			if (!Alive(e) || Spectating(e) || OnSameTeam(ent, e) || e == ent || !BotMode_AssassinAllows(ent, e) ||
 			    (bot_notarget && bot_notarget->value))
@@ -323,7 +328,7 @@ static void EnemyUpdate(Bot *b, edict_t *ent)
 			if (valid) {
 				bool retreat = BotRetreats(b, ent);
 				if (!retreat && !b->item) {
-					if (e->s.origin[2] - ent->s.origin[2] < 15 && P.intelligence > 2) {
+					if (e->s.origin[2] - ent->s.origin[2] < 160 && P.intelligence > 2) {
 						int w = BotWp_Nearest(e->s.origin, 128, true, e, false);
 						if (w) {
 							b->dest_wp = w;
@@ -348,7 +353,11 @@ static void EnemyUpdate(Bot *b, edict_t *ent)
 			edict_t *o = g_edicts + i;
 			if (o == ent || !o->inuse || !o->client || !Alive(o) || Spectating(o))
 				continue;
-			if (!BotAudible(b, ent, o) || RetreatsFrom(b, ent, o))
+			if (OnSameTeam(ent, o) || RetreatsFrom(b, ent, o))
+				continue;
+			/* single player still needs a noise. In deathmatch two quiet bots otherwise
+			   roam opposite ends of the map and never meet. */
+			if (!deathmatch->value && !BotAudible(b, ent, o))
 				continue;
 			float d = Dist(ent->s.origin, o->s.origin);
 			if (!best || d < bd) {
@@ -357,7 +366,7 @@ static void EnemyUpdate(Bot *b, edict_t *ent)
 			}
 		}
 		if (best) {
-			int w = BotWp_Nearest(best->s.origin, 64, true, best, false);
+			int w = BotWp_Nearest(best->s.origin, deathmatch->value ? 256.0f : 64.0f, true, best, false);
 			if (w) {
 				b->dest_wp = w;
 				VectorCopy(g_wps.wp[w].origin, b->dest_origin);
@@ -437,18 +446,23 @@ static void Fire(Bot *b, edict_t *ent, edict_t *enemy)
 	float d = Dist(ent->s.origin, enemy->s.origin);
 	float to = YawTo(ent->s.origin, enemy->s.origin);
 	float off = fabsf(AngleNorm180(to - b->view_yaw));
-	/* the gun has to be on the person. The stock cone was accuracy+10 degrees (up to 170), so a
-	   poor bot fired while looking at the wall beside the target. */
-	int gate = abs(b->aim_err) + 6;
-	if (gate < 8)
-		gate = 8;
-	if (gate > 16)
-		gate = 16;
-	bool cone = off <= (float)gate;
+	/* he shoots the point he is actually looking at. That point sits a few degrees off
+	   the chest, so the tracer can pass the shoulder. Past nine degrees he is still
+	   turning, and a shot there goes into the wall beside the body. */
+	vec3_t eye, aim, ad, aang;
+	Eye(ent, eye);
+	VectorCopy(enemy->s.origin, aim);
+	aim[2] += 16;
+	VectorSubtract(aim, eye, ad);
+	vectoangles(ad, aang);
+	float poff = fabsf(AngleNorm180(aang[PITCH] - b->view_pitch));
+	float settled = fabsf(AngleNorm180(b->yaw_goal - b->view_yaw));
+	bool cone = settled <= 2.5f && off <= 9.0f && poff <= 5.0f;
 	if (P.intelligence > 3 && P.accuracy < 20 && (w == WP_SLUGGER || w == WP_ROCKET) && off > 8)
 		cone = false;
 	b->fire_pri = b->fire_alt = 0;
-	if (!cone || level.time < b->weapon_hold_until || level.time < b->no_ammo_until)
+	if (!cone || level.time < b->weapon_hold_until || level.time < b->no_ammo_until ||
+	    level.time < b->shoot_after)
 		return;
 	if (!FreeAmmo() && AmmoA(ent) == 0 && AmmoB(ent) == 0 && w != WP_KNIFE) {
 		b->no_ammo_until = level.time + 2.0f;
@@ -483,34 +497,48 @@ static void Aim(Bot *b, edict_t *ent, edict_t *enemy)
 	Eye(ent, eye);
 	VectorSubtract(aim, eye, d);
 	vectoangles(d, ang);
-	b->view_pitch = ang[PITCH];
-	if (level.time >= b->aim_err_timer) {
-		/* accuracy stays the skill number from the bot file, but it is no longer a one-sided
-		   offset of that many degrees (a 90 meant the barrel sat 90 degrees off the target). */
-		int acc = P.accuracy < 0 ? 0 : P.accuracy;
-		int spread = acc / 8;
-		if (acc > 0 && spread < 2)
-			spread = 2;
-		if (spread > 4)
-			spread = 4;
-		b->aim_err = spread ? gix.irand(-spread, spread) : 0;
-		int in = P.intelligence;
-		/* the mesh yaws with the view, so a new offset every half second turned the whole body.
-		   Hold one aim long enough to shoot, and ease it in below. */
-		float t = in < 2 ? gix.flrand(3, 5) : in == 2 ? gix.flrand(2, 4) : gix.flrand(1.5f, 2.5f);
-		b->aim_err_timer = level.time + t;
+	/* accuracy in the personality is 1..180, higher is the better shot. It is a held
+	   offset of a few degrees, not a snap onto the chest: up close that still meets the
+	   body, and at range the tracer goes past the shoulder. */
+	if (b->aim_who != enemy) {
+		b->aim_who = enemy;
+		int acc = P.accuracy < 1 ? 1 : P.accuracy > 180 ? 180 : P.accuracy;
+		float skill = (float)acc / 180.0f;
+		b->shoot_after = level.time + 0.18f + (1.0f - skill) * 0.45f;
 	}
-	float step = (float)b->aim_err - b->aim_smooth;
-	if (step > 3)
-		step = 3;
-	if (step < -3)
-		step = -3;
-	b->aim_smooth += step;
+	if (level.time >= b->aim_err_timer) {
+		int acc = P.accuracy < 1 ? 1 : P.accuracy > 180 ? 180 : P.accuracy;
+		float miss = 0.4f + (1.0f - (float)acc / 180.0f) * 5.5f;
+		float mag = gix.flrand(miss * 0.55f, miss);
+		if (gix.irand(0, 1))
+			mag = -mag;
+		b->aim_err = (int)(mag * 10.0f);
+		b->aim_pitch_err = (int)(gix.flrand(-miss * 0.35f, miss * 0.35f) * 10.0f);
+		b->aim_err_timer = level.time + gix.flrand(0.45f, 0.95f);
+	}
+	{
+		float want = b->aim_err * 0.1f;
+		float step = want - b->aim_smooth;
+		if (step > 1.2f)
+			step = 1.2f;
+		if (step < -1.2f)
+			step = -1.2f;
+		b->aim_smooth += step;
+		want = b->aim_pitch_err * 0.1f;
+		step = want - b->aim_pitch;
+		if (step > 1.2f)
+			step = 1.2f;
+		if (step < -1.2f)
+			step = -1.2f;
+		b->aim_pitch += step;
+	}
+	b->view_pitch = ang[PITCH] + b->aim_pitch;
 	b->bear_swing = fabsf(AngleNorm180(ang[YAW] - b->last_bear));
 	b->last_bear = ang[YAW];
 	b->yaw_goal = ang[YAW] + b->aim_smooth;
 	/* turning_speed is up to 35 degrees a frame. That acquires a target behind him, but once he is
-	   already looking their way it snaps the whole body. Track the last 50 degrees in small steps. */
+	   already looking their way a full step glues the barrel to the chest. Take half the
+	   remaining error, so a strafe stays ahead of the gun. */
 	{
 		float err = AngleNorm180(b->yaw_goal - b->view_yaw);
 		float cap = (float)P.turning_speed;
@@ -519,8 +547,11 @@ static void Aim(Bot *b, edict_t *ent, edict_t *enemy)
 		if (fabsf(err) > 40.0f) {
 			if (cap > 18.0f)
 				cap = 18.0f;
-		} else if (cap > 10.0f)
-			cap = 10.0f;
+		} else if (fabsf(err) > 12.0f) {
+			if (cap > 10.0f)
+				cap = 10.0f;
+		} else if (cap > 6.0f)
+			cap = 6.0f;
 		if (err > cap)
 			err = cap;
 		if (err < -cap)
@@ -639,13 +670,31 @@ static void Fight(Bot *b, edict_t *ent)
 	   run/stand pose flipped every time the distance crossed the line. Strafe stays off:
 	   the mesh faces the gun, so a side step is a crab. */
 	float off = fabsf(AngleNorm180(YawTo(ent->s.origin, e->s.origin) - b->view_yaw));
-	if (off > 22.0f) {
+	/* a full stop at 22 degrees froze him every time the turn lagged the run. He only
+	   plants when he is facing away. A smaller error keeps walking, slower. */
+	if (off > 70.0f) {
 		b->fwd = 0;
 		b->side = 0;
 		b->strafe = 0;
+	} else if (off > 22.0f) {
+		b->fwd *= 0.45f;
+		b->side = 0;
+		b->strafe = 0;
+	} else if (d >= nearr && d <= farr) {
+		/* the stand band. Step across the shot instead of planting. The body faces the
+		   view, so this is a strafe. A wall on that side holds him. */
+		float phase = fmodf(level.time + (float)(ent - g_edicts) * 0.37f, 1.6f);
+		float dir = phase < 0.8f ? 1.0f : -1.0f;
+		vec3_t ang = {0, b->view_yaw, 0}, right, end;
+		AngleVectors(ang, NULL, right, NULL);
+		VectorMA(ent->s.origin, dir * 48.0f, right, end);
+		if (BlockedLine(ent, ent->s.origin, end))
+			dir = -dir;
+		VectorMA(ent->s.origin, dir * 48.0f, right, end);
+		if (!BlockedLine(ent, ent->s.origin, end))
+			b->side = dir * 160.0f;
 	} else
 		b->side = 0;
-	/* the mesh faces the gun, so a side step while shooting is a crab. Move only along the aim. */
 	b->strafe = 0;
 	if (d < 120 && fabsf(b->fwd) >= mx) {
 		float s = d / 120.0f;
@@ -921,7 +970,7 @@ static void PickCurrentWaypoint(Bot *b, edict_t *ent)
 	if (best) {
 		b->cur_wp = best;
 		b->wp_deadline = level.time + 30;
-		b->wp_hold_until = level.time + 0.8f;
+		b->wp_hold_until = level.time + 0.25f;
 	}
 }
 
@@ -1029,8 +1078,44 @@ static int RoamNext(Bot *b, int c)
 	return c;
 }
 
+/* first link on a path to dest. Index order on irqdm1 is not the walk: 272's neighbor
+   toward the far side is not 271, and stepping by number walked him in circles. */
+static int LinkStep(int from, int dest, int avoid)
+{
+	if (from < 1 || dest < 1 || from > g_wps.count || dest > g_wps.count || from == dest)
+		return from;
+	const int N = g_wps.count;
+	std::vector<int> parent(N + 1, 0), q;
+	q.push_back(from);
+	parent[from] = -1;
+	bool found = false;
+	for (size_t qi = 0; qi < q.size(); qi++) {
+		int c = q[qi];
+		if (c == dest) {
+			found = true;
+			break;
+		}
+		const BotWaypoint &w = g_wps.wp[c];
+		for (int i = 0; i < w.nlinks; i++) {
+			int t = BotWp_LinkTarget(w.link[i]);
+			if (t < 1 || t > N || parent[t])
+				continue;
+			if (c == from && t == avoid)
+				continue;
+			parent[t] = c;
+			q.push_back(t);
+		}
+	}
+	if (!found)
+		return avoid ? LinkStep(from, dest, 0) : from;
+	int n = dest;
+	while (n != from && parent[n] != from && parent[n] > 0)
+		n = parent[n];
+	return n > 0 ? n : from;
+}
+
 /* route following (SPEC-741 14.8 with SPEC-AMEND-005 G5.7): start = the bot's last waypoint (or the nearest non-spawn
- * waypoint); with no route the bot keeps the reached waypoint and tries again at every think (no roaming fallback) */
+ * waypoint); with no route the link graph is still walked */
 static int RouteNext(Bot *b, edict_t *ent, int c)
 {
 	BotRouteCache &r = b->route;
@@ -1040,11 +1125,8 @@ static int RouteNext(Bot *b, edict_t *ent, int c)
 		r.pos = 0;
 		int start = b->last_wp >= 1 && b->last_wp <= g_wps.count ? b->last_wp
 		                                                          : BotWp_Nearest(ent->s.origin, 1e9f, false, NULL, true);
-		if (!BotWp_Route(start, b->dest_wp, r.steps)) {
+		if (!BotWp_Route(start, b->dest_wp, r.steps))
 			r.steps.clear();
-			r.dest = 0; /* not cached: retried at the next think */
-			return c;
-		}
 	}
 	while (r.pos < (int)r.steps.size() && r.steps[r.pos].node == c) {
 		r.pos++;
@@ -1054,9 +1136,9 @@ static int RouteNext(Bot *b, edict_t *ent, int c)
 	int target = r.pos < (int)r.steps.size() ? r.steps[r.pos].node : b->dest_wp;
 	if (target == c)
 		return c;
-	int n = c + (target > c ? 1 : -1);
-	b->walk_dir = target > c ? 1 : -1;
-	return (n >= 1 && n <= g_wps.count) ? n : target;
+	int n = LinkStep(c, target, b->prev_wp);
+	b->walk_dir = n >= c ? 1 : -1;
+	return n;
 }
 
 static bool MoverPresent(int w)
@@ -1123,7 +1205,8 @@ static bool FollowWaypoints(Bot *b, edict_t *ent)
 	   slide, and he spins. Advance when he is actually heading there, or once he has stopped. */
 	/* a fast pass used to miss this test, so he slid past the node, stopped, and turned
 	   around. Consume it while he is still looking at it. The hold stops the neighbour flip. */
-	if (here < reach && level.time >= b->wp_hold_until && faced < 100.0f) {
+	/* on the node the direction to its centre is noise, so a facing test held him there. */
+	if (here < reach && level.time >= b->wp_hold_until && (here < 40.0f || faced < 100.0f)) {
 		if (w.kind == WPK_JUMP)
 			b->jump_until = level.time + 1.0f;
 		b->left_jump_wp = w.kind == WPK_JUMP; /* SPEC-AMEND-005 G5.6 */
@@ -1140,9 +1223,9 @@ static bool FollowWaypoints(Bot *b, edict_t *ent)
 		}
 		b->cur_wp = next;
 		b->wp_deadline = level.time + 30;
-		/* the next node is often still inside this arrival radius. Without a pause the
-		   goal flips every think and he turns in place. */
-		b->wp_hold_until = level.time + 0.8f;
+		/* the next node is often still inside this arrival radius. A long pause let a
+		   full run pass the node and turn around. One think is enough to stop the flip. */
+		b->wp_hold_until = level.time + 0.25f;
 	}
 	if (!b->cur_wp)
 		return false;
@@ -1361,17 +1444,49 @@ static void Finalize(Bot *b, edict_t *ent, usercmd_t *cmd)
 		else
 			b->up_suppress_until = level.time + 0.2f;
 	}
-	/* SPEC-AMEND-005 G5.3: the attack bit is pressed only with the flame gun while its primary request is set (and by a
-	 * dead bot); every other shot is requested through the fire-time values alone */
-	if (b->fire_pri != 0 && BotCurWeapon(ent) == WP_FLAMEGUN)
+	/* The server weapon starts a shot from the attack button. The fire-time value alone never
+	   reaches it (that path is the predicting client). A bot has no predicting client, so the
+	   button has to be held on the frame he wants the shot. Alt fire is the other button. */
+	if (b->fire_pri != 0)
 		b->buttons |= BUTTON_ATTACK;
+	if (b->fire_alt != 0)
+		b->buttons |= BUTTON_ALTATTACK;
 	/* both sides use the same reduced command. The old left strafe stayed at sv_maxvelocity
 	   (2000) while forward and right were cut to a fifth, so a fighting bot slid hard to his left
 	   with the gun still along the view. */
-	/* the mesh faces the gun, so any side step in a fight reads as a crab */
-	if (b->enemy)
-		b->side = 0;
 	float fwd = b->fwd, side = b->side;
+	/* a tunnel stacks them nose to tail and the clip stops the whole line. The one
+	   behind stops pushing. Head-on, the higher slot backs up so the other can pass. */
+	if (fwd > 0) {
+		vec3_t end;
+		DirPoint(ent, b->view_yaw, 40, 0, end);
+		trace_t tr = gi.trace(ent->s.origin, ent->mins, ent->maxs, end, ent, MASK_PLAYERSOLID);
+		edict_t *ahead = (tr.fraction < 1.0f && tr.ent && tr.ent->client && tr.ent != ent && Alive(tr.ent) &&
+		                  !Spectating(tr.ent))
+		                     ? tr.ent
+		                     : NULL;
+		if (ahead && ahead->client) {
+			float rel = fabsf(AngleNorm180(ahead->client->v_angle[YAW] - b->view_yaw));
+			if (rel > 110.0f && (ent - g_edicts) > (ahead - g_edicts))
+				fwd = -mx;
+			else if (rel > 110.0f)
+				fwd = 0.15f * mx;
+			else {
+				fwd = 0;
+				float spd = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+				if (spd < 40.0f && level.time >= b->yield_until) {
+					int dir = ((int)(ent - g_edicts) & 1) ? 1 : -1;
+					vec3_t sidep;
+					DirPoint(ent, b->view_yaw + 90.0f * (float)dir, 36, 0, sidep);
+					if (!HullBlocked(ent, ent->s.origin, sidep))
+						side = dir > 0 ? mx : -mx;
+					else
+						fwd = -mx;
+					b->yield_until = level.time + 0.5f;
+				}
+			}
+		}
+	}
 	if (fwd >= mx)
 		fwd = 0.2f * mx;
 	else if (fwd <= -mx)
@@ -1397,10 +1512,10 @@ static void Finalize(Bot *b, edict_t *ent, usercmd_t *cmd)
 	if (b->enemy) {
 		float off = fabsf(AngleNorm180(YawTo(ent->s.origin, b->enemy->s.origin) - b->view_yaw));
 		float spd = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
-		if (off > 22.0f) {
+		if (off > 70.0f) {
 			ent->velocity[0] = 0;
 			ent->velocity[1] = 0;
-		} else if (spd > 40.0f) {
+		} else if (spd > 40.0f && b->side == 0.0f) {
 			float vy = vectoyaw(ent->velocity);
 			if (fabsf(AngleNorm180(vy - b->view_yaw)) > 12.0f) {
 				vec3_t ang = {0, b->view_yaw, 0}, f;
@@ -1448,6 +1563,41 @@ static void Finalize(Bot *b, edict_t *ent, usercmd_t *cmd)
 		ent->client->firetime = b->fire_pri;
 		ent->client->altfiretime = b->fire_alt;
 	}
+	/* om_botdebug 1: where he wants to look, where the view is, and whether he is actually moving */
+	{
+		static cvar_t *dbg;
+		if (!dbg)
+			dbg = gi.cvar("om_botdebug", "0", 0);
+		if (dbg->value && ent->client && !(b->enemy && b->enemy->inuse)) {
+			static float roamNext[64];
+			int slot = (int)(ent - g_edicts);
+			if (slot >= 0 && slot < 64 && level.time >= roamNext[slot]) {
+				roamNext[slot] = level.time + 1.0f;
+				float spd = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+				gi.dprintf("OMROAM %s wp %d dest %d spd %.0f fwd %d org %.0f %.0f %.0f\n",
+				           ent->client->pers.netname, b->cur_wp, b->dest_wp, spd, (int)cmd->forwardmove,
+				           ent->s.origin[0], ent->s.origin[1], ent->s.origin[2]);
+			}
+		} else if (dbg->value && ent->client && b->enemy && b->enemy->inuse) {
+			static float next[64];
+			int slot = (int)(ent - g_edicts);
+			if (slot >= 0 && slot < 64 && level.time >= next[slot]) {
+				next[slot] = level.time + 0.25f;
+				vec3_t eye, aim, d, ang;
+				Eye(ent, eye);
+				VectorCopy(b->enemy->s.origin, aim);
+				aim[2] += 16;
+				VectorSubtract(aim, eye, d);
+				vectoangles(d, ang);
+				float spd = sqrtf(ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1]);
+				gi.dprintf("OMMOVE %s dist %.0f dz %.0f wantp %.0f viewp %.0f yerr %.0f spd %.0f fwd %d side %d fire %d anim %s\n",
+				           ent->client->pers.netname, VectorLength(d), b->enemy->s.origin[2] - ent->s.origin[2],
+				           ang[PITCH], b->view_pitch, AngleNorm180(ang[YAW] - b->view_yaw), spd, (int)cmd->forwardmove,
+				           (int)cmd->sidemove, (b->fire_pri != 0 || b->fire_alt != 0) ? 1 : 0,
+				           ent->client->pm_anim[0] ? ent->client->pm_anim : "-");
+			}
+		}
+	}
 }
 
 //==========================================================================================
@@ -1491,6 +1641,17 @@ void Bot_Think(Bot *b, edict_t *ent, usercmd_t *cmd)
 		if (!still)
 			still = gi.cvar("om_botstill", "0", 0);
 		if (still->value) {
+			/* the shot log needs more than one bullet. A pistol puts him down on the first hit,
+			   and the corpse then lets the rest through. */
+			static cvar_t *dbg;
+			if (!dbg)
+				dbg = gi.cvar("om_botdebug", "0", 0);
+			if (dbg->value && ent->health < 80) {
+				ent->health = 100;
+				ent->deadflag = DEAD_NO;
+				if (ent->client)
+					ent->client->ps.pmove.pm_type = PM_NORMAL;
+			}
 			if (ent->client)
 				b->view_pitch = ent->client->v_angle[PITCH];
 			Finalize(b, ent, cmd);

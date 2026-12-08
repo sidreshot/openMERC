@@ -57,6 +57,13 @@ int CLFX_StartNamedEffect(const char *name, const vec3_t origin, const vec3_t fo
 void CLFX_EntityAngles(const entity_state_t *s, const vec3_t net_angles, vec3_t out);
 qboolean CLFX_EntityTint(const entity_state_t *s, float tint[4]);
 
+/* Armed tripmine beam. One glow line and one core line, kept and moved in place.
+   s is a sine in [-1, 1]. Call Begin, then one MineLaser per armed mine, then End. */
+void CLFX_MineLaserReset(void);
+void CLFX_MineLaserBegin(void);
+void CLFX_MineLaser(int entnum, const vec3_t start, const vec3_t end, float s);
+void CLFX_MineLaserEnd(void);
+
 /* renders the 3D view: through the SPEC-002 RenderFrame of the OpenMerc GL3
    renderer (with alpha quads and quad chains) when it offers one, else the
    Quake II RenderFrame (fx_scene.c) */

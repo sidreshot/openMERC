@@ -754,6 +754,37 @@ static char omshot_pending[MAX_QPATH];
 static cvar_t *cl_omshotframes, *cl_omshotprefix, *cl_omshowframe, *cl_omexecactive;
 static int omshot_lastframe = -1;
 
+static int omlook_on;
+static vec3_t omlook_ang;
+
+/* proof camera: the listen view ignores a large teleport's pitch, so the
+   mine test sets the angles here and the view setup applies them last */
+int
+CL_OmLookAngles(vec3_t ang)
+{
+	if (!omlook_on)
+	{
+		return 0;
+	}
+
+	VectorCopy(omlook_ang, ang);
+	return 1;
+}
+
+static void
+SCR_OmLook_f(void)
+{
+	if (Cmd_Argc() < 3)
+	{
+		return;
+	}
+
+	omlook_ang[YAW] = (float)atof(Cmd_Argv(1));
+	omlook_ang[PITCH] = (float)atof(Cmd_Argv(2));
+	omlook_ang[ROLL] = 0;
+	omlook_on = 1;
+}
+
 static void
 SCR_OmShot_f(void)
 {
@@ -826,6 +857,13 @@ SCR_OmCapture(const char *name)
 
 		fclose(f);
 		Com_Printf("OMSHOTDONE %s frame %i\n", path, cl.frame.serverframe);
+		Com_Printf("OMSHOTVIEW %s %.1f %.1f %.1f\n", name, cl.refdef.vieworg[0], cl.refdef.vieworg[1],
+			cl.refdef.vieworg[2]);
+		/* the listen host reads this cvar; the mine clock waits for the unarmed picture */
+		if (!strcmp(name, "mine_unarmed") || !strcmp(name, "mine_armed"))
+		{
+			Cvar_Set("om_shotack", name);
+		}
 	}
 
 	free(rgba);
@@ -928,6 +966,7 @@ SCR_SoF_Init(void)
 	cl_omshowframe = Cvar_Get("cl_omshowframe", "0", 0);
 	cl_omexecactive = Cvar_Get("cl_omexecactive", "", 0);
 	Cmd_AddCommand("omshot", SCR_OmShot_f);
+	Cmd_AddCommand("omlook", SCR_OmLook_f);
 	Cmd_AddCommand("om_centerprint", SCR_OmCenterPrint_f); /* V1 test helper */
 
 	HUD_Init();

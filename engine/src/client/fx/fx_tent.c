@@ -2217,7 +2217,7 @@ FX_MuzzlePoint(int shooter, const vec3_t start, vec3_t out)
 }
 
 static void
-FX_ShooterEffect(int index, int shooter, const vec3_t muzzle, const vec3_t dir)
+FX_ShooterEffect(int index, int shooter, const vec3_t muzzle, const vec3_t dir, const vec3_t end)
 {
 	fx_params_t p;
 
@@ -2226,11 +2226,13 @@ FX_ShooterEffect(int index, int shooter, const vec3_t muzzle, const vec3_t dir)
 		return;
 	}
 
+	/* world/tracer_s is a line to pos2. Leaving pos2 at the default drew every shot to the
+	   world origin, across the corridor, whatever the aim was. */
 	FX_DefaultParams(&p);
 	VectorCopy(muzzle, p.origin);
-	VectorCopy(dir, p.fwd);
-	VectorSet(p.right, 0, 1, 0);
-	VectorSet(p.up, 0, 0, 1);
+	VectorCopy(end, p.pos2);
+	p.has_pos2 = true;
+	FX_AxesFromDir(dir, p.fwd, p.right, p.up);
 	FX_StartEffect(FX_ConfigEffect(index), &p, FXS_GAME);
 }
 
@@ -2247,9 +2249,10 @@ TE_MPBullet(int type)
 		FX_ReadPos(start);
 		FX_ReadScaledPos(dir, 1.0f / 2048.0f);
 		FX_MuzzlePoint(shooter, start, muzzle);
+		VectorMA(muzzle, 1024, dir, end);
 		FX_TraceLog("TE 63 projectile fired by %d%s effect %d\n", shooter,
 				FX_IsLocalPlayer(shooter) ? " (local)" : "", index);
-		FX_ShooterEffect(index, shooter, muzzle, dir);
+		FX_ShooterEffect(index, shooter, muzzle, dir, end);
 		return;
 	}
 
@@ -2266,7 +2269,7 @@ TE_MPBullet(int type)
 		VectorNormalize(dir);
 		FX_TraceLog("TE 60 bullet by %d%s effect %d\n", shooter,
 				FX_IsLocalPlayer(shooter) ? " (local)" : "", index);
-		FX_ShooterEffect(index, shooter, muzzle, dir);
+		FX_ShooterEffect(index, shooter, muzzle, dir, end);
 		return;
 	}
 
@@ -2275,7 +2278,8 @@ TE_MPBullet(int type)
 	FX_TraceLog("TE %d bullet by %d%s effect %d\n", type, shooter,
 			FX_IsLocalPlayer(shooter) ? " (local)" : "", index);
 	FX_PelletImpact(muzzle, dir, 1024, -2, 4.0f, dir, (type == 61) ? 4 : 7, 0.613f);
-	FX_ShooterEffect(index, shooter, muzzle, dir);
+	VectorMA(muzzle, 1024, dir, end);
+	FX_ShooterEffect(index, shooter, muzzle, dir, end);
 }
 
 /* type 35: blood from a bolt of a server Ghoul instance; 41 (same payload) is broken in 1.07f and

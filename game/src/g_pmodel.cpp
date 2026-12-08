@@ -359,9 +359,11 @@ static void PM_AttachBoltons(GGInst *oi, PModel *pm)
 }
 
 /* pitch 0 is the verified -90 yaw (chest on the entity yaw). The aim pose points the gun along
-   model -Y, about 20 degrees up. Positive pitch mixes that -Y toward -Z, which drops the barrel
-   and leaves its yaw alone. An earlier pitch mixed model +X and swung the barrel sideways. */
+   model -Y, about 20 degrees up. Positive pitch mixes that -Y toward -Z, which drops the barrel.
+   The extra yaw is a trim on that -90: a run cycle swings the gun off the facing, and the shot
+   then leaves the muzzle going sideways to the barrel. Positive yaw turns the barrel to the left. */
 static float pm_gunpitch[64];
+static float pm_gunyaw[64];
 
 static int PMSlot(const edict_t *ent)
 {
@@ -371,17 +373,22 @@ static int PMSlot(const edict_t *ent)
 	return n;
 }
 
-static void PM_Root(edict_t *ent, float lift, float pitch)
+static void PM_Root(edict_t *ent, float lift, float pitch, float yaw)
 {
 	if (!ent->ghoulInst)
 		return;
 	float c = cosf(pitch), s = sinf(pitch);
+	float yc = cosf(yaw), ys = sinf(yaw);
 	Matrix4 m;
 	memset(&m, 0, sizeof(m));
-	m.m[0][1] = 1;
-	m.m[1][0] = -c;
+	/* row vectors: the -90 (model -Y to entity forward) then a yaw about entity up */
+	m.m[0][0] = -ys;
+	m.m[0][1] = yc;
+	m.m[1][0] = -c * yc;
+	m.m[1][1] = -c * ys;
 	m.m[1][2] = s;
-	m.m[2][0] = -s;
+	m.m[2][0] = -s * yc;
+	m.m[2][1] = -s * ys;
 	m.m[2][2] = c;
 	m.m[3][3] = 1;
 	m.m[3][2] = lift;
@@ -394,13 +401,15 @@ static void PM_PlantFeet(edict_t *ent)
 {
 	if (!ent->ghoulInst)
 		return;
-	float pitch = pm_gunpitch[PMSlot(ent)];
-	PM_Root(ent, 0, pitch);
+	int slot = PMSlot(ent);
+	float pitch = pm_gunpitch[slot];
+	float yaw = pm_gunyaw[slot];
+	PM_Root(ent, 0, pitch, yaw);
 	vec3_t g;
 	float floorz = ent->s.origin[2] + ent->mins[2];
 	if (!GhoulBoltPos(ent, "quake_ground", g))
 		return;
-	PM_Root(ent, floorz - g[2], pitch);
+	PM_Root(ent, floorz - g[2], pitch, yaw);
 }
 
 /* the standing lift stays on the instance after death, and the knockdown is authored at the
@@ -410,7 +419,7 @@ static void PM_SeatDead(edict_t *ent)
 {
 	if (!ent->ghoulInst)
 		return;
-	PM_Root(ent, 0, 0);
+	PM_Root(ent, 0, 0, 0);
 	static const char *bolts[] = {"sbolt_heel_r", "sbolt_heel_l", "quake_ground"};
 	float lowest = 1.0e9f;
 	int n = 0;
@@ -434,7 +443,7 @@ static void PM_SeatDead(edict_t *ent)
 	end[2] = lowest - 96.0f;
 	trace_t tr = gi.trace(start, vec3_origin, vec3_origin, end, ent, MASK_SOLID);
 	float target = (tr.startsolid || tr.fraction >= 1.0f) ? ent->s.origin[2] + ent->mins[2] : tr.endpos[2];
-	PM_Root(ent, target - lowest, 0);
+	PM_Root(ent, target - lowest, 0, 0);
 }
 
 void PModel_SeatDead(edict_t *ent)
@@ -452,8 +461,9 @@ static void PM_MatchBarrel(edict_t *ent)
 		return;
 	int slot = PMSlot(ent);
 	if (!Bot_IsBot(ent) || !Bot_Fighting(ent)) {
-		if (pm_gunpitch[slot] != 0) {
+		if (pm_gunpitch[slot] != 0 || pm_gunyaw[slot] != 0) {
 			pm_gunpitch[slot] = 0;
+			pm_gunyaw[slot] = 0;
 			PM_PlantFeet(ent);
 		}
 		return;
@@ -479,13 +489,29 @@ static void PM_MatchBarrel(edict_t *ent)
 	AngleVectors(c->v_angle, fwd, NULL, NULL);
 	float fh = sqrtf(fwd[0] * fwd[0] + fwd[1] * fwd[1]);
 	float delta = atan2f(fwd[2], fh > 0.01f ? fh : 0.01f) - atan2f(barrel[2], horiz);
-	if (fabsf(delta) < 0.02f)
+	float yerr = c->v_angle[YAW] - vectoyaw(barrel);
+	while (yerr > 180.0f)
+		yerr -= 360.0f;
+	while (yerr < -180.0f)
+		yerr += 360.0f;
+	if (fabsf(delta) < 0.02f && fabsf(yerr) < 1.0f)
 		return;
 	pm_gunpitch[slot] -= delta;
-	if (pm_gunpitch[slot] > 0.8f)
-		pm_gunpitch[slot] = 0.8f;
-	if (pm_gunpitch[slot] < -0.8f)
-		pm_gunpitch[slot] = -0.8f;
+	/* 0.8 rad is about 46 degrees. A player standing over him needs closer to 70, and the
+	   barrel stopped on the cap while the shot went up. */
+	if (pm_gunpitch[slot] > 1.35f)
+		pm_gunpitch[slot] = 1.35f;
+	if (pm_gunpitch[slot] < -1.35f)
+		pm_gunpitch[slot] = -1.35f;
+	/* a run cycle swings the muzzle off the facing. Pull it back, but not so far that a
+	   pose with the gun on the hip spins the whole chest around. */
+	pm_gunyaw[slot] += yerr * (float)M_PI / 180.0f;
+	/* the strafe aim leaves the barrel about 80 degrees off. 0.6 rad could not pull it
+	   back, so the shot left the muzzle going sideways. */
+	if (pm_gunyaw[slot] > 1.5f)
+		pm_gunyaw[slot] = 1.5f;
+	if (pm_gunyaw[slot] < -1.5f)
+		pm_gunyaw[slot] = -1.5f;
 	PM_PlantFeet(ent);
 }
 
@@ -522,7 +548,8 @@ void PModel_Setup(edict_t *ent)
 	ent->ghoulInst = inst;
 	ent->s.renderfx |= RF_GHOUL;
 	pm_gunpitch[PMSlot(ent)] = 0;
-	PM_Root(ent, 0, 0);
+	pm_gunyaw[PMSlot(ent)] = 0;
+	PM_Root(ent, 0, 0, 0);
 
 	// skins (material, skin [, part]) and part switches of the .gpm
 	int ns = pm->desc->NumSkins();
@@ -660,8 +687,11 @@ static const char *PM_Locomotion(edict_t *ent, char *buf, int len)
 	if (speed == 0) {
 		if (crouched)
 			return PM_LocoName(LS_CCH_STILL, wc, "", buf, len);
-		/* standing aim (SPEC-722). A frozen first frame read as a hung pose while two bots
-		   traded shots, so the record plays. */
+		/* The standing aim holds a pistol straight up on dm/irqdm1, so a bot who has stopped
+		   to shoot looks like he is aiming at the ceiling. The walk-forward aim points the
+		   gun along the facing. A player who is not in a fight keeps the standing aim. */
+		if (Bot_IsBot(ent) && Bot_Fighting(ent))
+			return PM_LocoName(LS_WALK_FWD, wc, "", buf, len);
 		static const char *const aim[] = {"std_a_fwd_p_2", "std_a_fwd_p_2", "std_ialert_n_p_n", "std_a_fwd_r_2",
 		                                  "std_a_fwd_ms_2", "std_a_fwd_ms_2", "std_a_fwd_l_2"};
 		return aim[wc];
@@ -671,10 +701,10 @@ static const char *PM_Locomotion(edict_t *ent, char *buf, int len)
 	vec3_t f, r, flat = {0, ent->s.angles[YAW], 0};
 	AngleVectors(flat, f, r, NULL);
 	float cf = DotProduct(f, hv);
-	/* a strafe pose turns the gun off the facing. A standing player measured 0.95 along the view;
-	   a bot in another pose measured 0.11, about 80 degrees off the shot. */
-	if (Bot_IsBot(ent))
-		cf = 1;
+	/* a mostly forward or back run stays that cycle. A real side step plays the strafe
+	   cycle: forcing the forward run made the legs run while he slid. */
+	if (Bot_IsBot(ent) && (cf > 0.5f || cf < -0.5f))
+		cf = cf > 0 ? 1.0f : -1.0f;
 	bool run = (c->buttons & BUTTON_RUN) && !(c->ps.pmove.pm_flags & PMF_EXHAUSTED);
 	const char *side = DotProduct(r, hv) >= 0 ? "lt" : "rt";
 	int sit = cf >= 0.8f ? (run ? LS_RUN_FWD : LS_WALK_FWD)

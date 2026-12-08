@@ -418,6 +418,198 @@ FX_Puff(const vec3_t org, const fx_puff_t *pf)
 	return p;
 }
 
+/* Armed tripmine laser. Two additive lines, updated in place so a short life cannot
+   blink them out. The breathe is only alpha. Width does not change. */
+#define MINE_BEAM_SPRITE 36
+
+typedef struct
+{
+	int gidx, gser, cidx, cser;
+	qboolean live;
+} minebeam_t;
+
+static minebeam_t mine_beams[MAX_EDICTS];
+static qboolean mine_beams_ready;
+
+static int
+MineBeamSprite(void)
+{
+	const char *n = FX_SpriteName(MINE_BEAM_SPRITE);
+
+	if (!n || !strstr(n, "/beam"))
+	{
+		return -1;
+	}
+
+	return MINE_BEAM_SPRITE;
+}
+
+static void
+MineBeamTouch(int *idx, int *ser, const vec3_t a, const vec3_t b, float half,
+		int r, int g, int bl, int alpha)
+{
+	fx_part_t *p = NULL;
+	int sprite = MineBeamSprite();
+
+	if (sprite < 0)
+	{
+		return;
+	}
+
+	if ((*idx >= 0) && (*idx < FX_MAX_PARTICLES))
+	{
+		p = &fx_parts[*idx];
+
+		if ((p->kind != FXK_LINE) || (p->serial != *ser) || (p->fx != -1))
+		{
+			p = NULL;
+		}
+	}
+
+	if (!p)
+	{
+		p = FX_Line(a, b, sprite, half, r, g, bl, alpha, 1000.0f, 1, false);
+
+		if (!p)
+		{
+			return;
+		}
+
+		*idx = (int)(p - fx_parts);
+		*ser = p->serial;
+	}
+
+	VectorCopy(a, p->pos);
+	VectorCopy(b, p->end);
+	p->d1 = p->d2 = half;
+	p->r1 = p->r2 = 0;
+	VectorClear(p->vel);
+	VectorClear(p->endvel);
+	VectorClear(p->accel);
+	VectorClear(p->endaccel);
+	p->lookahead = 0;
+	p->physics = false;
+	p->attached = false;
+	p->stopped = false;
+	p->arate = 0;
+	p->astyle = 0;
+	p->clocked = false;
+	p->oneframe = false;
+	p->noimage = false;
+	p->alpha = FX_Clamp255(alpha);
+	p->rgb[0] = (byte)FX_Clamp255(r);
+	p->rgb[1] = (byte)FX_Clamp255(g);
+	p->rgb[2] = (byte)FX_Clamp255(bl);
+	p->q.flags = (unsigned short)(AQ_BEAM | AQ_ADDITIVE);
+	p->q.texname = FX_SpriteName(sprite);
+	FX_SetLife(p, 1.0f);
+}
+
+static void
+MineBeamDrop(int *idx, int *ser)
+{
+	if ((*idx >= 0) && (*idx < FX_MAX_PARTICLES))
+	{
+		fx_part_t *p = &fx_parts[*idx];
+
+		if ((p->kind == FXK_LINE) && (p->serial == *ser) && (p->fx == -1))
+		{
+			FX_FreeParticle(p);
+		}
+	}
+
+	*idx = -1;
+	*ser = 0;
+}
+
+void
+CLFX_MineLaserReset(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_EDICTS; i++)
+	{
+		mine_beams[i].gidx = -1;
+		mine_beams[i].cidx = -1;
+		mine_beams[i].gser = 0;
+		mine_beams[i].cser = 0;
+		mine_beams[i].live = false;
+	}
+
+	mine_beams_ready = true;
+}
+
+void
+CLFX_MineLaserBegin(void)
+{
+	int i;
+
+	if (!mine_beams_ready)
+	{
+		CLFX_MineLaserReset();
+	}
+
+	for (i = 0; i < MAX_EDICTS; i++)
+	{
+		mine_beams[i].live = false;
+	}
+}
+
+void
+CLFX_MineLaser(int entnum, const vec3_t start, const vec3_t end, float s)
+{
+	minebeam_t *m;
+	int ga, ca;
+
+	if ((entnum <= 0) || (entnum >= MAX_EDICTS))
+	{
+		return;
+	}
+
+	if (s > 1.0f)
+	{
+		s = 1.0f;
+	}
+
+	if (s < -1.0f)
+	{
+		s = -1.0f;
+	}
+
+	m = &mine_beams[entnum];
+	m->live = true;
+	/* Saturated blue. A near-white core added on a lit door burned out to grey.
+	   Peak core opacity 0.54 is 46% transparent. The dim end stays at 0.38. */
+	ga = (int)((0.22f + 0.06f * s) * 255.0f + 0.5f);
+	ca = (int)((0.46f + 0.08f * s) * 255.0f + 0.5f);
+	MineBeamTouch(&m->gidx, &m->gser, start, end, 3.2f, 0, 70, 255, ga);
+	MineBeamTouch(&m->cidx, &m->cser, start, end, 1.15f, 20, 90, 255, ca);
+}
+
+void
+CLFX_MineLaserEnd(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_EDICTS; i++)
+	{
+		if (mine_beams[i].live)
+		{
+			continue;
+		}
+
+		if (mine_beams[i].gidx >= 0)
+		{
+			MineBeamDrop(&mine_beams[i].gidx, &mine_beams[i].gser);
+		}
+
+		if (mine_beams[i].cidx >= 0)
+		{
+			MineBeamDrop(&mine_beams[i].cidx, &mine_beams[i].cser);
+		}
+	}
+}
+
 fx_part_t *
 FX_Line(const vec3_t start, const vec3_t end, int sprite, float halfwidth, int r, int g, int b,
 		int a, float life_ms, int blend, qboolean lit)

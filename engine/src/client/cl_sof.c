@@ -41,6 +41,7 @@
  * =======================================================================
  */
 
+#include <math.h>
 #include <time.h>
 
 #include "header/client.h"
@@ -136,6 +137,9 @@ static const char *sofsvc_names[SOFSVC_COUNT] = {
 #define SOF_RF_NOLERP 0x40
 #define SOF_RF_SOUNDONLY 0x80
 #define SOF_RF_GHOUL 0x400000
+/* Armed tripmine. The game sets the same bit and puts the beam length in skinnum.
+   The beam itself is a client effect line (CLFX_MineLaser), not a palette RF_BEAM. */
+#define SOF_RF_MINELASER 0x00800000
 
 /* player state flags (SPEC-202 section 4) */
 #define SOF_PS_M_TYPE 0x00000001
@@ -2336,6 +2340,81 @@ CL_SoF_WriteMove(sizebuf_t *buf, qboolean nodelta)
  * drawing (placeholders until the Ghoul renderer exists)
  * --------------------------------------------------------------------- */
 
+/* Lens of the plastid, same offsets as the game's MineFace. Raw network angles:
+   a Ghoul entity negates pitch and roll for the mesh, and that would aim the beam
+   into the wall. The length is skinnum. The breathe is one slow sine, no jitter. */
+static void
+CL_SoF_MineLaser(const entity_state_t *s1, const entity_t *ent)
+{
+	vec3_t ang, f, r, u, lens, tip;
+	trace_t tr;
+	float len, s;
+	int i;
+	static int once;
+
+	if ((s1->number <= 0) || (s1->number >= MAX_EDICTS))
+	{
+		return;
+	}
+
+	VectorCopy(cl_entities[s1->number].current.angles, ang);
+	AngleVectors(ang, f, r, u);
+	/* skinnum is the trace limit, not a short beam. The quad ends on the next surface. */
+	len = (float)s1->skinnum;
+
+	if ((len < 16.0f) || (len > 32767.0f))
+	{
+		len = 32767.0f;
+	}
+
+	for (i = 0; i < 3; i++)
+	{
+		lens[i] = ent->origin[i] + (2.17f * 1.75f) * f[i] - (0.07f * 1.75f) * r[i] +
+			(0.90f * 1.75f) * u[i];
+		tip[i] = lens[i] + len * f[i];
+	}
+
+	tr = CM_BoxTrace(lens, tip, vec3_origin, vec3_origin, 0, MASK_SOLID);
+
+	if (tr.fraction < 1.0f)
+	{
+		VectorCopy(tr.endpos, tip);
+	}
+
+	s = sinf(cl.time * 0.001f * 3.927f);
+
+	if (!once)
+	{
+		vec3_t delta;
+
+		VectorSubtract(tip, lens, delta);
+		once = 1;
+		Com_Printf("OMLASER ent %d reach %.0f hit %.0f frac %.3f lens %.0f %.0f %.0f tip %.0f %.0f %.0f\n",
+			s1->number, len, VectorLength(delta), tr.fraction, lens[0], lens[1], lens[2], tip[0],
+			tip[1], tip[2]);
+	}
+
+	CLFX_MineLaser(s1->number, lens, tip, s);
+	/* The sprite stays. The light is the beam itself, one segment in the world shader.
+	   It is not a dlight record: that list is also given to Ghoul. */
+	{
+		cvar_t *beam = Cvar_Get("om_beam", "", 0);
+		char buf[192];
+		int at = 0;
+		float inten = 280.0f + 80.0f * s;
+
+		if (beam->string && beam->string[0] && (strlen(beam->string) < 96))
+		{
+			at = snprintf(buf, sizeof(buf), "%s ", beam->string);
+		}
+
+		snprintf(buf + at, sizeof(buf) - (size_t)at,
+			"%.1f %.1f %.1f %.1f %.1f %.1f 80 %.0f",
+			lens[0], lens[1], lens[2], tip[0], tip[1], tip[2], inten);
+		Cvar_Set("om_beam", buf);
+	}
+}
+
 void
 CL_SoF_AddPacketEntities(frame_t *frame)
 {
@@ -2346,6 +2425,8 @@ CL_SoF_AddPacketEntities(frame_t *frame)
 	vec3_t mins, maxs;
 
 	CL_Ghoul_SpinFrame(); /* the turning instances turn once per frame */
+	CLFX_MineLaserBegin();
+	Cvar_Set("om_beam", ""); /* filled again by each armed mine this frame */
 
 	for (pnum = 0; pnum < frame->num_entities; pnum++)
 	{
@@ -2383,6 +2464,11 @@ CL_SoF_AddPacketEntities(frame_t *frame)
 		}
 
 		VectorCopy(ent.origin, ent.oldorigin);
+
+		if (s1->renderfx & SOF_RF_MINELASER)
+		{
+			CL_SoF_MineLaser(s1, &ent);
+		}
 
 		/* I1c: angles (negated with a secondary model index, the real-time auto-rotate yaw), frame (with the
 		   auto-animation effect bits), old frame, back-lerp, alpha (SPEC-AMEND-006 I1c.2, I1c.7) */
@@ -2457,4 +2543,6 @@ CL_SoF_AddPacketEntities(frame_t *frame)
 			V_AddEntity(&ent);
 		}
 	}
+
+	CLFX_MineLaserEnd();
 }

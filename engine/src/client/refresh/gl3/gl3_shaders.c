@@ -694,6 +694,7 @@ static const char* fragmentSrc3Dlm = MULTILINE_STRING(
 					if((passLightFlags & (1u << i)) == 0u)  continue;
 
 					float intens = dynLights[i].lightColor.a;
+					if(intens < 0.0) continue;
 
 					vec3 lightToPos = dynLights[i].lightOrigin - passWorldCoord;
 					float distLightToPos = length(lightToPos);
@@ -779,6 +780,7 @@ static const char* fragmentSrc3Dlm = MULTILINE_STRING(
 				float omRf = (omMat.x > 0.001) ? omMat.y / omMat.x : 0.7;
 				lmTex.rgb += omDlightsNew(passLightFlags, clamp(omRf, 0.22, 1.0), 0.04 + 0.4 * omMat.x, omDlS) * overbrightbits;
 			}
+			lmTex.rgb += omBeamLight(passWorldCoord, passNormal) * overbrightbits;
 			outColor = lmTex*texel;
 			outColor.rgb += omDlS + omDxS;
 			if(omDlx.y < -1.5) // r_om_deluxe -2: the baked highlight alone (x 10, material or not)
@@ -863,6 +865,7 @@ static const char* fragmentSrcOmPdl =
 	"	{\n"
 	"		if((flags & (1u << i)) == 0u) continue;\n"
 	"		vec3 L = dynLights[i].lightOrigin;\n"
+	"		if(dynLights[i].lightColor.a < 0.0) continue;\n"
 	"		float d = dot(L - P, N);\n"
 	"		float r = dynLights[i].lightColor.a - abs(d);\n"
 	"		if(r < 64.0) continue;\n"
@@ -897,6 +900,7 @@ static const char* fragmentSrcOmPdl =
 	"	{\n"
 	"		if((flags & (1u << i)) == 0u) continue;\n"
 	"		float R = dynLights[i].lightColor.a;\n"
+	"		if(R < 0.0) continue;\n"
 	"		vec3 Lp = dynLights[i].lightOrigin - P;\n"
 	/* a soft core of 8 units: a light touching the face lights a spot, not a burnt dot */
 	"		float d2 = dot(Lp, Lp) + 64.0;\n"
@@ -925,6 +929,42 @@ static const char* fragmentSrcOmPdl =
 	   a broad 15% sheen (owner: walls must not shine) */
 	"	spec *= omPdl.y * omPdl.z * mix(0.15, 1.0, smoothstep(0.0, 0.2, (f0 - 0.04) * 2.5));\n"
 	"	return sum * omPdl.y;\n"
+	"}\n"
+	/* A negative intensity is not a point. Two records in a row are one beam: the light at a
+	   fragment is its distance to that segment. The hit end is a little wider. */
+	"vec3 omBeamLight(vec3 P, vec3 N)\n"
+	"{\n"
+	"	vec3 sum = vec3(0.0);\n"
+	"	for(uint i = 0u; i + 1u < numDynLights; )\n"
+	"	{\n"
+	"		float ra = dynLights[i].lightColor.a;\n"
+	"		float rb = dynLights[i + 1u].lightColor.a;\n"
+	"		if((ra >= 0.0) || (rb >= 0.0))\n"
+	"		{\n"
+	"			i += 1u;\n"
+	"			continue;\n"
+	"		}\n"
+	"		vec3 A = dynLights[i].lightOrigin;\n"
+	"		vec3 B = dynLights[i + 1u].lightOrigin;\n"
+	"		vec3 AB = B - A;\n"
+	"		float ab2 = dot(AB, AB);\n"
+	"		float t = (ab2 > 1.0) ? clamp(dot(P - A, AB) / ab2, 0.0, 1.0) : 0.0;\n"
+	"		vec3 Q = A + AB * t;\n"
+	"		vec3 Lp = Q - P;\n"
+	"		float dist = length(Lp);\n"
+	"		float R = -ra * (1.0 + 0.7 * smoothstep(0.88, 1.0, t));\n"
+	"		if(dist < R)\n"
+	"		{\n"
+	"			float x = dist / R;\n"
+	"			float win = 1.0 - x * x * (3.0 - 2.0 * x);\n"
+	"			float ndl = 1.0;\n"
+	"			if(dist > 1.0)\n"
+	"				ndl = clamp((dot(normalize(N), normalize(Lp)) + 0.45) / 1.45, 0.0, 1.0);\n"
+	"			sum += dynLights[i].lightColor.rgb * ((-rb) / 255.0) * win * ndl * (1.0 + smoothstep(0.9, 1.0, t));\n"
+	"		}\n"
+	"		i += 2u;\n"
+	"	}\n"
+	"	return sum;\n"
 	"}\n"
 	;
 
@@ -1244,6 +1284,7 @@ static const char* fragmentSrc3DlmNoColor = MULTILINE_STRING(
 					if((passLightFlags & (1u << i)) == 0u)  continue;
 
 					float intens = dynLights[i].lightColor.a;
+					if(intens < 0.0) continue;
 
 					vec3 lightToPos = dynLights[i].lightOrigin - passWorldCoord;
 					float distLightToPos = length(lightToPos);
@@ -1332,6 +1373,7 @@ static const char* fragmentSrc3DlmNoColor = MULTILINE_STRING(
 				float omRf = (omMat.x > 0.001) ? omMat.y / omMat.x : 0.7;
 				lmTex.rgb += omDlightsNew(passLightFlags, clamp(omRf, 0.22, 1.0), 0.04 + 0.4 * omMat.x, omDlS) * overbrightbits;
 			}
+			lmTex.rgb += omBeamLight(passWorldCoord, passNormal) * overbrightbits;
 			outColor = lmTex*texel;
 			outColor.rgb += omDlS + omDxS;
 			if(omDlx.y < -1.5) // r_om_deluxe -2: the baked highlight alone (x 10, material or not)

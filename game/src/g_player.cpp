@@ -42,10 +42,16 @@ static void PS_FireAlt(void *, edict_t *owner, PlayerInventory *inv) { WeaponFir
 static void PS_ReloadStarted(edict_t *owner) {}
 static void PS_DropWeapon(edict_t *owner, int weapon, int rounds) { DropWeaponItem(owner, weapon, rounds); }
 static void PS_ItemUsed(edict_t *owner, int itemtype) {}
+void TripMine_Drop(edict_t *ent, int count);
+
 static void PS_DropItem(edict_t *owner, int itemtype, int count)
 {
 	if (itemtype == IT_CTFFLAG) {
 		GM_DropFlag(owner); /* G9: a dropped CTF flag is the game mode's (SPEC-790) */
+		return;
+	}
+	if (itemtype == IT_LM) {
+		TripMine_Drop(owner, count);
 		return;
 	}
 	DropEquipItem(owner, itemtype, count);

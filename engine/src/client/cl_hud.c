@@ -848,8 +848,8 @@ static void
 HUD_DrawPanel(int which, int x, int y)
 {
 	static const int item_labels[8] = {5, 1, 0, 3, 4, 53, 54, 57};
-	static const char *item_icons[8] = {NULL, "flash", "c4", "nightvision", "claymore", "medkit",
-		"h_grenade", "flag"};
+	static const char *item_icons[9] = {NULL, "flash", "c4", "nightvision", "claymore", "medkit",
+		"h_grenade", "flag", "c4"};
 	static const int weapon_labels[13] = {12, 0, 2, 1, 7, 5, 4, 8, 3, 6, 10, 11, 9};
 	const sofps_t *ps = PS();
 	tray_t *t = &trays[which];
@@ -868,7 +868,11 @@ HUD_DrawPanel(int which, int x, int y)
 		labelx = 17;
 		iconx = 28;
 		countx = 76;
-		label = CL_StringById((3 << 8) | item_labels[((sel >= 1) && (sel <= 7)) ? sel : 0]);
+		/* 8 is the tripmine. It keeps the plastid icon and is named LM, not a string-table entry. */
+		if (sel == 8)
+			label = "LM";
+		else
+			label = CL_StringById((3 << 8) | item_labels[((sel >= 1) && (sel <= 7)) ? sel : 0]);
 	}
 	else
 	{
@@ -929,7 +933,7 @@ HUD_DrawPanel(int which, int x, int y)
 
 	if (which == 0)
 	{
-		if ((sel >= 1) && (sel <= 7))
+		if ((sel >= 1) && (sel <= 8))
 		{
 			Com_sprintf(name, sizeof(name), "pics/interface2/item_%s", item_icons[sel]);
 			D_PicPart(x + iconx + 1, y + 44, 0, 0, 39, 32, c_hudgreen, name);

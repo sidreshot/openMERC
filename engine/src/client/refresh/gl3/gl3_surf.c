@@ -711,6 +711,11 @@ DrawInlineBModel(entity_t *currententity, gl3model_t *currentmodel, gl3drawCmd_t
 
 	for (k = 0; k < r_newrefdef.num_dlights; k++, lt++)
 	{
+		if (lt->intensity < 0.0f)
+		{
+			continue; /* beam end, not a point */
+		}
+
 		R_MarkLights(lt, 1 << k, currentmodel->nodes + currentmodel->firstnode,
 			r_dlightframecount, GL3_MarkSurfaceLights);
 	}

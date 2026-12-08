@@ -654,6 +654,9 @@ void SpawnLoadout(edict_t *ent)
 //==============================================================
 // PutClientInServer (SPEC-780 4)
 
+void TripMine_TestPlayer(edict_t *ent);
+void TripMine_GrabTest(edict_t *ent);
+
 void PutClientInServer(edict_t *ent)
 {
 	vec3_t mins = {-16, -16, -24};
@@ -661,8 +664,6 @@ void PutClientInServer(edict_t *ent)
 	vec3_t spawn_origin, spawn_angles;
 	gclient_t *client = ent->client;
 	int index = G_EdictNum(ent) - 1;
-
-	SelectSpawnPoint(ent, spawn_origin, spawn_angles);
 
 	client_respawn_t resp;
 	if (deathmatch->value) {
@@ -707,6 +708,9 @@ void PutClientInServer(edict_t *ent)
 	if (client->pers.health <= 0)
 		InitClientPersistant(client);
 	client->resp = resp;
+	/* the team is assigned in the userinfo call above. Picking the spot first put a
+	   CTF side on a deathmatch point, away from its flag. */
+	SelectSpawnPoint(ent, spawn_origin, spawn_angles);
 
 	FetchClientEntData(ent);
 
@@ -811,6 +815,10 @@ void PutClientInServer(edict_t *ent)
 	}
 
 	client->attack_rearmed = true; // every spawn re-arms the attack (AMEND-005 G18.24 corrects SPEC-780 4 step 11)
+	if (!client->resp.spectator && !client->pers.isbot) {
+		TripMine_TestPlayer(ent);
+		TripMine_GrabTest(ent);
+	}
 	if (level.startmusic && !client->pers.isbot)
 		ambient::MusicSet(ent, level.startmusic + 3); // piece n = value n + 3, with the change time (SPEC-771 B.5, G7)
 	client->legslow = 0;
@@ -1158,6 +1166,8 @@ static void TargetIdentification(edict_t *ent)
 		c->bot_gunsmoke = 0x10;
 }
 
+void TripMine_HoldView(edict_t *ent);
+
 void ClientThink(edict_t *ent, usercmd_t *ucmd)
 {
 	gclient_t *client = ent->client;
@@ -1385,6 +1395,7 @@ void ClientThink(edict_t *ent, usercmd_t *ucmd)
 		if (other->inuse && other->client->chase_target == ent)
 			UpdateChaseCam(other);
 	}
+	TripMine_HoldView(ent);
 }
 
 //==============================================================

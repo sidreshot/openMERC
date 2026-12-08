@@ -31,7 +31,7 @@ enum WeaponId {
 
 enum AmmoType { AM_NONE, AM_KNIFE, AM_44, AM_9MM, AM_SHELLS, AM_556, AM_ROCKETS, AM_BATTERY, AM_FUEL, AM_SLUG };
 
-enum ItemType { IT_NONE, IT_FPAK, IT_C4, IT_GOGGLES, IT_CLAYMORE, IT_MEDKIT, IT_GRENADE, IT_FLAG };
+enum ItemType { IT_NONE, IT_FPAK, IT_C4, IT_GOGGLES, IT_CLAYMORE, IT_MEDKIT, IT_GRENADE, IT_FLAG, IT_LM };
 
 /* weapon state, SPEC-600 Behaviour 3 */
 enum WState { WS_IDLE = 0, WS_RELOAD = 1, WS_FIRE1 = 2, WS_FIRE2 = 3, WS_PUTAWAY = 4, WS_HAND = 5 };
@@ -468,9 +468,9 @@ extern const int kGiveOrder[12];               /* persistence give order */
 extern const char *const kAmmoNames[NUM_AMMO];
 extern const int kAmmoMax[NUM_AMMO];
 extern const int kAmmoPickup[NUM_AMMO][2];
-extern const char *const kItemNames[8];        /* cvar names (index = item type) */
-extern const char *const kItemDisplay[8];
-extern const int kItemStringId[8];
+extern const char *const kItemNames[9];        /* cvar names (index = item type) */
+extern const char *const kItemDisplay[9];
+extern const int kItemStringId[9];
 extern const int kBestSafe[12], kBestUnsafe[12], kKeepExplosive[3];
 int SlotOfWeapon(int weapon);                  /* fixed slot of a weapon id, -1 if none */
 

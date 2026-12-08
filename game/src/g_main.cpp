@@ -456,6 +456,27 @@ extern "C" OM_EXPORT const char *OpenMerc_Module(void)
 	return "OpenMerc game module";
 }
 
+void TripMine_ClaimPlastids(void);
+void TripMine_Throw(edict_t *ent);
+
+static void SpawnEntitiesMines(const char *mapname, const char *entities, const char *spawnpoint)
+{
+	SpawnEntities(mapname, entities, spawnpoint);
+	TripMine_ClaimPlastids();
+}
+
+static void ClientCommandMines(edict_t *ent)
+{
+	if (ent && ent->client && Q_stricmp(gi.argv(0), "omtripmine") == 0) {
+		if (!gix.cvar_value("cheats"))
+			gi.cprintf(ent, PRINT_HIGH, "Cheats not available.\n");
+		else
+			TripMine_Throw(ent);
+		return;
+	}
+	ClientCommand(ent);
+}
+
 extern "C" OM_EXPORT game_export_t *GetGameAPI(game_import_t *import)
 {
 	gix = *import;
@@ -472,7 +493,7 @@ extern "C" OM_EXPORT game_export_t *GetGameAPI(game_import_t *import)
 	globals.apiversion = GAME_API_VERSION;
 	globals.Init = InitGame;
 	globals.Shutdown = ShutdownGame;
-	globals.SpawnEntities = SpawnEntities;
+	globals.SpawnEntities = SpawnEntitiesMines;
 	globals.WriteGame = WriteGame;
 	globals.ReadGame = ReadGame;
 	globals.WriteLevel = WriteLevel;
@@ -482,7 +503,7 @@ extern "C" OM_EXPORT game_export_t *GetGameAPI(game_import_t *import)
 	globals.ClientBegin = ClientBegin;
 	globals.ClientUserinfoChanged = ClientUserinfoChanged;
 	globals.ClientDisconnect = ClientDisconnect;
-	globals.ClientCommand = ClientCommand;
+	globals.ClientCommand = ClientCommandMines;
 	globals.ClientThink = ClientThink;
 	globals.ClientDropped = ClientDropped;
 	globals.SaveAllowed = SaveAllowed;

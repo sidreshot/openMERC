@@ -30,7 +30,7 @@ static int item_type_by_use_name(const char *name)
         const char *name;
         int type;
     } names[] = {{"fpak", IT_FPAK}, {"c4", IT_C4}, {"goggles", IT_GOGGLES}, {"medkit", IT_MEDKIT},
-                 {"grenade", IT_GRENADE}, {"ctf_flag", IT_FLAG}};
+                 {"grenade", IT_GRENADE}, {"ctf_flag", IT_FLAG}, {"lm", IT_LM}};
     for (const auto &n : names)
         if (!Q_stricmp(name, n.name))
             return n.type;
@@ -114,7 +114,7 @@ int Inventory::FindItemSlot(int type)
 
 int Inventory::AddItems(int type, int count, int max)
 {
-    if (type <= 0 || type > IT_FLAG)
+    if (type <= 0 || type > IT_LM)
         return false;
     const bool selEmpty = st.selItem < 0 || st.selItem >= NUM_ISLOTS || st.items[st.selItem].count <= 0;
     int slot = -1;
@@ -201,6 +201,7 @@ void Inventory::UseItemSlot(int slot)
         switch (s.type) {
         case IT_FPAK: used = g_sv.UseFlashpack && g_sv.UseFlashpack(Owner(), &s); break;
         case IT_C4: used = g_sv.UseC4 && g_sv.UseC4(Owner(), &s); break;
+        case IT_LM: used = g_sv.UseC4 && g_sv.UseC4(Owner(), &s); break;
         case IT_CLAYMORE: used = g_sv.UseClaymore && g_sv.UseClaymore(Owner(), &s); break;
         case IT_MEDKIT: used = g_sv.UseMedkit && g_sv.UseMedkit(Owner(), &s); break;
         case IT_GRENADE: used = g_sv.UseGrenade && g_sv.UseGrenade(Owner(), &s); break;

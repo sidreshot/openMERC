@@ -716,6 +716,12 @@ SCR_EndLoadingPlaque(void)
 				"in %d ms, %d directory misses; Ghoul models %d in %d ms)\n", cl.configstrings[CS_MODELS + 1],
 				Sys_Milliseconds() - om_loadstart, om_loadserver, om_loadcm, om_loadspawn, om_loadprep, fs_stat_opens,
 				(int)(fs_stat_us / 1000), fs_stat_loosemiss, ghoul_load_n, (int)(ghoul_load_us / 1000));
+		/* the picture exists now; map trip mines arm from this, not from the earlier connect */
+		{
+			cvar_t *seen = Cvar_Get("om_worldseen", "0", 0);
+
+			Cvar_SetValue("om_worldseen", (seen ? seen->value : 0) + 1);
+		}
 		om_loadstart = 0;
 	}
 

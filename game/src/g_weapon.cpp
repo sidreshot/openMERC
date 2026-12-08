@@ -361,19 +361,24 @@ static void GlassHit(edict_t *ent, edict_t *other, csurface_t *surf)
 
 static edict_t *g_shotowner;
 static vec3_t g_shotstart, g_shotdir;
+static int g_shotmesh; /* 1 when the accepted body hit the posed mesh */
+void G3FX_BloodSplat(const vec3_t point, const vec3_t dir, edict_t *ignore);
 
 static int ShotFilter(trace_t *tr)
 {
 	edict_t *e = tr->ent;
 	if (!e || e == world)
 		return 1;
+	/* the gun and lean volumes sit in front of the body. A bullet that stops on one
+	   never reaches the player, so the shot vanishes. */
+	if (e->svflags & SVF_PLAYERPROXY)
+		return 0;
 	if (e->ghoulInst) {
 		float dist;
 		vec3_t pt;
 		if (!GhoulRayHit(e, g_shotstart, g_shotdir, 1e9f, &dist, pt)) {
-			/* the mesh ray misses a shot that already hit the body box. At arm's length that is a
-			   hit: the muzzle is inside the body, or the posed mesh has a gap the crosshair is on.
-			   Farther away the gap is a real miss and the shot still goes through. */
+			/* the mesh ray misses a shot that already hit the body box. A player still counts
+			   at any range: the aim pose has a gap on the crosshair. A monster only counts up close. */
 			bool close = false;
 			if (e->client || (e->svflags & SVF_MONSTER)) {
 				bool inside = true;
@@ -389,10 +394,14 @@ static int ShotFilter(trace_t *tr)
 			if (gi.cvar("om_shotdebug", "0", 0)->value)
 				gi.dprintf("OMGHOUL miss %s start %s dir %s close %d\n", e->classname ? e->classname : "?",
 				           vtos(g_shotstart), vtos(g_shotdir), close ? 1 : 0);
-			if (!close)
+			g_shotmesh = 0;
+			/* a player box hit stands. A monster still drops a far gap beside a limb. */
+			if (!e->client && !close)
 				return 0;
-		} else
+		} else {
+			g_shotmesh = 1;
 			VectorCopy(pt, tr->endpos);
+		}
 		return 1;
 	}
 	if (tr->contents & CONTENTS_WINDOW)
@@ -554,6 +563,7 @@ static void FireBullet(edict_t *ent, int a, const vec3_t start_in, const vec3_t 
 	} else {
 		VectorMA(start, len, dir, end);
 		g_shotowner = ent;
+		g_shotmesh = 1;
 		VectorCopy(start, g_shotstart);
 		VectorCopy(dir, g_shotdir);
 		memset(&tr, 0, sizeof(tr));
@@ -587,16 +597,8 @@ static void FireBullet(edict_t *ent, int a, const vec3_t start_in, const vec3_t 
 		gi.multicast(start, MULTICAST_PVS);
 	}
 
-	{
-		/* om_shotdebug 1: what every bullet hit (ports: hit detection checks) */
-		static cvar_t *dbg;
-		if (!dbg)
-			dbg = gi.cvar("om_shotdebug", "0", 0);
-		if (dbg->value)
-			gi.dprintf("OMBULLET %s frac %.3f end %s take %d\n",
-			           tr.ent ? (tr.ent->classname ? tr.ent->classname : "?") : "-", (double)tr.fraction,
-			           vtos(tr.endpos), tr.ent ? (int)tr.ent->takedamage : -1);
-	}
+	int hp0 = (tr.ent && tr.ent != world) ? tr.ent->health : 0;
+	int meshflag = 0;
 	if (tr.ent && tr.ent != world && tr.ent->takedamage && !g_attack_nodamage &&
 	    CharacterShotHurts(ent, tr.ent, start, tr.endpos)) {
 		/* A projectile flag forces the mesh-hit list. At arm's length that list is empty: the
@@ -613,10 +615,28 @@ static void FireBullet(edict_t *ent, int a, const vec3_t start_in, const vec3_t 
 			for (int i = 0; i < 3; i++)
 				if (start[i] < tr.ent->absmin[i] - 12 || start[i] > tr.ent->absmax[i] + 12)
 					in = false;
-			if (in || VectorLength(gap) < 128.0f)
+			if (in || VectorLength(gap) < 128.0f || (tr.ent->client && !g_shotmesh))
 				use = flags & ~0x200;
 		}
+		meshflag = (use & 0x200) ? 1 : 0;
 		T_Damage(tr.ent, ent, ent, dir, tr.endpos, start, dmg, dmg, use, attacks[a].mod);
+		/* a mesh miss has no wound. The box hit still has to show blood, or the shot looks lost. */
+		if (tr.ent->client && !g_shotmesh && tr.ent->health < hp0)
+			G3FX_BloodSplat(tr.endpos, dir, ent);
+	}
+	{
+		/* om_shotdebug 1: the trace, then whether the body actually lost health.
+		   mesh 1 means the far shot still required a Ghoul hit. A mesh miss in the
+		   filter never reaches this line; that one is OMGHOUL miss. */
+		static cvar_t *dbg;
+		if (!dbg)
+			dbg = gi.cvar("om_shotdebug", "0", 0);
+		if (dbg->value) {
+			int hp1 = (tr.ent && tr.ent != world) ? tr.ent->health : hp0;
+			gi.dprintf("OMBULLET %s frac %.3f end %s take %d hp %d->%d mesh %d\n",
+			           tr.ent ? (tr.ent->classname ? tr.ent->classname : "?") : "-", (double)tr.fraction,
+			           vtos(tr.endpos), tr.ent ? (int)tr.ent->takedamage : -1, hp0, hp1, meshflag);
+		}
 	}
 
 	/* SPEC-701 6 alert sounds of a bullet: a body hit alerts the characters within 300 units of the body (emitter
@@ -1701,6 +1721,10 @@ void WeaponFire(edict_t *ent, PlayerInventory *inv, int alt)
 				s += 3;
 		}
 	}
+	/* the body yaw is already the aim, and the skill offset is the miss. The player
+	   movement spread on top of that sent the tracer past the target into a wall. */
+	if (Bot_IsBot(ent) && s > 1.0f)
+		s = 1.0f;
 	if (s > 0)
 		for (int i = 0; i < 3; i++)
 			ang[i] += gix.flrand(-s, s);
@@ -1873,8 +1897,18 @@ static void c4_touch(edict_t *self, edict_t *other, cplane_t *plane, csurface_t 
 	self->movetype = MOVETYPE_NONE;
 }
 
+bool TripMine_Spend(edict_t *ent);
+void TripMine_Throw(edict_t *ent);
+
 int WeaponUseC4(edict_t *ent, ItemSlot *slot)
 {
+	/* LM is a separate item. The same use callback throws it; a real C4 stays a C4. */
+	if (slot && slot->type == IT_LM) {
+		PModel_ThrowUsed(ent);
+		TripMine_Throw(ent);
+		G_Sound(ent, CHAN_VOICE, "Weapons/gren/throw.wav", 0.6f, ATTN_NORM);
+		return 1;
+	}
 	PModel_ThrowUsed(ent); // third-person throw (SPEC-780 16)
 	vec3_t fwd, right, up, vel, start;
 	AngleVectors(ent->client->v_angle, fwd, right, up);
@@ -2043,4 +2077,2080 @@ int WeaponGoggles(edict_t *ent, ItemSlot *slot)
 			G_Sound(ent, CHAN_VOICE, "Weapons/Goggles/off.wav", 0.6f, ATTN_IDLE);
 	}
 	return 1;
+}
+
+//===========================================================================================================
+// Trip mine on the plastid model. A thrown charge goes thrown, stuck, arming, armed, tripped, explode, destroyed.
+// Arm time, beam length, blast radius and damage come from cvars. The beam starts at the C4_FLASH lens, not the
+// entity origin. Map plastids stay pickups. Every second one, in spawn order, is a tripmine instead of a plastid:
+// the 2nd, 4th, 6th. One plastid on a map stays a plastid. A mine pickup is the same model. The only difference
+// on the ground is the lamp: the bright flare frame is held and the sprite blinks blue. Walking into one takes
+// it as its own item, LM, with the plastid icon. It is not a C4 charge. They are not stuck and not armed. The
+// laser exists only after that charge is thrown. A thrown mine sticks on any world face, wall, ceiling or
+// slope, when that face is one plane under the whole brick and the brick's own body fits there (not into
+// the wall). No extra gap is required. If that check fails, the mine is not placed at all:
+// the thrown charge is removed and that LM goes back to the player. It does not bounce onto a later face.
+// An explosion sets off every other thrown mine whose origin is inside the blast radius.
+// The armed beam is drawn by the
+// client every frame from this bit (cl_sof.c, same value). skinnum is only the trace limit.
+// The beam stops on the next surface, however far that is. Width stays fixed.
+// The breathe is there, and the beam stays at least 40% transparent.
+static const int MINE_LASER_FX = 0x00800000;
+static const float MINE_BEAM_REACH = 32767.0f;
+
+enum {
+	MINE_THROWN = 0,
+	MINE_STUCK = 1,
+	MINE_ARMING = 2,
+	MINE_ARMED = 3,
+	MINE_TRIPPED = 4,
+	MINE_BOOM = 5,
+	MINE_WAIT = 6
+};
+
+static cvar_t *mine_arm, *mine_len, *mine_radius, *mine_damage, *mine_delay;
+static int mine_replaced, mine_kept;
+static bool mine_tested;
+static edict_t *mine_pickups[64];
+static int mine_npick;
+static int mine_carry[64];
+static bool mine_grabbed;
+static ghoul::IGhoulObject *mine_lamp_obj;
+static ghoul::GhoulID mine_lamp_skin;
+static bool mine_lamp_logged;
+static ghoul::IGhoulObject *mine_lamp_partobj;
+static ghoul::GhoulID mine_lamp_part;
+static float mine_lamp_hold = -1.0f;
+static edict_t *mine_lamp_keep;
+static edict_t *mine_lamp_who;
+static edict_t *mine_lamp_look;
+static int mine_lamp_corner;
+static edict_t *mine_plant_who;
+static edict_t *mine_plant_look;
+static edict_t *mine_plant_good;
+static edict_t *mine_plant_bad;
+static int mine_plant_phase;
+static int mine_plant_shot;
+static int mine_plant_noted;
+static vec3_t mine_plant_point;
+static vec3_t mine_plant_normal;
+static edict_t *mine_chain_who;
+static edict_t *mine_chain_tight;
+static edict_t *mine_chain_flat;
+static edict_t *mine_chain_a;
+static edict_t *mine_chain_b;
+static edict_t *mine_chain_c;
+static int mine_chain_phase;
+static int mine_chain_fit_found;
+static float mine_fit_span;
+static float mine_fit_margin;
+
+static int MineClientSlot(edict_t *who)
+{
+	if (!who || !who->client)
+		return -1;
+	int n = (int)(who - g_edicts);
+	if (n < 1 || n >= 64)
+		return -1;
+	return n;
+}
+
+bool TripMine_IsPickup(edict_t *ent)
+{
+	if (!ent)
+		return false;
+	for (int i = 0; i < mine_npick; i++)
+		if (mine_pickups[i] == ent)
+			return true;
+	return false;
+}
+
+void TripMine_NoteCarry(edict_t *who, int n)
+{
+	int s = MineClientSlot(who);
+	if (s < 0)
+		return;
+	if (n < 1)
+		n = 1;
+	mine_carry[s] += n;
+	gi.dprintf("OMMINE took slot %d hp %d carry %d\n", s, who->health, mine_carry[s]);
+}
+
+bool TripMine_Spend(edict_t *who)
+{
+	int s = MineClientSlot(who);
+	if (s < 0 || mine_carry[s] <= 0)
+		return false;
+	mine_carry[s]--;
+	gi.dprintf("OMMINE spend slot %d left %d hp %d\n", s, mine_carry[s], who->health);
+	return true;
+}
+
+int TripMine_CarryCount(edict_t *who)
+{
+	int s = MineClientSlot(who);
+	return s < 0 ? 0 : mine_carry[s];
+}
+
+static void (*mine_item_touch)(edict_t *self, edict_t *other, cplane_t *plane, csurface_t *surf);
+
+/* The plastid's own Touch_Item. A taken charge is counted only when the item actually goes away and the
+   player is not hurt. A second call on an already taken item must not grant another charge. */
+static void tripmine_pickup_touch(edict_t *ent, edict_t *other, cplane_t *plane, csurface_t *surf)
+{
+	if (!ent || !other || !other->client)
+		return;
+	if (!ent->inuse || (ent->svflags & SVF_NOCLIENT) || ent->solid == SOLID_NOT || ent->touch != tripmine_pickup_touch)
+		return;
+	int n = ent->itemcount > 0 ? ent->itemcount : 1;
+	int hp0 = other->health;
+	/* The map object is still item_equip_c4. For this touch only, the shared def grants LM instead of C4. */
+	gitem_t *it = ent->item;
+	int saved_value = 0;
+	const char *saved_msg = NULL;
+	if (it) {
+		saved_value = it->value;
+		saved_msg = it->msg_pickup;
+		it->value = IT_LM;
+		it->msg_pickup = NULL;
+	}
+	if (mine_item_touch)
+		mine_item_touch(ent, other, plane, surf);
+	if (it) {
+		it->value = saved_value;
+		it->msg_pickup = saved_msg;
+	}
+	bool taken = !ent->inuse || (ent->svflags & SVF_NOCLIENT) || ent->solid == SOLID_NOT ||
+	             ent->touch != tripmine_pickup_touch;
+	if (taken && other->health == hp0)
+		TripMine_NoteCarry(other, n);
+}
+
+static void MineCvars(void)
+{
+	if (mine_arm)
+		return;
+	mine_arm = gi.cvar("om_mine_arm", "1.5", 0);
+	mine_len = gi.cvar("om_mine_len", "384", 0); /* kept, no longer cuts the beam */
+	(void)mine_len;
+	mine_radius = gi.cvar("om_mine_radius", "180", 0);
+	mine_damage = gi.cvar("om_mine_damage", "140", 0);
+	mine_delay = gi.cvar("om_mine_delay", "0.3", 0);
+	gi.soundindex("Weapons/C4/Beep.wav");
+	gi.soundindex("Weapons/C4/c4attch.wav");
+}
+
+static float MineNum(cvar_t *c, float least)
+{
+	float v = c ? c->value : least;
+	if (v < least)
+		v = least;
+	return v;
+}
+
+static void MineSay(edict_t *self, const char *what)
+{
+	int n = (self && g_edicts) ? (int)(self - g_edicts) : 0;
+	gi.dprintf("OMMINE %d %s\n", n, what);
+	gi.bprintf(PRINT_HIGH, "OMMINE %d %s\n", n, what);
+}
+
+static void mine_think(edict_t *self);
+static void mine_touch(edict_t *self, edict_t *other, cplane_t *plane, csurface_t *surf);
+
+static void MineFace(edict_t *self, vec3_t out)
+{
+	/* FLASH mesh face in C4.ghb, scaled with the pickup (1.75). Local +X is the entity forward. */
+	vec3_t f, r, u, l;
+	AngleVectors(self->s.angles, f, r, u);
+	VectorNegate(r, l);
+	const float lx = 2.17f * 1.75f, ly = 0.07f * 1.75f, lz = 0.90f * 1.75f;
+	for (int i = 0; i < 3; i++)
+		out[i] = self->s.origin[i] + lx * f[i] + ly * l[i] + lz * u[i];
+}
+
+static void MineLens(edict_t *self, vec3_t out)
+{
+	/* the beam starts on the mesh face, not on the FLASH bolt */
+	MineFace(self, out);
+	if (self->style)
+		return;
+	vec3_t face, bolt;
+	MineFace(self, face);
+	bool got = GhoulBoltPos(self, "FLASH", bolt);
+	if (!got)
+		gi.dprintf("OMMINE bolt missing\n");
+	gi.dprintf("OMMINE %d start %.1f %.1f %.1f face %.1f %.1f %.1f bolt %.1f %.1f %.1f dface %.1f %.1f %.1f dbolt %.1f %.1f %.1f\n",
+	           (int)(self - g_edicts), out[0], out[1], out[2], face[0], face[1], face[2],
+	           got ? bolt[0] : 0.f, got ? bolt[1] : 0.f, got ? bolt[2] : 0.f, out[0] - face[0], out[1] - face[1],
+	           out[2] - face[2], got ? out[0] - bolt[0] : 0.f, got ? out[1] - bolt[1] : 0.f,
+	           got ? out[2] - bolt[2] : 0.f);
+}
+
+static void MineArmClock(edict_t *self)
+{
+	self->count = MINE_ARMING;
+	self->timestamp = level.time;
+	self->delay = level.time;
+	gi.dprintf("OMMINE %d armclock %.3f\n", (int)(self - g_edicts), level.time);
+}
+
+/* om_worldseen increments in SCR_EndLoadingPlaque, when OMLOADTIME is printed. */
+static int mine_seen_base;
+static int mine_phase;
+static int mine_phase_frame;
+static edict_t *mine_focus;
+
+static int MineWorldSeen(void)
+{
+	cvar_t *c = gi.cvar("om_worldseen", "0", 0);
+	return c ? (int)c->value : 0;
+}
+
+static bool MineProof(void)
+{
+	cvar_t *c = gi.cvar("om_mineproof", "0", 0);
+	return c && c->value != 0;
+}
+
+static edict_t *MineLivePlayer(void)
+{
+	for (int i = 1; i <= game.maxclients; i++) {
+		edict_t *p = g_edicts + i;
+		if (!p->inuse || !p->client || p->health <= 0)
+			continue;
+		if (p->client->resp.spectator)
+			continue;
+		return p;
+	}
+	return NULL;
+}
+
+/* local ghoul point to world offset. Model +Y is left, which is -right. */
+static void MineLocalToWorld(const vec3_t angles, float lx, float ly, float lz, vec3_t out)
+{
+	vec3_t f, r, u, l;
+	AngleVectors(angles, f, r, u);
+	VectorNegate(r, l);
+	for (int k = 0; k < 3; k++)
+		out[k] = lx * f[k] + ly * l[k] + lz * u[k];
+}
+
+/* Plastid bounds at the thrown scale. A wild ghoul box falls back to the mesh we measured. */
+static void MineBounds(edict_t *self, float bmin[3], float bmax[3])
+{
+	VectorSet(bmin, -0.73f * 1.75f, -6.49f * 1.75f, -6.12f * 1.75f);
+	VectorSet(bmax, 9.12f * 1.75f, 6.63f * 1.75f, 7.49f * 1.75f);
+	if (!self || !self->ghoulInst)
+		return;
+	ghoul::Matrix4 root;
+	float mn[3], mx[3];
+	memset(&root, 0, sizeof(root));
+	root.m[0][0] = root.m[1][1] = root.m[2][2] = root.m[3][3] = 1;
+	root.flags = 1;
+	VectorClear(mn);
+	VectorClear(mx);
+	self->ghoulInst->GetBounds(level.time, &root, mn, mx, 0, false);
+	float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
+	if (dx > 4.0f && dx < 48.0f && dy > 4.0f && dy < 48.0f && dz > 4.0f && dz < 48.0f) {
+		VectorCopy(mn, bmin);
+		VectorCopy(mx, bmax);
+	}
+}
+
+/* How far the origin must move along the normal so the mesh sits just outside the face. */
+static float MinePush(const vec3_t angles, const vec3_t normal, const float bmin[3], const float bmax[3])
+{
+	float minAlong = 1e9f;
+	for (int ix = 0; ix < 2; ix++) {
+		for (int iy = 0; iy < 2; iy++) {
+			for (int iz = 0; iz < 2; iz++) {
+				vec3_t w;
+				MineLocalToWorld(angles, ix ? bmax[0] : bmin[0], iy ? bmax[1] : bmin[1], iz ? bmax[2] : bmin[2],
+				                 w);
+				float along = DotProduct(w, normal);
+				if (along < minAlong)
+					minAlong = along;
+			}
+		}
+	}
+	vec3_t centre;
+	MineLocalToWorld(angles, (bmin[0] + bmax[0]) * 0.5f, (bmin[1] + bmax[1]) * 0.5f, (bmin[2] + bmax[2]) * 0.5f,
+	                 centre);
+	float push = 1.0f - minAlong;
+	float D = push + DotProduct(centre, normal);
+	if (D <= 1.0f)
+		push += 1.05f - D;
+	return push;
+}
+
+/* Sit the mesh outside the brush. D is the bounds centre's distance from the surface along the normal. */
+static void MineSeat(edict_t *self, const vec3_t normal, const vec3_t point)
+{
+	float bmin[3], bmax[3];
+	MineBounds(self, bmin, bmax);
+	VectorCopy(normal, self->movedir);
+	vectoangles(normal, self->s.angles);
+	float push = MinePush(self->s.angles, normal, bmin, bmax);
+	vec3_t centre;
+	MineLocalToWorld(self->s.angles, (bmin[0] + bmax[0]) * 0.5f, (bmin[1] + bmax[1]) * 0.5f,
+	                 (bmin[2] + bmax[2]) * 0.5f, centre);
+	float D = push + DotProduct(centre, normal);
+	VectorMA(point, push, normal, self->s.origin);
+	VectorCopy(point, self->pos1);
+	VectorMA(self->s.origin, 1.0f, centre, self->pos2);
+	gi.dprintf("OMMINE %d model inst=1 path=Items/Projectiles/c4 scale=1.75 outside=%.2f\n", (int)(self - g_edicts),
+	           D);
+}
+
+static void MineLook(edict_t *p, edict_t *mine)
+{
+	vec3_t spot, dir, ang, side, axis, lens, far, tip, span;
+	float vh = (p->viewheight > 0) ? p->viewheight : 22.0f;
+	/* In the corridor, just off the beam, looking at the surface it hits.
+	   A wider offset left the room and the mine was not in the snapshot, so nothing drew. */
+	MineFace(mine, lens);
+	VectorMA(lens, MINE_BEAM_REACH, mine->movedir, far);
+	trace_t wall = gi.trace(lens, vec3_origin, vec3_origin, far, mine, MASK_SOLID);
+	VectorCopy(wall.fraction < 1.0f ? wall.endpos : lens, tip);
+	VectorSubtract(tip, lens, span);
+	float reach = VectorLength(span);
+	if (reach < 48.0f)
+		VectorMA(lens, 48.0f, mine->movedir, tip);
+	VectorSet(axis, 0, 0, 1);
+	if (fabsf(mine->movedir[2]) > 0.7f)
+		VectorSet(axis, 1, 0, 0);
+	CrossProduct(mine->movedir, axis, side);
+	VectorNormalize(side);
+	/* A seat in the corridor that can see both the mine and the surface the beam hits.
+	   The fixed seat looked into a pillar, so the contact was hidden. */
+	{
+		static int picked;
+		static float pa, ps, pu;
+		float alongs[6] = {48.0f, 120.0f, 200.0f, 320.0f, 460.0f, 80.0f};
+		float sides[8] = {56.0f, -56.0f, 96.0f, -96.0f, 140.0f, -140.0f, 36.0f, -36.0f};
+		float ups[3] = {18.0f, 48.0f, 8.0f};
+		if (!picked) {
+			float best = -1.0f;
+			for (int ia = 0; ia < 6; ia++) {
+				if (alongs[ia] > 220.0f)
+					continue;
+				for (int is = 0; is < 8; is++) {
+					if (fabsf(sides[is]) < 48.0f)
+						continue;
+					for (int iu = 0; iu < 3; iu++) {
+						vec3_t eye, gap;
+						VectorMA(lens, alongs[ia], mine->movedir, eye);
+						VectorMA(eye, sides[is], side, eye);
+						eye[2] += ups[iu];
+						trace_t to_tip = gi.trace(eye, vec3_origin, vec3_origin, tip, mine, MASK_SOLID);
+						VectorSubtract(tip, to_tip.endpos, gap);
+						trace_t to_lens = gi.trace(eye, vec3_origin, vec3_origin, lens, mine, MASK_SOLID);
+						if (VectorLength(gap) >= 24.0f || to_lens.fraction <= 0.85f)
+							continue;
+						/* Prefer a side view near the mine, so the mine stays in the snapshot. */
+						float score = 1000.0f - fabsf(fabsf(sides[is]) - 96.0f) - alongs[ia] * 0.15f;
+						if (score > best) {
+							best = score;
+							pa = alongs[ia];
+							ps = sides[is];
+							pu = ups[iu];
+						}
+					}
+				}
+			}
+			if (best < 0.0f) {
+				pa = 80.0f;
+				ps = 64.0f;
+				pu = 0.0f;
+				gi.dprintf("OMMINE cam fallback\n");
+			} else
+				gi.dprintf("OMMINE cam along %.0f side %.0f up %.0f\n", pa, ps, pu);
+			picked = 1;
+		}
+		VectorMA(lens, pa, mine->movedir, spot);
+		VectorMA(spot, ps, side, spot);
+		spot[2] += pu;
+	}
+	spot[2] -= vh;
+	p->movetype = MOVETYPE_NOCLIP;
+	VectorCopy(spot, p->s.origin);
+	VectorClear(p->velocity);
+	/* spot is the feet; the eye is one viewheight above it */
+	{
+		vec3_t eye;
+		VectorCopy(spot, eye);
+		eye[2] += vh;
+		VectorSubtract(tip, eye, dir);
+	}
+	vectoangles(dir, ang);
+	p->s.angles[YAW] = ang[YAW];
+	p->s.angles[PITCH] = ang[PITCH];
+	p->client->ps.pmove.delta_angles[YAW] = (short)ANGLE2SHORT(ang[YAW] - p->client->resp.cmd_angles[YAW]);
+	p->client->ps.pmove.delta_angles[PITCH] = (short)ANGLE2SHORT(ang[PITCH] - p->client->resp.cmd_angles[PITCH]);
+	p->client->ps.pmove.delta_angles[ROLL] = (short)ANGLE2SHORT(0.0f - p->client->resp.cmd_angles[ROLL]);
+	p->client->ps.viewangles[YAW] = ang[YAW];
+	p->client->ps.viewangles[PITCH] = ang[PITCH];
+	p->client->ps.viewangles[ROLL] = 0;
+	VectorCopy(p->client->ps.viewangles, p->client->v_angle);
+	VectorClear(p->client->kick_angles);
+	if (p->client->spawnprotect_time > level.time)
+		p->client->spawnprotect_time = 0;
+	/* the local camera follows the playerstate, which pmove has already written this frame */
+	for (int i = 0; i < 3; i++)
+		p->client->ps.pmove.origin[i] = (short)(p->s.origin[i] * 8);
+	p->client->ps.pmove.pm_type = PM_FREEZE;
+	p->client->ps.pmove.pm_flags |= 0x80;
+	gi.linkentity(p);
+}
+
+/* Feet near a pickup, eye on the brick. corner walks around it so one view is not a wall. */
+static void MineLookAt(edict_t *p, const vec3_t target, int corner)
+{
+	static const float ox[4] = {48.0f, -48.0f, 48.0f, -48.0f};
+	static const float oy[4] = {32.0f, 32.0f, -32.0f, -32.0f};
+	vec3_t spot, eye, dir, ang;
+	float vh = (p->viewheight > 0) ? p->viewheight : 22.0f;
+	int c = corner & 3;
+	spot[0] = target[0] + ox[c];
+	spot[1] = target[1] + oy[c];
+	spot[2] = target[2] + 36.0f - vh;
+	p->movetype = MOVETYPE_NOCLIP;
+	VectorCopy(spot, p->s.origin);
+	VectorClear(p->velocity);
+	VectorCopy(spot, eye);
+	eye[2] += vh;
+	VectorSubtract(target, eye, dir);
+	dir[2] += 8.0f;
+	vectoangles(dir, ang);
+	p->s.angles[YAW] = ang[YAW];
+	p->s.angles[PITCH] = ang[PITCH];
+	p->client->ps.pmove.delta_angles[YAW] = (short)ANGLE2SHORT(ang[YAW] - p->client->resp.cmd_angles[YAW]);
+	p->client->ps.pmove.delta_angles[PITCH] = (short)ANGLE2SHORT(ang[PITCH] - p->client->resp.cmd_angles[PITCH]);
+	p->client->ps.pmove.delta_angles[ROLL] = (short)ANGLE2SHORT(0.0f - p->client->resp.cmd_angles[ROLL]);
+	p->client->ps.viewangles[YAW] = ang[YAW];
+	p->client->ps.viewangles[PITCH] = ang[PITCH];
+	p->client->ps.viewangles[ROLL] = 0;
+	VectorCopy(p->client->ps.viewangles, p->client->v_angle);
+	VectorClear(p->client->kick_angles);
+	for (int i = 0; i < 3; i++)
+		p->client->ps.pmove.origin[i] = (short)(p->s.origin[i] * 8);
+	gi.linkentity(p);
+}
+
+/* Called at the end of ClientThink, after pmove, so the listen camera is the mine and not the spawn. */
+void TripMine_HoldView(edict_t *ent)
+{
+	if (mine_plant_look && (!mine_plant_look->inuse || !mine_plant_look->classname ||
+	                        strcmp(mine_plant_look->classname, "tripmine")))
+		mine_plant_look = NULL;
+	if (mine_plant_look && ent == mine_plant_who && ent->client)
+		MineLook(ent, mine_plant_look);
+	if (mine_lamp_look && ent == mine_lamp_who && ent->client)
+		MineLookAt(ent, mine_lamp_look->s.origin, mine_lamp_corner);
+	if (!MineProof() || !mine_focus || mine_phase < 1 || mine_phase > 4)
+		return;
+	if (!ent || !ent->client || ent != MineLivePlayer())
+		return;
+	MineLook(ent, mine_focus);
+}
+
+static void MineStuffShot(edict_t *p, const char *text)
+{
+	if (!p)
+		return;
+	gi.WriteByte(svc_stufftext);
+	gi.WriteString(text);
+	gi.unicast(p, true);
+}
+
+static void MineArmWaiting(void)
+{
+	for (int i = 1; i < globals.num_edicts; i++) {
+		edict_t *e = &g_edicts[i];
+		if (!e->inuse || !e->classname || strcmp(e->classname, "tripmine"))
+			continue;
+		if (e->count != MINE_WAIT)
+			continue;
+		MineArmClock(e);
+		MineSay(e, "arming");
+	}
+}
+
+/* Map mines wait here until the loading plaque is gone. With om_mineproof, one of them is shown first. */
+static void MineWaitThink(edict_t *self)
+{
+	if (MineWorldSeen() == mine_seen_base)
+		return;
+	if (!MineProof()) {
+		if (mine_phase < 3) {
+			mine_phase = 3;
+			MineArmWaiting();
+		}
+		return;
+	}
+	if (mine_phase == 0) {
+		edict_t *p = MineLivePlayer();
+		if (!p)
+			return;
+		mine_focus = self;
+		MineLook(p, self);
+		MineStuffShot(p, "cl_predict 0\n");
+		MineStuffShot(p, va("omlook %.2f %.2f\n", p->client->ps.viewangles[YAW], p->client->ps.viewangles[PITCH]));
+		gi.dprintf("OMMINE %d seen\n", (int)(self - g_edicts));
+		gi.dprintf("OMMINE %d eye %.0f %.0f %.0f mine %.0f %.0f %.0f yaw %.0f pitch %.0f\n", (int)(self - g_edicts),
+		           p->s.origin[0], p->s.origin[1], p->s.origin[2] + ((p->viewheight > 0) ? p->viewheight : 22),
+		           self->s.origin[0], self->s.origin[1], self->s.origin[2], p->client->ps.viewangles[YAW],
+		           p->client->ps.viewangles[PITCH]);
+		mine_phase = 1;
+		mine_phase_frame = level.framenum;
+		return;
+	}
+	if (mine_focus != self)
+		return;
+	edict_t *p = MineLivePlayer();
+	MineLook(p, self);
+	if (mine_phase == 1 && level.framenum > mine_phase_frame + 2) {
+		gi.cvar_set("om_shotack", "");
+		MineStuffShot(p, "omshot mine_unarmed\n");
+		mine_phase = 2;
+		return;
+	}
+	if (mine_phase == 2) {
+		cvar_t *ack = gi.cvar("om_shotack", "", 0);
+		if (ack && ack->string[0] && !strcmp(ack->string, "mine_unarmed")) {
+			MineArmWaiting();
+			mine_phase = 3;
+		}
+	}
+}
+
+static void MineStick(edict_t *self, const vec3_t normal, const vec3_t point, bool hold)
+{
+	VectorClear(self->velocity);
+	VectorClear(self->avelocity);
+	self->gravity = 0;
+	self->movetype = MOVETYPE_NONE;
+	self->solid = SOLID_NOT;
+	/* the beam trace skips an entity's owner, so the thrower is kept on activator and owner is cleared */
+	if (!self->activator)
+		self->activator = self->owner;
+	self->owner = NULL;
+	if (!self->ghoulInst) {
+		self->count = MINE_STUCK;
+		self->think = NULL;
+		self->nextthink = 0;
+		gi.linkentity(self);
+		return;
+	}
+	MineSeat(self, normal, point);
+	self->count = MINE_STUCK;
+	MineSay(self, "stuck");
+	if (hold)
+		self->count = MINE_WAIT;
+	else {
+		MineArmClock(self);
+		MineSay(self, "arming");
+	}
+	G_Sound(self, CHAN_AUTO, "Weapons/C4/c4attch.wav", 0.6f, ATTN_NORM);
+	self->think = mine_think;
+	self->nextthink = level.time + 0.1f;
+	gi.linkentity(self);
+}
+
+static bool MineSurface(const vec3_t from, edict_t *skip, vec3_t normal, vec3_t point)
+{
+	static const float dir[6][3] = {{0, 0, -1}, {0, 0, 1}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}};
+	vec3_t start;
+	VectorCopy(from, start);
+	start[2] += 8;
+	for (int i = 0; i < 6; i++) {
+		vec3_t end;
+		VectorMA(start, 64, dir[i], end);
+		trace_t tr = gi.trace(start, vec3_origin, vec3_origin, end, skip, MASK_SOLID);
+		if (tr.fraction < 1.0f && tr.ent == g_edicts) {
+			VectorCopy(tr.plane.normal, normal);
+			VectorCopy(tr.endpos, point);
+			return true;
+		}
+	}
+	return false;
+}
+
+static void MineFinish(edict_t *self)
+{
+	vec3_t at;
+	VectorCopy(self->s.origin, at);
+	float rad = MineNum(mine_radius, 16);
+	float dmg = MineNum(mine_damage, 1);
+	edict_t *who = self->enemy;
+	int hp0 = (who && who->inuse) ? who->health : 0;
+	const char *nm = (who && who->client) ? who->client->pers.netname : (who && who->classname ? who->classname : "-");
+	edict_t *attacker = self->activator ? self->activator : self;
+	self->count = MINE_BOOM;
+	MineSay(self, "explode");
+	T_RadiusDamageMinMax(self, attacker, at, dmg, dmg * 0.25f, rad, NULL, MOD_C4, 0x108000);
+	if (who && who->inuse)
+		gi.dprintf("OMMINE %d damage %s %d -> %d\n", (int)(self - g_edicts), nm, hp0, who->health);
+	else
+		gi.dprintf("OMMINE %d damage none\n", (int)(self - g_edicts));
+	gi.bprintf(PRINT_HIGH, "OMMINE %d damage %s %d -> %d\n", (int)(self - g_edicts), nm, hp0,
+	           (who && who->inuse) ? who->health : hp0);
+	/* Other mines inside this blast go off too. Collected first: finishing one frees it. */
+	{
+		edict_t *near[32];
+		int nn = 0;
+		int n = globals.num_edicts;
+		for (int i = 1; i < n; i++) {
+			edict_t *e = &g_edicts[i];
+			if (!e->inuse || e == self || e->count == MINE_BOOM)
+				continue;
+			if (!e->classname || strcmp(e->classname, "tripmine"))
+				continue;
+			vec3_t delta;
+			VectorSubtract(e->s.origin, at, delta);
+			float dist = VectorLength(delta);
+			if (dist > rad)
+				continue;
+			gi.dprintf("OMMINE %d chain %d dist %.0f\n", (int)(self - g_edicts), (int)(e - g_edicts), dist);
+			if (nn < 32)
+				near[nn++] = e;
+		}
+		for (int i = 0; i < nn; i++) {
+			if (near[i]->inuse && near[i]->count != MINE_BOOM)
+				MineFinish(near[i]);
+		}
+	}
+	FX_EffectDir(fxn("weapons/world/c4explode"), at, self->movedir, MULTICAST_PHS);
+	fx::GroundFlash(at, self);
+	WhiteOut(at, rad, 0.8f, 0.5f);
+	fx::ShakeTick(at, dmg, rad, 30);
+	MineSay(self, "destroyed");
+	G_FreeEdict(self);
+}
+
+static bool MineHits(edict_t *self, edict_t *other)
+{
+	if (!other || other == self || other == world || other == g_edicts)
+		return false;
+	if (other->client || (other->svflags & SVF_MONSTER) || other->takedamage)
+		return true;
+	return other->solid == SOLID_BBOX;
+}
+
+/* The beam segment against the body's box. A trace that names the player while its
+   end sits on the wall does not count: the box has to actually cross the segment. */
+static bool MineRayBox(const vec3_t start, const vec3_t end, edict_t *e)
+{
+	float t0 = 0.0f, t1 = 1.0f;
+	for (int i = 0; i < 3; i++) {
+		float b0 = e->s.origin[i] + e->mins[i];
+		float b1 = e->s.origin[i] + e->maxs[i];
+		float d = end[i] - start[i];
+		if (fabsf(d) < 0.001f) {
+			if (start[i] < b0 || start[i] > b1)
+				return false;
+			continue;
+		}
+		float inv = 1.0f / d;
+		float ta = (b0 - start[i]) * inv;
+		float tb = (b1 - start[i]) * inv;
+		if (ta > tb) {
+			float s = ta;
+			ta = tb;
+			tb = s;
+		}
+		if (ta > t0)
+			t0 = ta;
+		if (tb < t1)
+			t1 = tb;
+		if (t0 > t1)
+			return false;
+	}
+	return true;
+}
+
+static edict_t *MineBeamBody(edict_t *self, const vec3_t lens, const vec3_t tip)
+{
+	int n = globals.num_edicts;
+	for (int i = 1; i < n; i++) {
+		edict_t *e = &g_edicts[i];
+		if (!e->inuse || !MineHits(self, e))
+			continue;
+		if (MineRayBox(lens, tip, e))
+			return e;
+	}
+	return NULL;
+}
+
+static void mine_think(edict_t *self)
+{
+	MineCvars();
+	if (self->count == MINE_THROWN || self->count == MINE_WAIT) {
+		if (self->count == MINE_WAIT)
+			MineWaitThink(self);
+		self->nextthink = level.time + 0.1f;
+		return;
+	}
+	if (self->count == MINE_ARMING) {
+		bool on = ((int)(level.time * 10)) & 1;
+		if (self->ghoulInst)
+			self->ghoulInst->SetTintAll(1, on ? 0.15f : 1, on ? 0.15f : 1, 1);
+		if (level.time >= self->delay) {
+			G_Sound(self, CHAN_AUTO, "Weapons/C4/Beep.wav", 0.6f, ATTN_NORM);
+			MineSay(self, "blink");
+			self->delay = level.time + 0.25f;
+		}
+		if (level.time - self->timestamp >= MineNum(mine_arm, 0.05f)) {
+			if (self->ghoulInst)
+				self->ghoulInst->SetTintAll(1, 1, 1, 1);
+			self->count = MINE_ARMED;
+			self->style = 0;
+			gi.dprintf("OMMINE %d armed %.3f\n", (int)(self - g_edicts), level.time);
+			MineSay(self, "armed");
+		}
+		self->nextthink = level.time + 0.1f;
+		return;
+	}
+	if (self->count == MINE_ARMED) {
+		vec3_t lens, end;
+		MineLens(self, lens);
+		float len = MINE_BEAM_REACH;
+		VectorMA(lens, len, self->movedir, end);
+		/* The picture stops on the next solid surface. A player clip is not that surface. */
+		trace_t tr = gi.trace(lens, vec3_origin, vec3_origin, end, self, MASK_SOLID);
+		vec3_t tip;
+		VectorCopy(tr.fraction < 1 ? tr.endpos : end, tip);
+		/* The client draws this every frame and stops on the same kind of surface. */
+		self->s.renderfx |= MINE_LASER_FX;
+		self->s.skinnum = (int)len;
+		if (!self->style) {
+			self->style = 1;
+			vec3_t span;
+			VectorSubtract(tip, lens, span);
+			gi.dprintf("OMMINE %d beam %.0f %.0f %.0f -> %.0f %.0f %.0f hit %.0f frac %.3f\n",
+			           (int)(self - g_edicts), lens[0], lens[1], lens[2], tip[0], tip[1], tip[2],
+			           VectorLength(span), tr.fraction);
+			gi.bprintf(PRINT_HIGH, "OMMINE %d beam\n", (int)(self - g_edicts));
+			trace_t body = gi.trace(lens, vec3_origin, vec3_origin, tip, self, MASK_PLAYERSOLID);
+			int bn = (body.ent && g_edicts) ? (int)(body.ent - g_edicts) : -1;
+			gi.dprintf("OMMINE %d trace ent %d solid %d ss %d frac %.3f end %.0f %.0f %.0f\n",
+			           (int)(self - g_edicts), bn, (body.ent ? body.ent->solid : -1), body.startsolid ? 1 : 0,
+			           body.fraction, body.endpos[0], body.endpos[1], body.endpos[2]);
+			edict_t *who = MineLivePlayer();
+			if (who)
+				gi.dprintf("OMMINE %d player %.0f %.0f %.0f mins %.0f %.0f %.0f maxs %.0f %.0f %.0f\n",
+				           (int)(self - g_edicts), who->s.origin[0], who->s.origin[1], who->s.origin[2],
+				           who->mins[0], who->mins[1], who->mins[2], who->maxs[0], who->maxs[1], who->maxs[2]);
+			if (MineProof() && self == mine_focus && mine_phase == 3)
+				mine_phase_frame = level.framenum;
+		}
+		if (MineProof() && self == mine_focus && mine_phase == 3 && mine_phase_frame &&
+		    level.framenum > mine_phase_frame + 1) {
+			MineStuffShot(MineLivePlayer(), "omshot mine_armed\n");
+			mine_phase = 4;
+		} else if (self->style == 1 && self->activator && self->activator->client &&
+		           gi.cvar("om_minetest", "0", 0)->value) {
+			/* the test only: put that client's body on the beam so the same test can trip it */
+			self->style = 2;
+			vec3_t spot;
+			VectorAdd(lens, tip, spot);
+			VectorScale(spot, 0.5f, spot);
+			spot[2] -= 8;
+			VectorCopy(spot, self->activator->s.origin);
+			VectorClear(self->activator->velocity);
+			gi.linkentity(self->activator);
+			gi.dprintf("OMMINE %d test cross %.0f %.0f %.0f\n", (int)(self - g_edicts), self->activator->s.origin[0],
+			           self->activator->s.origin[1], self->activator->s.origin[2]);
+		}
+		edict_t *hit = MineBeamBody(self, lens, tip);
+		if (hit) {
+			self->enemy = hit;
+			self->count = MINE_TRIPPED;
+			self->timestamp = level.time;
+			const char *nm = hit->client ? hit->client->pers.netname : (hit->classname ? hit->classname : "?");
+			gi.dprintf("OMMINE %d tripped %s\n", (int)(self - g_edicts), nm);
+			gi.bprintf(PRINT_HIGH, "OMMINE %d tripped %s\n", (int)(self - g_edicts), nm);
+		}
+		self->nextthink = level.time + 0.05f;
+		return;
+	}
+	if (self->count == MINE_TRIPPED) {
+		if (level.time - self->timestamp >= MineNum(mine_delay, 0.05f))
+			MineFinish(self);
+		else
+			self->nextthink = level.time + 0.05f;
+	}
+}
+
+/* 0 the body fits. 2 it does not. extra is air past the body; the plant passes 0. */
+static int MineClear(edict_t *self, const vec3_t normal, const vec3_t point, float extra)
+{
+	float bmin[3], bmax[3];
+	MineBounds(self, bmin, bmax);
+	float dx = bmax[0] - bmin[0], dy = bmax[1] - bmin[1], dz = bmax[2] - bmin[2];
+	float span = dx;
+	if (dy > span)
+		span = dy;
+	if (dz > span)
+		span = dz;
+	if (span < 8.0f)
+		span = 24.0f;
+	if (extra < 0.0f)
+		extra = 0.0f;
+	mine_fit_span = span;
+	mine_fit_margin = extra;
+	vec3_t angles;
+	vectoangles(normal, angles);
+	float push = MinePush(angles, normal, bmin, bmax);
+	vec3_t origin, centre;
+	VectorMA(point, push, normal, origin);
+	float mid[3];
+	mid[0] = (bmin[0] + bmax[0]) * 0.5f;
+	mid[1] = (bmin[1] + bmax[1]) * 0.5f;
+	mid[2] = (bmin[2] + bmax[2]) * 0.5f;
+	MineLocalToWorld(angles, mid[0], mid[1], mid[2], centre);
+	VectorAdd(origin, centre, centre);
+	if (gi.pointcontents(centre) & MASK_SOLID)
+		return 2;
+	float shell[9][3];
+	shell[0][0] = bmax[0] + extra;
+	shell[0][1] = mid[1];
+	shell[0][2] = mid[2];
+	shell[1][0] = mid[0];
+	shell[1][1] = bmax[1] + extra;
+	shell[1][2] = mid[2];
+	shell[2][0] = mid[0];
+	shell[2][1] = bmin[1] - extra;
+	shell[2][2] = mid[2];
+	shell[3][0] = mid[0];
+	shell[3][1] = mid[1];
+	shell[3][2] = bmax[2] + extra;
+	shell[4][0] = mid[0];
+	shell[4][1] = mid[1];
+	shell[4][2] = bmin[2] - extra;
+	shell[5][0] = mid[0];
+	shell[5][1] = bmax[1] + extra;
+	shell[5][2] = bmax[2] + extra;
+	shell[6][0] = mid[0];
+	shell[6][1] = bmin[1] - extra;
+	shell[6][2] = bmax[2] + extra;
+	shell[7][0] = mid[0];
+	shell[7][1] = bmax[1] + extra;
+	shell[7][2] = bmin[2] - extra;
+	shell[8][0] = mid[0];
+	shell[8][1] = bmin[1] - extra;
+	shell[8][2] = bmin[2] - extra;
+	for (int s = 0; s < 9; s++) {
+		vec3_t w, want;
+		MineLocalToWorld(angles, shell[s][0], shell[s][1], shell[s][2], w);
+		VectorAdd(origin, w, w);
+		trace_t gap = gi.trace(centre, vec3_origin, vec3_origin, w, self, MASK_SOLID);
+		if (gap.startsolid)
+			return 2;
+		VectorSubtract(w, centre, want);
+		float reach = VectorLength(want);
+		/* One unit of graze still counts as fitting. A brush through the body does not. */
+		if (gap.fraction * reach + 1.0f < reach)
+			return 2;
+	}
+	return 0;
+}
+
+/* 0 sticks. 1 the face is not one plane. 2 the mine's own body does not fit. */
+static int MinePlantOK(edict_t *self, const vec3_t normal, const vec3_t point)
+{
+	float bmin[3], bmax[3];
+	MineBounds(self, bmin, bmax);
+	float dx = bmax[0] - bmin[0], dy = bmax[1] - bmin[1], dz = bmax[2] - bmin[2];
+	float span = dx;
+	if (dy > span)
+		span = dy;
+	if (dz > span)
+		span = dz;
+	if (span < 8.0f)
+		span = 24.0f;
+	mine_fit_span = span;
+	mine_fit_margin = 0.0f;
+	vec3_t angles;
+	vectoangles(normal, angles);
+	float y0 = bmin[1] + 1.0f, y1 = bmax[1] - 1.0f;
+	float z0 = bmin[2] + 1.0f, z1 = bmax[2] - 1.0f;
+	if (y1 < y0)
+		y0 = y1 = (bmin[1] + bmax[1]) * 0.5f;
+	if (z1 < z0)
+		z0 = z1 = (bmin[2] + bmax[2]) * 0.5f;
+	for (int iy = 0; iy < 3; iy++) {
+		for (int iz = 0; iz < 3; iz++) {
+			float ly = y0 + (y1 - y0) * (iy * 0.5f);
+			float lz = z0 + (z1 - z0) * (iz * 0.5f);
+			vec3_t off, spot, start, end;
+			MineLocalToWorld(angles, 0, ly, lz, off);
+			VectorAdd(point, off, spot);
+			VectorMA(spot, 8.0f, normal, start);
+			VectorMA(spot, -16.0f, normal, end);
+			trace_t hit = gi.trace(start, vec3_origin, vec3_origin, end, self, MASK_SOLID);
+			if (hit.startsolid || hit.fraction >= 1.0f || !hit.ent)
+				return 1;
+			if (hit.ent != world && hit.ent != g_edicts && hit.ent->solid != SOLID_BSP)
+				return 1;
+			if (DotProduct(hit.plane.normal, normal) < 0.96f)
+				return 1;
+			vec3_t delta;
+			VectorSubtract(hit.endpos, point, delta);
+			if (fabsf(DotProduct(delta, normal)) > 2.5f)
+				return 1;
+		}
+	}
+	return MineClear(self, normal, point, 0.0f);
+}
+
+/* The face failed the flat or room check. The mine is not placed. A throw that took an LM gives it back. */
+static void MineRefuse(edict_t *self)
+{
+	edict_t *who = self->owner;
+	bool spent = self->health == 1;
+	self->count = MINE_WAIT;
+	self->touch = NULL;
+	self->think = NULL;
+	self->nextthink = 0;
+	self->health = 0;
+	int before = -1, after = -1, added = 0;
+	if (spent && who && who->inuse && who->client && who->client->inv) {
+		PlayerInventory *inv = who->client->inv;
+		before = inv->ItemCount(IT_LM);
+		added = inv->AddItems(IT_LM, 1, -1) ? 1 : 0;
+		after = inv->ItemCount(IT_LM);
+	}
+	gi.dprintf("OMMINE %d gone added %d lm %d -> %d\n", (int)(self - g_edicts), added, before, after);
+	G_Sound(who && who->inuse ? who : self, CHAN_AUTO, "Weapons/C4/Beep.wav", 0.6f, ATTN_NORM);
+	G_FreeEdict(self);
+}
+
+static void mine_touch(edict_t *self, edict_t *other, cplane_t *plane, csurface_t *surf)
+{
+	(void)surf;
+	if (self->count != MINE_THROWN)
+		return;
+	if (other == self->owner || !plane)
+		return;
+	if (other != world && other != g_edicts && other->solid != SOLID_BSP)
+		return;
+	if (plane->normal[0] == 0 && plane->normal[1] == 0 && plane->normal[2] == 0)
+		return;
+	vec3_t start, end;
+	VectorMA(self->s.origin, 16.0f, plane->normal, start);
+	VectorMA(start, -48.0f, plane->normal, end);
+	trace_t tr = gi.trace(start, vec3_origin, vec3_origin, end, self, MASK_SOLID);
+	if (tr.startsolid) {
+		VectorCopy(self->s.origin, start);
+		VectorMA(start, -32.0f, plane->normal, end);
+		tr = gi.trace(start, vec3_origin, vec3_origin, end, self, MASK_SOLID);
+	}
+	if (tr.startsolid || tr.fraction >= 1.0f || !tr.ent)
+		return;
+	if (tr.ent != world && tr.ent != g_edicts && tr.ent->solid != SOLID_BSP)
+		return;
+	int why = MinePlantOK(self, tr.plane.normal, tr.endpos);
+	if (why) {
+		gi.dprintf("OMMINE %d reject %s at %.0f %.0f %.0f span %.1f margin %.1f\n", (int)(self - g_edicts),
+		           why == 1 ? "flat" : "fit", tr.endpos[0], tr.endpos[1], tr.endpos[2], mine_fit_span,
+		           mine_fit_margin);
+		MineRefuse(self);
+		return;
+	}
+	gi.dprintf("OMMINE %d plant at %.0f %.0f %.0f span %.1f margin %.1f\n", (int)(self - g_edicts), tr.endpos[0],
+	           tr.endpos[1], tr.endpos[2], mine_fit_span, mine_fit_margin);
+	MineStick(self, tr.plane.normal, tr.endpos, false);
+}
+
+static bool MineBody(edict_t *e)
+{
+	MineCvars();
+	e->classname = (char *)"tripmine";
+	e->item = NULL;
+	e->clipmask = MASK_SOLID;
+	VectorSet(e->mins, -4, -4, -4);
+	VectorSet(e->maxs, 4, 4, 4);
+	ghoul::IGhoulInst *inst = GhoulSetModel(e, "Items/Projectiles", "c4", NULL, 1.75f, "c4", 0);
+	if (!inst) {
+		gi.dprintf("OMMINE %d nomodel\n", (int)(e - g_edicts));
+		e->think = NULL;
+		e->nextthink = 0;
+		return false;
+	}
+	e->svflags &= ~SVF_NOCLIENT;
+	e->takedamage = DAMAGE_NO;
+	e->touch = mine_touch;
+	return true;
+}
+
+static void MineThrowBody(edict_t *e, edict_t *owner, const vec3_t start, const vec3_t vel, bool spent)
+{
+	VectorCopy(start, e->s.origin);
+	VectorCopy(vel, e->velocity);
+	vectoangles(vel, e->s.angles);
+	AngleVectors(e->s.angles, e->movedir, NULL, NULL);
+	e->owner = owner;
+	e->movetype = MOVETYPE_DANTOUCH;
+	e->solid = SOLID_NOT;
+	e->gravity = 1;
+	/* health 1: this throw already took one LM, so a refused plant gives it back.
+	   A glance that never reaches a judged face can still leave the wall. A failed check frees the mine
+	   in the touch, before Dan applies this bounce. */
+	e->health = spent ? 1 : 0;
+	e->elasticity = 0.4f;
+	e->friction = 1;
+	e->count = MINE_THROWN;
+	e->touch = mine_touch;
+	e->think = mine_think;
+	e->nextthink = level.time + 0.1f;
+	if (!MineBody(e)) {
+		G_FreeEdict(e);
+		return;
+	}
+	MineSay(e, "thrown");
+	gi.linkentity(e);
+}
+
+void TripMine_Reset(void)
+{
+	mine_replaced = mine_kept = 0;
+	mine_tested = false;
+	mine_seen_base = MineWorldSeen();
+	mine_phase = 0;
+	mine_phase_frame = 0;
+	mine_focus = NULL;
+	mine_npick = 0;
+	mine_grabbed = false;
+	mine_lamp_keep = NULL;
+	mine_lamp_who = NULL;
+	mine_lamp_look = NULL;
+	mine_lamp_logged = false;
+	mine_plant_who = NULL;
+	mine_plant_look = NULL;
+	mine_plant_good = NULL;
+	mine_plant_bad = NULL;
+	mine_plant_phase = 0;
+	mine_plant_shot = 0;
+	mine_plant_noted = 0;
+	memset(mine_pickups, 0, sizeof(mine_pickups));
+	memset(mine_carry, 0, sizeof(mine_carry));
+}
+
+void TripMine_Report(void)
+{
+	gi.dprintf("OMMINE tally mines %d left %d\n", mine_replaced, mine_kept);
+}
+
+/* Blue flare on this one plastid. The brick and the lens mesh stay. The model's own light stays too. */
+static void MineBlueLamp(edict_t *ent)
+{
+	if (!ent || !ent->ghoulInst)
+		return;
+	ghoul::IGhoulObject *obj = ent->ghoulInst->GetGhoulObject();
+	if (!obj)
+		return;
+	ghoul::GhoulID mat = obj->FindMaterial("SPRITEBALL");
+	char skinname[64];
+	skinname[0] = 0;
+	if (mine_lamp_obj == obj && mine_lamp_skin)
+		obj->GetSkinName(mine_lamp_skin, skinname);
+	if (mine_lamp_obj != obj || strcmp(skinname, "CUSTOM/C4BLUE") != 0) {
+		mine_lamp_obj = obj;
+		mine_lamp_skin = mat ? obj->RegisterSkin(mat, "CUSTOM/C4BLUE", 0) : 0;
+	}
+	if (mat && mine_lamp_skin)
+		ent->ghoulInst->SetSkin(mat, mine_lamp_skin, 0);
+	if (!mine_lamp_logged) {
+		mine_lamp_logged = true;
+		gi.dprintf("OMMINE lamp mat %d skin %d\n", (int)mat, (int)mine_lamp_skin);
+	}
+}
+
+/* The stock blink is one frame of eleven, about 33 ms. Hold that bright frame. A thinker hides the sprite
+   for a short gap so the lamp still blinks, and a person walking past can see the blue. */
+static void MineHoldBright(edict_t *ent)
+{
+	if (!ent || !ent->ghoulInst)
+		return;
+	if (mine_lamp_hold < 0.0f) {
+		float dur = GhoulSeqDuration(ent, "c4", 0);
+		if (dur <= 0.0f)
+			return;
+		mine_lamp_hold = dur * 0.5f;
+		gi.dprintf("OMMINE hold %.3f\n", mine_lamp_hold);
+	}
+	GhoulPlay(ent, "c4", ghoul::kPlayStatic, mine_lamp_hold, false);
+}
+
+static void MineMakePickup(edict_t *ent)
+{
+	if (mine_npick < (int)(sizeof(mine_pickups) / sizeof(mine_pickups[0])))
+		mine_pickups[mine_npick++] = ent;
+	if (!mine_item_touch && ent->touch)
+		mine_item_touch = ent->touch;
+	ent->touch = tripmine_pickup_touch;
+	MineBlueLamp(ent);
+	MineHoldBright(ent);
+	mine_replaced++;
+	gi.dprintf("OMMINE pickup %d at %.0f %.0f %.0f solid %d\n", mine_replaced, ent->s.origin[0], ent->s.origin[1],
+	           ent->s.origin[2], ent->solid);
+}
+
+/* A dropped LM is the same blinking pickup, not a C4 and not a live mine. */
+void TripMine_Drop(edict_t *ent, int count)
+{
+	if (!ent || count < 1)
+		return;
+	gitem_t *it = FindItemForItemType(IT_C4);
+	if (!it)
+		return;
+	edict_t *drop = G_Spawn();
+	if (!drop)
+		return;
+	drop->classname = (char *)it->classname;
+	drop->item = it;
+	drop->spawnflags = DROPPED_ITEM;
+	drop->owner = ent;
+	drop->timestamp = level.time;
+	drop->itemcount = count;
+	vec3_t fwd, flat, start;
+	AngleVectors(ent->client ? ent->client->v_angle : ent->s.angles, fwd, NULL, NULL);
+	VectorSet(flat, fwd[0], fwd[1], 0);
+	VectorNormalize(flat);
+	VectorCopy(ent->s.origin, start);
+	start[2] += ent->viewheight ? ent->viewheight : 24;
+	VectorMA(start, 20, flat, drop->s.origin);
+	GhoulSetModel(drop, "Items/Projectiles", "c4", NULL, 1.75f, "c4", 0);
+	VectorSet(drop->mins, -14, -14, -5);
+	VectorSet(drop->maxs, 14, 14, 14);
+	drop->solid = SOLID_TRIGGER;
+	drop->movetype = MOVETYPE_TOSS;
+	drop->clipmask = MASK_SOLID;
+	VectorScale(flat, 250, drop->velocity);
+	drop->velocity[2] = 150;
+	MineMakePickup(drop);
+	if (deathmatch && deathmatch->value) {
+		drop->think = G_FreeEdict;
+		drop->nextthink = level.time + 20;
+	}
+	gi.linkentity(drop);
+}
+
+bool TripMine_ReplacePickup(edict_t *ent)
+{
+	MineCvars();
+	if (!ent || level.precache_all)
+		return false;
+	MineMakePickup(ent);
+	return true;
+}
+
+static edict_t *mine_grab_who;
+static edict_t *mine_grab_item;
+static int mine_grab_hp0;
+static int mine_grab_c0;
+static bool mine_grab_noted;
+static int mine_hud_shots;
+static int mine_hud_nexts;
+static float mine_hud_ready;
+static float mine_hud_quit;
+
+static int MineLiveCount(void)
+{
+	int live = 0;
+	for (int i = 1; i < globals.num_edicts; i++) {
+		edict_t *e = &g_edicts[i];
+		if (e->inuse && e->classname && !strcmp(e->classname, "tripmine"))
+			live++;
+	}
+	return live;
+}
+
+static bool MinePickupGone(edict_t *it)
+{
+	if (!it || !it->inuse)
+		return true;
+	if ((it->svflags & SVF_NOCLIENT) || it->solid == SOLID_NOT || it->touch != tripmine_pickup_touch)
+		return true;
+	return false;
+}
+
+/* om_minegrab only. Stand the player on one replaced plastid and let the engine's trigger pass take it.
+   A direct touch is the fallback when the boxes miss. Either way the map must still hold no live mine. */
+static void MineGrabWatch(edict_t *self)
+{
+	edict_t *who = mine_grab_who;
+	edict_t *it = mine_grab_item;
+	int hp = (who && who->inuse) ? who->health : -1;
+	int carry = TripMine_CarryCount(who);
+	if (!mine_grab_noted && MinePickupGone(it) && carry > mine_grab_c0) {
+		mine_grab_noted = true;
+		gi.dprintf("OMMINE grab overlap hp %d -> %d carry %d -> %d solid %d live %d\n", mine_grab_hp0, hp, mine_grab_c0,
+		           carry, (it && it->inuse) ? it->solid : -1, MineLiveCount());
+		if (who && who->client && who->client->inv) {
+			PlayerInventory *inv = who->client->inv;
+			gi.dprintf("OMMINE hud sel %d count %d haslm %d\n", inv->SelectedItemType(), inv->SelectedItemCount(),
+			           inv->HasItem(IT_LM) ? 1 : 0);
+		}
+	}
+	if (!mine_grab_noted && level.time >= self->fuse && it && it->inuse && it->touch && who && who->inuse) {
+		int solid0 = it->solid;
+		it->touch(it, who, NULL, NULL);
+		mine_grab_noted = true;
+		gi.dprintf("OMMINE grab direct hp %d -> %d carry %d -> %d solid %d -> %d live %d\n", mine_grab_hp0,
+		           who->health, mine_grab_c0, TripMine_CarryCount(who), solid0, it->inuse ? it->solid : -1,
+		           MineLiveCount());
+		if (who->client && who->client->inv) {
+			PlayerInventory *inv = who->client->inv;
+			gi.dprintf("OMMINE hud sel %d count %d haslm %d\n", inv->SelectedItemType(), inv->SelectedItemCount(),
+			           inv->HasItem(IT_LM) ? 1 : 0);
+		}
+	}
+	/* One itemnext per think. The player think consumes it. C4, then the flash pack, then LM.
+	   The name is drawn only while the tray is open, and only after the loading plaque. */
+	if (mine_grab_noted && who && who->inuse && who->client && who->client->inv) {
+		PlayerInventory *inv = who->client->inv;
+		int sel = inv->SelectedItemType();
+		bool plaque = MineWorldSeen() != mine_seen_base;
+		if (sel != IT_LM) {
+			if (mine_hud_nexts < 8) {
+				inv->HandleCommand("itemnext", 1);
+				mine_hud_nexts++;
+				gi.dprintf("OMMINE hud next %d sel %d\n", mine_hud_nexts, sel);
+			}
+			mine_hud_ready = 0;
+		} else if (!plaque) {
+			mine_hud_ready = 0;
+		} else if (mine_hud_ready <= 0) {
+			mine_hud_ready = level.time + 0.6f;
+			gi.dprintf("OMMINE hud onlm count %d haslm %d\n", inv->SelectedItemCount(), inv->HasItem(IT_LM) ? 1 : 0);
+		} else if (level.time >= mine_hud_ready && mine_hud_shots < 2) {
+			char cmd[32];
+			snprintf(cmd, sizeof(cmd), "omshot hud%02d\n", mine_hud_shots);
+			MineStuffShot(who, cmd);
+			gi.dprintf("OMMINE hud shot %d sel %d count %d\n", mine_hud_shots, sel, inv->SelectedItemCount());
+			mine_hud_shots++;
+			mine_hud_ready = level.time + 0.3f;
+			if (mine_hud_shots >= 2)
+				mine_hud_quit = level.time + 0.5f;
+		}
+	}
+	if ((mine_hud_quit <= 0 || level.time < mine_hud_quit) && level.time < self->timestamp) {
+		self->nextthink = level.time + 0.1f;
+		return;
+	}
+	int sel = -1, cnt = -1, has = 0;
+	if (who && who->inuse && who->client && who->client->inv) {
+		sel = who->client->inv->SelectedItemType();
+		cnt = who->client->inv->SelectedItemCount();
+		has = who->client->inv->HasItem(IT_LM) ? 1 : 0;
+	}
+	gi.dprintf("OMMINE grab settle live %d hp %d carry %d took %d sel %d count %d haslm %d shots %d\n",
+	           MineLiveCount(), hp, TripMine_CarryCount(who), mine_grab_noted ? 1 : 0, sel, cnt, has, mine_hud_shots);
+	gi.AddCommandString("quit\n");
+	G_FreeEdict(self);
+}
+
+/* om_minelamp only. Pin the listen camera on one mine, then on one kept plastid, and shoot often enough
+   to see the held blue blink and the plastid's short orange flash. The player's game does not set this. */
+static int mine_lamp_shot;
+
+static void MineLampWatch(edict_t *self)
+{
+	edict_t *who = mine_lamp_who;
+	if (!who || !who->inuse || !who->client) {
+		gi.AddCommandString("quit\n");
+		G_FreeEdict(self);
+		return;
+	}
+	if (!mine_lamp_shot) {
+		if (MineWorldSeen() == mine_seen_base && level.time < self->timestamp) {
+			self->nextthink = level.time + 0.1f;
+			return;
+		}
+		gi.dprintf("OMMINE lamp begin live %d hp %d mines %d kept %d\n", MineLiveCount(), who->health, mine_replaced,
+		           mine_kept);
+	}
+	int n = mine_lamp_shot;
+	edict_t *look = NULL;
+	if (n < 24 && mine_npick > 0) {
+		look = mine_pickups[0];
+		mine_lamp_corner = n / 6;
+	} else if (n < 48 && mine_lamp_keep) {
+		look = mine_lamp_keep;
+		mine_lamp_corner = (n - 24) / 6;
+	}
+	if (!look) {
+		gi.dprintf("OMMINE lamp settle live %d hp %d shots %d\n", MineLiveCount(), who->health, n);
+		mine_lamp_look = NULL;
+		gi.AddCommandString("quit\n");
+		G_FreeEdict(self);
+		return;
+	}
+	mine_lamp_look = look;
+	char cmd[64];
+	snprintf(cmd, sizeof(cmd), "omshot lamp%02d\n", n);
+	MineStuffShot(who, cmd);
+	mine_lamp_shot = n + 1;
+	self->nextthink = level.time + 0.1f;
+}
+
+static edict_t *MineTossAt(edict_t *owner, const vec3_t hit, const vec3_t normal, bool spent)
+{
+	vec3_t start, vel;
+	VectorMA(hit, 18.0f, normal, start);
+	VectorScale(normal, -360.0f, vel);
+	edict_t *m = G_Spawn();
+	if (!m)
+		return NULL;
+	MineThrowBody(m, owner, start, vel, spent);
+	return m;
+}
+
+/* Walk along the face until the brick no longer fits, and return that spot. */
+static int MineSeekEdge(edict_t *probe, const vec3_t point, const vec3_t normal, const vec3_t tangent, vec3_t edge,
+                        vec3_t edge_normal)
+{
+	vec3_t last;
+	VectorCopy(point, last);
+	for (int step = 1; step <= 40; step++) {
+		vec3_t cand, a, b;
+		VectorMA(point, step * 6.0f, tangent, cand);
+		VectorMA(cand, 16.0f, normal, a);
+		VectorMA(a, -48.0f, normal, b);
+		trace_t tr = gi.trace(a, vec3_origin, vec3_origin, b, probe, MASK_SOLID);
+		bool miss = tr.startsolid || tr.fraction >= 1.0f || !tr.ent ||
+		            (tr.ent != world && tr.ent != g_edicts && tr.ent->solid != SOLID_BSP);
+		if (!miss) {
+			int why = MinePlantOK(probe, tr.plane.normal, tr.endpos);
+			if (why) {
+				VectorCopy(tr.endpos, edge);
+				VectorCopy(tr.plane.normal, edge_normal);
+				return why;
+			}
+			VectorCopy(tr.endpos, last);
+			continue;
+		}
+		int why = MinePlantOK(probe, normal, last);
+		if (why) {
+			VectorCopy(last, edge);
+			VectorCopy(normal, edge_normal);
+			return why;
+		}
+		for (int n = 1; n <= 5; n++) {
+			VectorMA(last, n * 2.0f, tangent, cand);
+			VectorMA(cand, 12.0f, normal, a);
+			VectorMA(a, -36.0f, normal, b);
+			tr = gi.trace(a, vec3_origin, vec3_origin, b, probe, MASK_SOLID);
+			if (tr.startsolid || tr.fraction >= 1.0f || !tr.ent)
+				continue;
+			if (tr.ent != world && tr.ent != g_edicts && tr.ent->solid != SOLID_BSP)
+				continue;
+			why = MinePlantOK(probe, tr.plane.normal, tr.endpos);
+			if (why) {
+				VectorCopy(tr.endpos, edge);
+				VectorCopy(tr.plane.normal, edge_normal);
+				return why;
+			}
+		}
+		return 0;
+	}
+	return 0;
+}
+
+static bool MineSeekFace(edict_t *probe, edict_t *ent, vec3_t point, vec3_t normal)
+{
+	vec3_t eye, ang;
+	VectorCopy(ent->s.origin, eye);
+	eye[2] += (ent->viewheight > 0) ? ent->viewheight : 24.0f;
+	VectorClear(ang);
+	for (int k = 0; k < 16; k++) {
+		vec3_t fwd, end;
+		ang[YAW] = k * 22.5f;
+		AngleVectors(ang, fwd, NULL, NULL);
+		VectorMA(eye, 768, fwd, end);
+		trace_t tr = gi.trace(eye, vec3_origin, vec3_origin, end, ent, MASK_SOLID);
+		if (tr.fraction >= 1.0f || tr.fraction < 0.04f || tr.startsolid || !tr.ent)
+			continue;
+		if (tr.ent != world && tr.ent != g_edicts && tr.ent->solid != SOLID_BSP)
+			continue;
+		if (MinePlantOK(probe, tr.plane.normal, tr.endpos) == 0) {
+			VectorCopy(tr.endpos, point);
+			VectorCopy(tr.plane.normal, normal);
+			return true;
+		}
+	}
+	static const float dir[2][3] = {{0, 0, -1}, {0, 0, 1}};
+	for (int i = 0; i < 2; i++) {
+		vec3_t end;
+		VectorMA(eye, 512, dir[i], end);
+		trace_t tr = gi.trace(eye, vec3_origin, vec3_origin, end, ent, MASK_SOLID);
+		if (tr.fraction >= 1.0f || tr.startsolid || !tr.ent)
+			continue;
+		if (tr.ent != world && tr.ent != g_edicts && tr.ent->solid != SOLID_BSP)
+			continue;
+		if (MinePlantOK(probe, tr.plane.normal, tr.endpos) == 0) {
+			VectorCopy(tr.endpos, point);
+			VectorCopy(tr.plane.normal, normal);
+			return true;
+		}
+	}
+	return false;
+}
+
+/* om_mineplant only. Throw one charge at an open flat face and one at a face that fails the fit,
+   then photograph the armed beam. The player's game does not set this. */
+static void MinePlantWatch(edict_t *self)
+{
+	edict_t *who = mine_plant_who;
+	if (!who || !who->inuse || !who->client) {
+		gi.AddCommandString("quit\n");
+		G_FreeEdict(self);
+		return;
+	}
+	if (mine_plant_phase == 0) {
+		if (MineWorldSeen() == mine_seen_base && level.time < self->timestamp) {
+			self->nextthink = level.time + 0.1f;
+			return;
+		}
+		edict_t *probe = G_Spawn();
+		if (!probe || !MineBody(probe)) {
+			if (probe)
+				G_FreeEdict(probe);
+			gi.dprintf("OMMINE plant noprobe\n");
+			gi.AddCommandString("quit\n");
+			G_FreeEdict(self);
+			return;
+		}
+		probe->movetype = MOVETYPE_NONE;
+		probe->solid = SOLID_NOT;
+		probe->count = MINE_STUCK;
+		vec3_t point, normal, edge, edge_n;
+		VectorClear(edge);
+		VectorClear(edge_n);
+		bool ok = MineSeekFace(probe, who, point, normal);
+		int edge_why = 0;
+		if (ok) {
+			vec3_t angles, tangent;
+			vectoangles(normal, angles);
+			static const float axis[3][3] = {{0, 1, 0}, {0, -1, 0}, {0, 0, 1}};
+			for (int a = 0; a < 3 && !edge_why; a++) {
+				MineLocalToWorld(angles, axis[a][0], axis[a][1], axis[a][2], tangent);
+				edge_why = MineSeekEdge(probe, point, normal, tangent, edge, edge_n);
+			}
+			gi.dprintf("OMMINE plant good %.0f %.0f %.0f n %.2f %.2f %.2f span %.1f margin %.1f\n", point[0],
+			           point[1], point[2], normal[0], normal[1], normal[2], mine_fit_span, mine_fit_margin);
+			gi.dprintf("OMMINE plant edge %s %.0f %.0f %.0f\n",
+			           edge_why == 1 ? "flat" : (edge_why == 2 ? "fit" : "none"), edge[0], edge[1], edge[2]);
+		}
+		G_FreeEdict(probe);
+		if (!ok) {
+			gi.dprintf("OMMINE plant noface\n");
+			gi.AddCommandString("quit\n");
+			G_FreeEdict(self);
+			return;
+		}
+		VectorCopy(point, mine_plant_point);
+		VectorCopy(normal, mine_plant_normal);
+		/* Same as a last-charge throw: the slot is empty, and a refused plant must put one LM back. */
+		if (who->client->inv) {
+			who->client->inv->AddItems(IT_LM, 1, -1);
+			who->client->inv->RemoveItemType(IT_LM);
+		}
+		int lm0 = who->client->inv ? who->client->inv->ItemCount(IT_LM) : -1;
+		gi.dprintf("OMMINE plant lm0 %d\n", lm0);
+		mine_plant_bad = edge_why ? MineTossAt(who, edge, edge_n, true) : NULL;
+		gi.dprintf("OMMINE plant toss bad %d\n", mine_plant_bad ? (int)(mine_plant_bad - g_edicts) : 0);
+		mine_plant_good = NULL;
+		mine_plant_phase = 1;
+		mine_plant_noted = 0;
+		self->fuse = level.time + 1.5f;
+		self->nextthink = level.time + 0.2f;
+		return;
+	}
+	if (mine_plant_phase == 1 && !mine_plant_good) {
+		bool alive = mine_plant_bad && mine_plant_bad->inuse && mine_plant_bad->classname &&
+		             !strcmp(mine_plant_bad->classname, "tripmine");
+		if (alive && level.time < self->fuse) {
+			self->nextthink = level.time + 0.1f;
+			return;
+		}
+		int bs = alive ? mine_plant_bad->count : -1;
+		int lm1 = who->client->inv ? who->client->inv->ItemCount(IT_LM) : -1;
+		gi.dprintf("OMMINE plant refused inuse %d state %d lm %d\n", alive ? 1 : 0, bs, lm1);
+		mine_plant_good = MineTossAt(who, mine_plant_point, mine_plant_normal, false);
+		gi.dprintf("OMMINE plant toss good %d\n", mine_plant_good ? (int)(mine_plant_good - g_edicts) : 0);
+		self->fuse = level.time + 2.5f;
+		self->nextthink = level.time + 0.15f;
+		return;
+	}
+	int gs = (mine_plant_good && mine_plant_good->inuse) ? mine_plant_good->count : -1;
+	int bs = (mine_plant_bad && mine_plant_bad->inuse) ? mine_plant_bad->count : -1;
+	if (mine_plant_phase == 1) {
+		/* Move the body off the beam while it is still arming, before the first laser think. */
+		if (!mine_plant_look && mine_plant_good && mine_plant_good->inuse && gs >= MINE_STUCK &&
+		    gs <= MINE_ARMED)
+			mine_plant_look = mine_plant_good;
+		if (!mine_plant_noted && level.time >= self->fuse - 2.0f) {
+			mine_plant_noted = 1;
+			gi.dprintf("OMMINE plant early good %d bad %d\n", gs, bs);
+		}
+		if (gs == MINE_ARMED || level.time >= self->fuse) {
+			gi.dprintf("OMMINE plant state good %d bad %d\n", gs, bs);
+			if (mine_plant_good && mine_plant_good->inuse && gs >= MINE_STUCK && gs <= MINE_ARMED)
+				mine_plant_look = mine_plant_good;
+			mine_plant_phase = 2;
+			mine_plant_shot = 0;
+		}
+		self->nextthink = level.time + 0.1f;
+		return;
+	}
+	if (mine_plant_shot < 16 && mine_plant_look) {
+		char cmd[64];
+		snprintf(cmd, sizeof(cmd), "omshot beam%02d\n", mine_plant_shot);
+		MineStuffShot(who, cmd);
+		gi.dprintf("OMMINE plant shot %d\n", mine_plant_shot);
+		mine_plant_shot++;
+		self->nextthink = level.time + 0.1f;
+		return;
+	}
+	gi.dprintf("OMMINE plant settle shots %d\n", mine_plant_shot);
+	mine_plant_look = NULL;
+	gi.AddCommandString("quit\n");
+	G_FreeEdict(self);
+}
+
+/* om_minechain only. A spot the old quarter-gap refused but the body fits, then three mines:
+   two inside the blast and one outside. The player's game does not set this. */
+static bool MineChainRetrace(edict_t *probe, const vec3_t cand, const vec3_t normal, vec3_t point, vec3_t outn)
+{
+	vec3_t a, b;
+	VectorMA(cand, 24.0f, normal, a);
+	VectorMA(a, -72.0f, normal, b);
+	trace_t tr = gi.trace(a, vec3_origin, vec3_origin, b, probe, MASK_SOLID);
+	if (tr.startsolid || tr.fraction >= 1.0f || !tr.ent)
+		return false;
+	if (tr.ent != world && tr.ent != g_edicts && tr.ent->solid != SOLID_BSP)
+		return false;
+	if (DotProduct(tr.plane.normal, normal) < 0.96f)
+		return false;
+	if (MinePlantOK(probe, tr.plane.normal, tr.endpos) != 0)
+		return false;
+	VectorCopy(tr.endpos, point);
+	VectorCopy(tr.plane.normal, outn);
+	return true;
+}
+
+static edict_t *MineChainPlace(edict_t *who, const vec3_t point, const vec3_t normal)
+{
+	edict_t *m = G_Spawn();
+	if (!m || !MineBody(m)) {
+		if (m)
+			G_FreeEdict(m);
+		return NULL;
+	}
+	m->owner = who;
+	m->health = 0;
+	MineStick(m, normal, point, false);
+	return m;
+}
+
+static void MineChainWatch(edict_t *self)
+{
+	edict_t *who = mine_chain_who;
+	if (!who || !who->inuse || !who->client) {
+		gi.AddCommandString("quit\n");
+		G_FreeEdict(self);
+		return;
+	}
+	if (mine_chain_phase == 0) {
+		if (MineWorldSeen() == mine_seen_base && level.time < self->timestamp) {
+			self->nextthink = level.time + 0.1f;
+			return;
+		}
+		edict_t *probe = G_Spawn();
+		if (!probe || !MineBody(probe)) {
+			if (probe)
+				G_FreeEdict(probe);
+			gi.dprintf("OMMINE chain noprobe\n");
+			gi.AddCommandString("quit\n");
+			G_FreeEdict(self);
+			return;
+		}
+		probe->movetype = MOVETYPE_NONE;
+		probe->solid = SOLID_NOT;
+		vec3_t eye, ang, point, normal, edge, edge_n;
+		VectorCopy(who->s.origin, eye);
+		eye[2] += (who->viewheight > 0) ? who->viewheight : 24.0f;
+		VectorClear(ang);
+		VectorClear(point);
+		VectorClear(normal);
+		VectorClear(edge);
+		VectorClear(edge_n);
+		bool face = false;
+		int flat_why = 0;
+		mine_chain_fit_found = 0;
+		for (int k = 0; k < 16 && !face; k++) {
+			vec3_t fwd, end;
+			ang[YAW] = k * 22.5f;
+			AngleVectors(ang, fwd, NULL, NULL);
+			VectorMA(eye, 900.0f, fwd, end);
+			trace_t tr = gi.trace(eye, vec3_origin, vec3_origin, end, who, MASK_SOLID);
+			if (tr.fraction >= 1.0f || tr.fraction < 0.04f || tr.startsolid || !tr.ent)
+				continue;
+			if (tr.ent != world && tr.ent != g_edicts && tr.ent->solid != SOLID_BSP)
+				continue;
+			if (MinePlantOK(probe, tr.plane.normal, tr.endpos) != 0)
+				continue;
+			face = true;
+			VectorCopy(tr.endpos, point);
+			VectorCopy(tr.plane.normal, normal);
+		}
+		if (face) {
+			vec3_t angles;
+			vectoangles(normal, angles);
+			static const float axis[4][3] = {{0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+			for (int a = 0; a < 4 && !mine_chain_fit_found; a++) {
+				vec3_t tangent;
+				MineLocalToWorld(angles, axis[a][0], axis[a][1], axis[a][2], tangent);
+				VectorNormalize(tangent);
+				for (int step = 1; step <= 90 && !mine_chain_fit_found; step++) {
+					vec3_t cand, hitp, hitn;
+					VectorMA(point, step * 2.0f, tangent, cand);
+					if (!MineChainRetrace(probe, cand, normal, hitp, hitn))
+						break;
+					float gap = 0.25f * mine_fit_span;
+					int old = MineClear(probe, hitn, hitp, gap);
+					if (old == 2) {
+						VectorCopy(hitp, mine_plant_point);
+						VectorCopy(hitn, mine_plant_normal);
+						mine_chain_fit_found = 1;
+						gi.dprintf("OMMINE fit spot %.0f %.0f %.0f span %.1f oldgap %.1f\n", hitp[0], hitp[1],
+						           hitp[2], mine_fit_span, gap);
+					}
+				}
+			}
+			if (!mine_chain_fit_found)
+				gi.dprintf("OMMINE fit none\n");
+			for (int a = 0; a < 4 && !flat_why; a++) {
+				vec3_t tangent;
+				MineLocalToWorld(angles, axis[a][0], axis[a][1], axis[a][2], tangent);
+				flat_why = MineSeekEdge(probe, point, normal, tangent, edge, edge_n);
+			}
+			if (flat_why == 1)
+				gi.dprintf("OMMINE fit flat spot %.0f %.0f %.0f\n", edge[0], edge[1], edge[2]);
+			else
+				gi.dprintf("OMMINE fit flat none %d\n", flat_why);
+			VectorCopy(point, self->pos1);
+			VectorCopy(normal, self->pos2);
+		} else {
+			gi.dprintf("OMMINE fit noface\n");
+		}
+		G_FreeEdict(probe);
+		if (!face) {
+			gi.AddCommandString("quit\n");
+			G_FreeEdict(self);
+			return;
+		}
+		mine_chain_tight = mine_chain_fit_found ? MineTossAt(who, mine_plant_point, mine_plant_normal, false) : NULL;
+		mine_chain_flat = (flat_why == 1) ? MineTossAt(who, edge, edge_n, false) : NULL;
+		gi.dprintf("OMMINE fit toss tight %d flat %d\n",
+		           mine_chain_tight ? (int)(mine_chain_tight - g_edicts) : 0,
+		           mine_chain_flat ? (int)(mine_chain_flat - g_edicts) : 0);
+		mine_chain_phase = 1;
+		self->fuse = level.time + 1.6f;
+		self->nextthink = level.time + 0.15f;
+		return;
+	}
+	if (mine_chain_phase == 1) {
+		bool tw = mine_chain_tight && mine_chain_tight->inuse && mine_chain_tight->classname &&
+		          !strcmp(mine_chain_tight->classname, "tripmine");
+		bool fw = mine_chain_flat && mine_chain_flat->inuse && mine_chain_flat->classname &&
+		          !strcmp(mine_chain_flat->classname, "tripmine");
+		int ts = tw ? mine_chain_tight->count : -1;
+		int fs = fw ? mine_chain_flat->count : -1;
+		bool tight_done = !mine_chain_tight || !tw || ts != MINE_THROWN;
+		bool flat_done = !mine_chain_flat || !fw || fs != MINE_THROWN;
+		if (!(tight_done && flat_done) && level.time < self->fuse) {
+			self->nextthink = level.time + 0.1f;
+			return;
+		}
+		gi.dprintf("OMMINE fit result tight inuse %d state %d flat inuse %d state %d\n", tw ? 1 : 0, ts, fw ? 1 : 0,
+		           fs);
+		edict_t *probe = G_Spawn();
+		if (!probe || !MineBody(probe)) {
+			if (probe)
+				G_FreeEdict(probe);
+			gi.dprintf("OMMINE chain noseat\n");
+			gi.AddCommandString("quit\n");
+			G_FreeEdict(self);
+			return;
+		}
+		probe->solid = SOLID_NOT;
+		vec3_t point, normal, angles, tangent;
+		VectorCopy(self->pos1, point);
+		VectorCopy(self->pos2, normal);
+		vectoangles(normal, angles);
+		MineLocalToWorld(angles, 0, 1, 0, tangent);
+		VectorNormalize(tangent);
+		vec3_t ap, an, bp, bn, cp, cn;
+		bool gota = MineChainRetrace(probe, point, normal, ap, an);
+		bool gotb = false, gotc = false;
+		static const float alongb[4] = {90.0f, 70.0f, 120.0f, -90.0f};
+		for (int i = 0; i < 4 && gota && !gotb; i++) {
+			vec3_t cand;
+			VectorMA(point, alongb[i], tangent, cand);
+			gotb = MineChainRetrace(probe, cand, normal, bp, bn);
+		}
+		static const float alongc[6] = {240.0f, 280.0f, 320.0f, 400.0f, 500.0f, -280.0f};
+		for (int i = 0; i < 6 && gota && gotb && !gotc; i++) {
+			vec3_t cand;
+			VectorMA(point, alongc[i], tangent, cand);
+			if (!MineChainRetrace(probe, cand, normal, cp, cn))
+				continue;
+			vec3_t dab, dac;
+			VectorSubtract(cp, ap, dab);
+			VectorSubtract(cp, bp, dac);
+			if (VectorLength(dab) <= 220.0f || VectorLength(dac) <= 220.0f)
+				continue;
+			gotc = true;
+		}
+		if (gota && gotb && !gotc) {
+			vec3_t eye, ang;
+			VectorMA(ap, 64.0f, an, eye);
+			VectorClear(ang);
+			for (int k = 0; k < 24 && !gotc; k++) {
+				vec3_t fwd, end;
+				ang[YAW] = k * 15.0f;
+				AngleVectors(ang, fwd, NULL, NULL);
+				VectorMA(eye, 1500.0f, fwd, end);
+				trace_t tr = gi.trace(eye, vec3_origin, vec3_origin, end, probe, MASK_SOLID);
+				if (tr.fraction >= 1.0f || tr.fraction < 0.05f || tr.startsolid || !tr.ent)
+					continue;
+				if (tr.ent != world && tr.ent != g_edicts && tr.ent->solid != SOLID_BSP)
+					continue;
+				if (MinePlantOK(probe, tr.plane.normal, tr.endpos) != 0)
+					continue;
+				vec3_t da, dbv;
+				VectorSubtract(tr.endpos, ap, da);
+				VectorSubtract(tr.endpos, bp, dbv);
+				if (VectorLength(da) <= 220.0f || VectorLength(dbv) <= 220.0f)
+					continue;
+				VectorCopy(tr.endpos, cp);
+				VectorCopy(tr.plane.normal, cn);
+				gotc = true;
+			}
+		}
+		G_FreeEdict(probe);
+		if (!gota || !gotb) {
+			gi.dprintf("OMMINE chain seats a %d b %d c %d\n", gota ? 1 : 0, gotb ? 1 : 0, gotc ? 1 : 0);
+			gi.AddCommandString("quit\n");
+			G_FreeEdict(self);
+			return;
+		}
+		mine_chain_a = MineChainPlace(who, ap, an);
+		mine_chain_b = MineChainPlace(who, bp, bn);
+		mine_chain_c = gotc ? MineChainPlace(who, cp, cn) : NULL;
+		float ab = 0, ac = 0, bc = 0;
+		if (mine_chain_a && mine_chain_b) {
+			vec3_t d;
+			VectorSubtract(mine_chain_b->s.origin, mine_chain_a->s.origin, d);
+			ab = VectorLength(d);
+		}
+		if (mine_chain_a && mine_chain_c) {
+			vec3_t d;
+			VectorSubtract(mine_chain_c->s.origin, mine_chain_a->s.origin, d);
+			ac = VectorLength(d);
+		}
+		if (mine_chain_b && mine_chain_c) {
+			vec3_t d;
+			VectorSubtract(mine_chain_c->s.origin, mine_chain_b->s.origin, d);
+			bc = VectorLength(d);
+		}
+		gi.dprintf("OMMINE chain place A %d B %d C %d ab %.0f ac %.0f bc %.0f rad %.0f\n",
+		           mine_chain_a ? (int)(mine_chain_a - g_edicts) : 0,
+		           mine_chain_b ? (int)(mine_chain_b - g_edicts) : 0,
+		           mine_chain_c ? (int)(mine_chain_c - g_edicts) : 0, ab, ac, bc, MineNum(mine_radius, 16));
+		mine_chain_phase = 2;
+		self->nextthink = level.time + 0.1f;
+		return;
+	}
+	if (!mine_chain_a || !mine_chain_a->inuse) {
+		gi.dprintf("OMMINE chain noa\n");
+		gi.AddCommandString("quit\n");
+		G_FreeEdict(self);
+		return;
+	}
+	int ida = (int)(mine_chain_a - g_edicts);
+	MineFinish(mine_chain_a);
+	bool bb = mine_chain_b && mine_chain_b->inuse && mine_chain_b->classname &&
+	          !strcmp(mine_chain_b->classname, "tripmine");
+	bool cc = mine_chain_c && mine_chain_c->inuse && mine_chain_c->classname &&
+	          !strcmp(mine_chain_c->classname, "tripmine");
+	gi.dprintf("OMMINE chain after A %d B inuse %d C inuse %d Cstate %d\n", ida, bb ? 1 : 0, cc ? 1 : 0,
+	           cc ? mine_chain_c->count : -1);
+	gi.AddCommandString("quit\n");
+	G_FreeEdict(self);
+}
+
+static void TripMine_ChainTest(edict_t *ent)
+{
+	static cvar_t *chain;
+	if (!chain)
+		chain = gi.cvar("om_minechain", "0", 0);
+	if (!chain->value || mine_chain_who || !ent || !ent->client)
+		return;
+	mine_chain_who = ent;
+	mine_chain_phase = 0;
+	mine_chain_tight = NULL;
+	mine_chain_flat = NULL;
+	mine_chain_a = NULL;
+	mine_chain_b = NULL;
+	mine_chain_c = NULL;
+	edict_t *w = G_Spawn();
+	if (!w)
+		return;
+	w->classname = (char *)"minechain";
+	w->think = MineChainWatch;
+	w->timestamp = level.time + 12.0f;
+	w->nextthink = level.time + 0.1f;
+}
+
+static void TripMine_PlantTest(edict_t *ent)
+{
+	static cvar_t *plant;
+	if (!plant)
+		plant = gi.cvar("om_mineplant", "0", 0);
+	if (!plant->value || mine_plant_who || mine_chain_who || !ent || !ent->client)
+		return;
+	mine_plant_who = ent;
+	mine_plant_look = NULL;
+	mine_plant_good = NULL;
+	mine_plant_bad = NULL;
+	mine_plant_phase = 0;
+	mine_plant_shot = 0;
+	mine_plant_noted = 0;
+	edict_t *w = G_Spawn();
+	if (!w)
+		return;
+	w->classname = (char *)"mineplant";
+	w->think = MinePlantWatch;
+	w->timestamp = level.time + 12.0f;
+	w->nextthink = level.time + 0.1f;
+}
+
+static void TripMine_LampTest(edict_t *ent)
+{
+	static cvar_t *lamp;
+	if (!lamp)
+		lamp = gi.cvar("om_minelamp", "0", 0);
+	if (!lamp->value || mine_lamp_who || !ent || !ent->client)
+		return;
+	if (mine_npick < 1 && !mine_lamp_keep) {
+		gi.dprintf("OMMINE lamp none\n");
+		gi.AddCommandString("quit\n");
+		return;
+	}
+	mine_lamp_who = ent;
+	mine_lamp_shot = 0;
+	mine_lamp_look = mine_npick > 0 ? mine_pickups[0] : mine_lamp_keep;
+	edict_t *w = G_Spawn();
+	if (!w)
+		return;
+	w->classname = (char *)"minelamp";
+	w->think = MineLampWatch;
+	w->timestamp = level.time + 8.0f;
+	w->nextthink = level.time + 0.1f;
+}
+
+void TripMine_GrabTest(edict_t *ent)
+{
+	MineCvars();
+	TripMine_ChainTest(ent);
+	TripMine_PlantTest(ent);
+	TripMine_LampTest(ent);
+	static cvar_t *grab;
+	if (!grab)
+		grab = gi.cvar("om_minegrab", "0", 0);
+	if (mine_plant_who || mine_lamp_who || !grab->value || mine_grabbed || !ent || !ent->client)
+		return;
+	mine_grabbed = true;
+	int shown = 0, modeled = 0;
+	edict_t *it = NULL;
+	for (int i = 0; i < mine_npick; i++) {
+		edict_t *e = mine_pickups[i];
+		if (!e || !e->inuse)
+			continue;
+		if (e->ghoulInst)
+			modeled++;
+		if (e->solid == SOLID_TRIGGER && !(e->svflags & SVF_NOCLIENT)) {
+			shown++;
+			if (!it && e->touch)
+				it = e;
+		}
+	}
+	gi.dprintf("OMMINE grab live %d pickups %d shown %d model %d\n", MineLiveCount(), mine_npick, shown, modeled);
+	if (!it) {
+		gi.dprintf("OMMINE grab none\n");
+		gi.AddCommandString("quit\n");
+		return;
+	}
+	gi.dprintf("OMMINE grab item %s solid %d model %d at %.0f %.0f %.0f\n", it->classname ? it->classname : "-",
+	           it->solid, it->ghoulInst ? 1 : 0, it->s.origin[0], it->s.origin[1], it->s.origin[2]);
+	mine_grab_who = ent;
+	mine_grab_item = it;
+	mine_grab_hp0 = ent->health;
+	mine_grab_c0 = TripMine_CarryCount(ent);
+	mine_grab_noted = false;
+	mine_hud_shots = 0;
+	mine_hud_nexts = 0;
+	mine_hud_ready = 0;
+	mine_hud_quit = 0;
+	VectorCopy(it->s.origin, ent->s.origin);
+	ent->s.origin[2] += 24;
+	VectorClear(ent->velocity);
+	for (int i = 0; i < 3; i++)
+		ent->client->ps.pmove.origin[i] = (short)(ent->s.origin[i] * 8);
+	gi.linkentity(ent);
+	G_TouchTriggers(ent);
+	edict_t *w = G_Spawn();
+	if (!w)
+		return;
+	w->classname = (char *)"minegrab";
+	w->think = MineGrabWatch;
+	w->fuse = level.time + 0.6f;
+	w->timestamp = level.time + 15.0f;
+	w->nextthink = level.time + 0.1f;
+}
+
+void TripMine_Throw(edict_t *ent)
+{
+	if (!ent)
+		return;
+	vec3_t fwd, right, up, vel, start;
+	AngleVectors(ent->client ? ent->client->v_angle : ent->s.angles, fwd, right, up);
+	VectorScale(fwd, 410, vel);
+	VectorMA(vel, 160, up, vel);
+	VectorCopy(ent->s.origin, start);
+	start[2] += ent->viewheight ? ent->viewheight : 24;
+	edict_t *m = G_Spawn();
+	if (!m)
+		return;
+	MineThrowBody(m, ent, start, vel, true);
+}
+
+void TripMine_TestPlayer(edict_t *ent)
+{
+	MineCvars();
+	static cvar_t *test;
+	if (!test)
+		test = gi.cvar("om_minetest", "0", 0);
+	if (!test->value || mine_tested || !ent || !ent->client)
+		return;
+	mine_tested = true;
+	if (ent->client->spawnprotect_time > level.time)
+		ent->client->spawnprotect_time = 0;
+	vec3_t eye, ang;
+	VectorCopy(ent->s.origin, eye);
+	eye[2] += ent->viewheight ? ent->viewheight : 24;
+	VectorCopy(ent->client->v_angle, ang);
+	ang[PITCH] = 0;
+	bool found = false;
+	vec3_t hit, normal;
+	for (int k = 0; k < 8 && !found; k++) {
+		vec3_t fwd, end;
+		ang[YAW] += 45;
+		AngleVectors(ang, fwd, NULL, NULL);
+		VectorMA(eye, 256, fwd, end);
+		trace_t tr = gi.trace(eye, vec3_origin, vec3_origin, end, ent, MASK_SOLID);
+		if (tr.fraction < 1.0f && tr.fraction > 0.25f && tr.ent == g_edicts) {
+			VectorCopy(tr.endpos, hit);
+			VectorCopy(tr.plane.normal, normal);
+			found = true;
+		}
+	}
+	if (!found) {
+		gi.dprintf("OMMINE test nowall\n");
+		return;
+	}
+	vec3_t start, vel;
+	VectorMA(hit, 36, normal, start);
+	VectorScale(normal, -280, vel);
+	edict_t *m = G_Spawn();
+	if (!m)
+		return;
+	MineThrowBody(m, ent, start, vel, false);
+	gi.dprintf("OMMINE test thrown at %.0f %.0f %.0f\n", hit[0], hit[1], hit[2]);
+}
+
+/* 0.6 s of the held blue frame, then 0.2 s with the sprite hidden. Only a plastid that is actually sitting
+   there: a respawn fade keeps its own sequence until the item is solid again. */
+static void MineBlinkThink(edict_t *self)
+{
+	bool on = ((int)(level.time * 5.0f) & 3) != 0;
+	for (int i = 0; i < mine_npick; i++) {
+		edict_t *e = mine_pickups[i];
+		if (!e || !e->inuse || !e->ghoulInst || !e->classname || strcmp(e->classname, "item_equip_c4"))
+			continue;
+		if ((e->svflags & SVF_NOCLIENT) || e->solid != SOLID_TRIGGER)
+			continue;
+		MineHoldBright(e);
+		ghoul::IGhoulObject *obj = e->ghoulInst->GetGhoulObject();
+		if (obj && mine_lamp_partobj != obj) {
+			mine_lamp_partobj = obj;
+			mine_lamp_part = obj->FindPart("SPRITEBALL");
+			gi.dprintf("OMMINE lamp part %d\n", (int)mine_lamp_part);
+		}
+		if (mine_lamp_part)
+			e->ghoulInst->SetPartOnOff(mine_lamp_part, on);
+	}
+	self->nextthink = level.time + 0.05f;
+}
+
+void TripMine_ClaimPlastids(void)
+{
+	TripMine_Reset();
+	MineCvars();
+	static cvar_t *rep;
+	if (!rep)
+		rep = gi.cvar("om_mine_replace", "1", 0);
+	edict_t *list[256];
+	int n = 0;
+	for (int i = 1; i < globals.num_edicts; i++) {
+		edict_t *e = &g_edicts[i];
+		if (!e->inuse || !e->classname || strcmp(e->classname, "item_equip_c4"))
+			continue;
+		if (level.precache_all)
+			continue;
+		if (n < (int)(sizeof(list) / sizeof(list[0])))
+			list[n++] = e;
+	}
+	/* Spawn order, no shuffle. Index 1, 3, 5, ... is a mine. Index 0 stays a plastid, so one plastid stays one. */
+	int mines = 0;
+	bool replace = rep && rep->value;
+	for (int i = 0; i < n; i++) {
+		if (replace && (i & 1)) {
+			MineMakePickup(list[i]);
+			mines++;
+		} else {
+			if (!mine_lamp_keep)
+				mine_lamp_keep = list[i];
+			mine_kept++;
+			gi.dprintf("OMMINE keep %d at %.0f %.0f %.0f\n", mine_kept, list[i]->s.origin[0], list[i]->s.origin[1],
+			           list[i]->s.origin[2]);
+		}
+	}
+	if (mines > 0) {
+		edict_t *w = G_Spawn();
+		if (w) {
+			w->classname = (char *)"mineblink";
+			w->svflags |= SVF_NOCLIENT;
+			w->think = MineBlinkThink;
+			w->nextthink = level.time + 0.05f;
+		}
+	}
+	gi.dprintf("OMMINE share plastids %d mines %d kept %d\n", n, mines, n - mines);
+	TripMine_Report();
 }

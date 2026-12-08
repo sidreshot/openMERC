@@ -453,6 +453,15 @@ CL_SoF_CalcViewValues(void)
 	remote_prev.type = x->remote_type;
 	remote_prev.ent = x->remote_ent;
 
+	{
+		extern int CL_OmLookAngles(vec3_t ang);
+
+		if (CL_OmLookAngles(cl.refdef.viewangles))
+		{
+			/* the proof view, after prediction and the remote camera */
+		}
+	}
+
 	AngleVectors(cl.refdef.viewangles, cl.v_forward, cl.v_right, cl.v_up);
 
 	/* 6: field of view, interpolated only for the scope camera or without

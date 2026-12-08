@@ -26,7 +26,7 @@ int AmmoByName(const char *name)
 
 int ItemByName(const char *name)
 {
-    for (int i = 1; i <= 6; i++)
+    for (int i = 1; i <= IT_LM; i++)
         if (kItemNames[i] && !Q_stricmp(name, kItemNames[i]))
             return i;
     return 0;
@@ -142,7 +142,7 @@ void Inventory::SaveToCvars(bool addClips, int health)
         cbuf("set %s %d a;", kAmmoNames[a], st.ammo[a]);
     for (int i = 0; i < NUM_ISLOTS; i++) {
         const ItemSlot &s = st.items[i];
-        if (s.type > 0 && s.type <= 6 && s.count > 0)
+        if (s.type > 0 && s.type <= IT_LM && kItemNames[s.type] && s.count > 0)
             cbuf("set %s %d i;", kItemNames[s.type], s.count);
     }
     cbuf("set %s %d i;", "armor", st.armor);
@@ -222,7 +222,7 @@ void Inventory::WriteInfo(char *out, bool weapons, bool ammo, bool items, bool a
     if (items) {
         for (int i = 0; i < NUM_ISLOTS; i++) {
             const ItemSlot &s = st.items[i];
-            if (s.type > 0 && s.type <= 6) {
+            if (s.type > 0 && s.type <= IT_LM && kItemNames[s.type]) {
                 _snprintf(part, sizeof(part), "%s\\%d\\", kItemNames[s.type], s.count);
                 add(part);
             }

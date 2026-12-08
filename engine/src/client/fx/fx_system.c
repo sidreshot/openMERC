@@ -2274,6 +2274,7 @@ CLFX_ClearState(void)
 	CLFX_Init();
 	FX_ClearRunning();
 	FX_ClearParticles();
+	CLFX_MineLaserReset();
 	FX_ClearDecals();
 	FX_ClearDebris();
 	FX_ClearTempState();

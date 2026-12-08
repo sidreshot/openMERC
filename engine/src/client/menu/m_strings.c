@@ -152,6 +152,95 @@ MSP_Host_f(void)
 		return;
 	}
 
+	/* Capture the flag, Control and Conquer only exist on the maps that ship the
+	   bases. A deathmatch map (the last start was dm/nycdm1) has neither flags
+	   nor a team colour. Prefer the same city's matching map, then a known one. */
+	{
+		const char *kind = NULL;
+		char mapped[MAX_QPATH];
+
+		if ((int)mode == 4)
+		{
+			kind = "ctf";
+		}
+		else if ((int)mode == 6)
+		{
+			kind = "con";
+		}
+		else if ((int)mode == 7)
+		{
+			kind = "ctb";
+		}
+
+		if (kind && !strstr(mapn, kind))
+		{
+			const char *base = strrchr(mapn, '/');
+			char prefix[64];
+			char *cut;
+			int n;
+			qboolean found = false;
+
+			base = base ? base + 1 : mapn;
+			Q_strlcpy(prefix, base, sizeof(prefix));
+			cut = strstr(prefix, "dm");
+
+			if (!cut)
+			{
+				cut = strstr(prefix, "ctf");
+			}
+
+			if (!cut)
+			{
+				cut = strstr(prefix, "con");
+			}
+
+			if (!cut)
+			{
+				cut = strstr(prefix, "ctb");
+			}
+
+			if (cut)
+			{
+				*cut = 0;
+			}
+
+			for (n = 1; n <= 3 && !found; n++)
+			{
+				char path[MAX_QPATH];
+
+				Com_sprintf(mapped, sizeof(mapped), "dm/%s%s%d", prefix, kind, n);
+				Com_sprintf(path, sizeof(path), "maps/%s.bsp", mapped);
+
+				if (FS_FileExists(path))
+				{
+					found = true;
+				}
+			}
+
+			if (!found)
+			{
+				const char *fallback = (int)mode == 6 ? "dm/irqcon1" :
+					(int)mode == 7 ? "dm/irqctb1" : "dm/nycctf1";
+				char path[MAX_QPATH];
+
+				Com_sprintf(path, sizeof(path), "maps/%s.bsp", fallback);
+
+				if (FS_FileExists(path))
+				{
+					Q_strlcpy(mapped, fallback, sizeof(mapped));
+					found = true;
+				}
+			}
+
+			if (found)
+			{
+				Com_Printf("%s has no %s bases, starting %s\n", mapn, kind, mapped);
+				Cvar_Set("menu_map", mapped);
+				mapn = Cvar_VariableString("menu_map");
+			}
+		}
+	}
+
 	Cvar_SetValue("menu_bots", bots);
 	Cvar_SetValue("maxclients", 34);
 	Cvar_SetValue("menu_maxclients", 34);

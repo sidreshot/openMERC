@@ -102,11 +102,87 @@ GL3_PushDlights(void)
 	for (i = 0; i < r_newrefdef.num_dlights; i++, l++)
 	{
 		gl3UniDynLight* udl = &gl3state.uniLightsData.dynLights[i];
-		R_MarkLights(l, 1 << i, gl3_worldmodel->nodes, r_dlightframecount, GL3_MarkSurfaceLights);
+
+		/* A negative intensity is one end of a beam. It is not a point, so it does not mark faces. */
+		if (l->intensity >= 0.0f)
+		{
+			R_MarkLights(l, 1 << i, gl3_worldmodel->nodes, r_dlightframecount, GL3_MarkSurfaceLights);
+		}
+		else
+		{
+			static int beamlogged;
+
+			if (!beamlogged)
+			{
+				beamlogged = 1;
+				R_Printf(PRINT_ALL, "OMBEAM %.0f %.0f %.0f i %.0f c %.2f %.2f %.2f\n",
+					l->origin[0], l->origin[1], l->origin[2], l->intensity,
+					l->color[0], l->color[1], l->color[2]);
+			}
+		}
 
 		VectorCopy(l->origin, udl->origin);
 		VectorCopy(l->color, udl->color);
 		udl->intensity = l->intensity;
+	}
+
+	/* The tripmine beam is not in the dlight list: that list is also given to Ghoul.
+	   om_beam is "ax ay az bx by bz radius intensity", up to two beams. A negative
+	   intensity in the uniform is the segment, and the world shader lights from it. */
+	{
+		static cvar_t *beam;
+		static int beamlogged;
+		float v[16];
+		int n, k, got;
+
+		if (!beam)
+		{
+			beam = ri.Cvar_Get("om_beam", "", 0);
+		}
+
+		got = 0;
+
+		if (beam->string && beam->string[0])
+		{
+			got = sscanf(beam->string,
+				"%f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f",
+				&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7],
+				&v[8], &v[9], &v[10], &v[11], &v[12], &v[13], &v[14], &v[15]);
+		}
+
+		n = i;
+
+		for (k = 0; (k + 8 <= got) && (n + 2 <= MAX_DLIGHTS); k += 8)
+		{
+			gl3UniDynLight *a = &gl3state.uniLightsData.dynLights[n];
+			gl3UniDynLight *b = &gl3state.uniLightsData.dynLights[n + 1];
+
+			a->origin[0] = v[k + 0];
+			a->origin[1] = v[k + 1];
+			a->origin[2] = v[k + 2];
+			a->color[0] = 0.08f;
+			a->color[1] = 0.35f;
+			a->color[2] = 1.0f;
+			a->intensity = -fabsf(v[k + 6]);
+			b->origin[0] = v[k + 3];
+			b->origin[1] = v[k + 4];
+			b->origin[2] = v[k + 5];
+			b->color[0] = 0.08f;
+			b->color[1] = 0.35f;
+			b->color[2] = 1.0f;
+			b->intensity = -fabsf(v[k + 7]);
+			n += 2;
+
+			if (!beamlogged)
+			{
+				beamlogged = 1;
+				R_Printf(PRINT_ALL, "OMBEAM %.0f %.0f %.0f -> %.0f %.0f %.0f r %.0f i %.0f\n",
+					v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5], v[k + 6], v[k + 7]);
+			}
+		}
+
+		gl3state.uniLightsData.numDynLights = n;
+		i = n;
 	}
 
 	assert(MAX_DLIGHTS == 32 && "If MAX_DLIGHTS changes, remember to adjust the uniform buffer definition in the shader!");

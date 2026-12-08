@@ -185,8 +185,12 @@ struct Bot {
 	vec3_t enemy_last_pos;
 	float view_yaw, view_pitch;
 	float yaw_goal;
-	int aim_err;
-	float aim_smooth; /* the offset actually on the view; aim_err eases into it */
+	int aim_err;          /* held yaw offset, tenths of a degree */
+	float aim_smooth;     /* the offset actually on the view; aim_err eases into it */
+	int aim_pitch_err;    /* held pitch offset, tenths of a degree */
+	float aim_pitch;
+	edict_t *aim_who;     /* who the reaction timer belongs to */
+	float shoot_after;    /* do not fire before this; a new target is not an instant shot */
 	float last_bear;  /* last yaw of the line to the enemy */
 	float bear_swing; /* how far that line moved since the previous think */
 	float aim_err_timer;
@@ -194,6 +198,7 @@ struct Bot {
 	int strafe;              /* 1 right, -1 left, 0 none */
 	float strafe_switch;
 	float strafe_pause_until;
+	float yield_until;       /* do not step around the player ahead again before this */
 	bool retreating;
 	/* last-sighting chase */
 	int chase_stage;         /* 0 none, 1 back to last fight spot, 2 to the enemy's last position */

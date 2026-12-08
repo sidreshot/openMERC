@@ -217,6 +217,27 @@ static bool CreateBot(int slot)
 	g_bot_pers[b->pers].uses++;
 	BotStrCpy(b->userinfo, g_bot_pers[b->pers].userinfo, sizeof(b->userinfo));
 	b->team = atoi(g_slots[slot].team->string);
+	/* a slot team of 0 is "no choice". Capture the flag, Control and Conquer then
+	   read a missing key as blue, so a full server is one colour and there is no match.
+	   Fill the smaller side. 1 and 2 from the slot are kept. */
+	{
+		int mode = deathmatch ? (int)deathmatch->value : 0;
+		if (b->team != 1 && b->team != 2 && (mode == 4 || mode == 6 || mode == 7)) {
+			int blue = 0, red = 0;
+			for (int i = 1; i <= game.maxclients; i++) {
+				gclient_t *c = g_edicts[i].client;
+				if (!c || !c->pers.connected)
+					continue;
+				if (c->resp.team == 1)
+					blue++;
+				else if (c->resp.team == 2)
+					red++;
+			}
+			b->team = blue <= red ? 1 : 2;
+		}
+		if (b->team == 1 || b->team == 2)
+			Info_SetValueForKey(b->userinfo, "team_red_blue", b->team == 1 ? "0" : "1");
+	}
 	b->walk_dir = 1;
 	b->roam_ds = 1; /* remembered roaming pair starts as (0, increasing) (SPEC-AMEND-005 G5.8) */
 
@@ -233,6 +254,8 @@ static bool CreateBot(int slot)
 	ClientUserinfoChanged(ent, ui, false);
 	cl->pers.connected = true;
 	ClientBegin(ent);
+	if (b->team == 1 || b->team == 2)
+		gi.dprintf("%s on %s\n", ent->client->pers.netname, b->team == 1 ? "blue" : "red");
 	b->idle_chat_time = level.time + gix.flrand(75, 100);
 	b->view_yaw = ent->s.angles[YAW];
 	b->last_weapon = BotCurWeapon(ent);

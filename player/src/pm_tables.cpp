@@ -54,10 +54,10 @@ const int kAmmoMax[NUM_AMMO] = {0, 6, 90, 200, 50, 300, 20, 150, 60, 100, 0};
 const int kAmmoPickup[NUM_AMMO][2] = {{0, 0}, {1, 1}, {4, 9}, {5, 8}, {2, 4}, {15, 20},
                                       {1, 3}, {5, 10}, {5, 10}, {5, 10}, {0, 0}};
 
-const char *const kItemNames[8] = {NULL, "fpak", "c4", "goggles", "claymore", "medkit", "grenade", NULL};
-const char *const kItemDisplay[8] = {"", "Flash Packs", "C4", "Light Amplification Goggles", "Claymore", "Medkit",
-                                     "Grenade", "Flag"};
-const int kItemStringId[8] = {0, 0x301, 0x300, 0x303, 0x304, 0x335, 0x336, 0x339};
+const char *const kItemNames[9] = {NULL, "fpak", "c4", "goggles", "claymore", "medkit", "grenade", NULL, "lm"};
+const char *const kItemDisplay[9] = {"", "Flash Packs", "C4", "Light Amplification Goggles", "Claymore", "Medkit",
+                                     "Grenade", "Flag", "LM"};
+const int kItemStringId[9] = {0, 0x301, 0x300, 0x303, 0x304, 0x335, 0x336, 0x339, 0x300};
 
 /* SPEC-601 Behaviour 5 */
 const int kBestSafe[12] = {11, 9, 5, 4, 8, 2, 3, 6, 1, 10, 7, 12};
