@@ -8,7 +8,10 @@ Why an archive: loose files in `base\` rank below every archive (SPEC-300), so r
 from an extra `.pak`; extra archives are scanned after `pak0..pak9` in directory order, `zz_` sorts after
 `zmain`/`zsond`, and the name does not end in `PAK<digit>.PAK`.
 
-No file of the original game is ever placed here (CLEANROOM.md). Pages reuse stock string references
+No file of the original game is ever placed here (CLEANROOM.md). The seven
+`textures/sprites/om*.m32` files are openMERC's own impact sprites (chip, fleck, dust,
+vista). `.gitignore` keeps every other `*.m32` out, because those belong to the game.
+Pages reuse stock string references
 (`^MENU_VIDEO_RESOLUTION^` ...) so localised installs keep their language for them; new concepts have
 their own package `strip/menu_omvideo.sp` (ID 199, English in every slot).
 

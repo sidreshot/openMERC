@@ -2,6 +2,14 @@
 *.pak
 *.bsp
 *.m32
+# openMERC's own impact sprites. Every other .m32 is a game texture and stays out.
+!data/base/textures/sprites/omchip.m32
+!data/base/textures/sprites/omchipb.m32
+!data/base/textures/sprites/omfleck.m32
+!data/base/textures/sprites/omfleckb.m32
+!data/base/textures/sprites/omsmk.m32
+!data/base/textures/sprites/omvista.m32
+!data/base/textures/sprites/omvistab.m32
 *.ghb
 *.adp
 __pycache__/
