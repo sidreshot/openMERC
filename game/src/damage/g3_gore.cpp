@@ -75,10 +75,7 @@ void Gore_LevelStart(void)
 	// SPEC-760 B1.3 step 3 "reset bodies": every body of the previous level is released here (bodies of players and
 	// corpses were destroyed before the entities were cleared; AI-owned ones are released now, their AI objects
 	// are released by om_ai::LevelStart without touching them)
-	int live = Body_Count();
 	Body_ReleaseAll();
-	if (G3_Cvar("g3_debug") != 0) // OpenMerc diagnostic
-		G3_Printf("G3: level start released %d bodies\n", live);
 	G3G_ResetModels();
 	G3_ResetHint();
 	g3_gibCounter = 0;

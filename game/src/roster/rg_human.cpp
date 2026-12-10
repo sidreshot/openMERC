@@ -45,7 +45,9 @@ static const char *rg_female_levels[33] = {
 	NULL, "fem_npc", "fem_npc", "fem_npc", "fem_shot", NULL, "fem_shot", "fem_shot", "fem_arm", "fem_arm",
 	"fem_arm"};
 static const char *rg_meso_levels[33] = {
-	"meso", "meso_tut1", "meso_nyc", "meso_tsr2", "meso_train", "meso_kos1", "meso_kos2", "meso_kos3",
+	/* 0: a map that matches no campaign id (every dm/ map). There is no meso.ghb in the pak, so the
+	   old name built an empty ghoul object and no limb could sever. meso_nyc is the body tsr1 uses. */
+	"meso_nyc", "meso_tut1", "meso_nyc", "meso_tsr2", "meso_train", "meso_kos1", "meso_kos2", "meso_kos3",
 	"meso_sib1", "meso_sib2", "meso_sib3", "meso_irq1a", "meso_irq2a", "meso_irq3a", "meso_nyc1", "meso_nyc2",
 	"meso_nyc3", "meso_sud1", "meso_sud2", "meso_sud3", "meso_tok1", "meso_tok2", "meso_tok3", "meso_irq1b",
 	"meso_irq2b", "meso_irq3b", "meso_cas1", "meso_cas2", "meso_cas3", "meso_cas4", "meso_arm", "meso_arm",

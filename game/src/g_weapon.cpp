@@ -362,7 +362,21 @@ static void GlassHit(edict_t *ent, edict_t *other, csurface_t *surf)
 static edict_t *g_shotowner;
 static vec3_t g_shotstart, g_shotdir;
 static int g_shotmesh; /* 1 when the accepted body hit the posed mesh */
+static int g_locatedEnt = -1; /* body whose mesh this bullet filled, else -1 */
+void G3_ResetHint(void);
 void G3FX_BloodSplat(const vec3_t point, const vec3_t dir, edict_t *ignore);
+
+/* A spread hit reuses the last zone of any body. After one arm is off that chain
+   stays on the severed limb and a shotgun on the corpse never reaches a leg.
+   A corpse the centre bullet did not just locate starts from the lying estimate. */
+static void CorpseFreshSpread(edict_t *targ)
+{
+	if (!targ || targ->solid != SOLID_CORPSE)
+		return;
+	if (g_locatedEnt >= 0 && targ == &g_edicts[g_locatedEnt])
+		return;
+	G3_ResetHint();
+}
 
 static int ShotFilter(trace_t *tr)
 {
@@ -554,6 +568,7 @@ static void BulletGlassWaterPass(edict_t *ent, int a, const vec3_t start, const 
 static void FireBullet(edict_t *ent, int a, const vec3_t start_in, const vec3_t dir, float rangefactor = 3)
 {
 	vec3_t start, end;
+	g_locatedEnt = -1;
 	VectorCopy(start_in, start);
 	int range = AttackRange(a);
 	float len = range == 128 ? 256.0f : range * rangefactor;
@@ -601,23 +616,24 @@ static void FireBullet(edict_t *ent, int a, const vec3_t start_in, const vec3_t 
 	int meshflag = 0;
 	if (tr.ent && tr.ent != world && tr.ent->takedamage && !g_attack_nodamage &&
 	    CharacterShotHurts(ent, tr.ent, start, tr.endpos)) {
-		/* A projectile flag forces the mesh-hit list. At arm's length that list is empty: the
-		   muzzle is inside the body, or the pose has a gap on the crosshair, and the damage
-		   model then deals nothing. Without the flag the bullet is a spread hit and it lands.
-		   Farther away the mesh list stays the hit. */
+		/* A projectile flag forces the mesh-hit list. Keep it when that list is real, at any
+		   range: the zone is the part under the crosshair, including a limb on a body on
+		   the floor. A miss still drops the flag. The old close-range drop did that even
+		   after a hit, so every shotgun inside 128 became the previous limb's spread and
+		   the chain never left the arm that was already off. */
 		int use = flags | 0x200;
+		int located = 0;
 		if (tr.ent->client || (tr.ent->svflags & SVF_MONSTER)) {
-			vec3_t chest, gap;
-			bool in = true;
-			VectorCopy(tr.ent->s.origin, chest);
-			chest[2] += 28;
-			VectorSubtract(start, chest, gap);
-			for (int i = 0; i < 3; i++)
-				if (start[i] < tr.ent->absmin[i] - 12 || start[i] > tr.ent->absmax[i] + 12)
-					in = false;
-			if (in || VectorLength(gap) < 128.0f || (tr.ent->client && !g_shotmesh))
+			vec3_t nd;
+			VectorCopy(dir, nd);
+			if (VectorNormalize(nd) > 0)
+				located = Dmg_ShotFill(tr.ent, start, nd, 8192);
+			if (located <= 0)
 				use = flags & ~0x200;
 		}
+		g_locatedEnt = located > 0 ? (int)(tr.ent - g_edicts) : -1;
+		if (!(use & 0x200))
+			CorpseFreshSpread(tr.ent);
 		meshflag = (use & 0x200) ? 1 : 0;
 		T_Damage(tr.ent, ent, ent, dir, tr.endpos, start, dmg, dmg, use, attacks[a].mod);
 		/* a mesh miss has no wound. The box hit still has to show blood, or the shot looks lost. */
@@ -736,6 +752,7 @@ static void FireShotgun(edict_t *ent, const vec3_t start_in, const vec3_t dir)
 		}
 	}
 	for (int k = 0; k < nh; k++) {
+		CorpseFreshSpread(hits[k]);
 		if (ent->client) {
 			T_Damage(hits[k], ent, ent, dir, hits[k]->s.origin, start, 14 * counts[k], 100, attacks[11].flags,
 			         MOD_SHOTGUN);
