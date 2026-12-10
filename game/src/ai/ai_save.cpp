@@ -706,7 +706,14 @@ static void ReadAll(bool with_external)
 				ai->queue.push_back(it->second);
 		}
 		edict_t *e = ai->owner;
-		if (with_external && e && pre.ok)
+		/* The slot was cleared at the start of this read. AITA is applied through
+		   VEH(e), which looks at e->ai, so the new vehicle has to be linked first.
+		   Otherwise the machine-gun flag is thrown away and a tank or snowcat
+		   that was shooting stays quiet after the load. A save with no AITA still
+		   comes through here so the guns are pointed at the restored bolt-ons. */
+		if (e && e->inuse && vehicle)
+			e->ai = ai;
+		if (with_external && e && (pre.ok || vehicle))
 			Roster_ReadVehicleChunks(e, 0, PreRead, &pre);
 		if (with_external && e)
 			Roster_ReadVehicleChunks(e, 1, RosterRead, nullptr);

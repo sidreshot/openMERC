@@ -227,6 +227,8 @@ static void veh_MachineGun(edict_t *ent, RgVehicle *v)
 		}
 		float s = (5 - T) * 0.05f;
 		vec3_t d;
+		if (rg_cvar("rg_trace") > 1)
+			rg_Trace("rg: %.1f vehicle %d mg shot t %.2f L %.2f\n", level.time, (int)(ent - g_edicts), t, L);
 		if (ok1 && !b1) {
 			VectorCopy(d1, d);
 			veh_Spread(d, s);
@@ -747,6 +749,40 @@ static int get32(const uint8_t *b, int off)
 	return v;
 }
 
+/* The Ghoul tree is restored by the save, but this AI object is new: its turret,
+   gun and aim pointers are null and snowcat is false, so Think takes the tank
+   machine-gun path and fires nothing. Point them at the bolt-ons already on the
+   entity. Does not touch the AITA fields (mg_on, burst, target). */
+static void veh_Rebind(edict_t *ent, RgVehicle *v)
+{
+	bool sc = ent->ai && ent->ai->type_code == om_ai::TYPE_SNOWCAT;
+	IGhoulInst *hull = ent->ghoulInst;
+	v->ent = ent;
+	v->snowcat = sc;
+	v->turret = v->cannon = v->mount = v->mgun = v->gun1 = v->gun2 = NULL;
+	if (hull) {
+		if (sc) {
+			v->turret = rg_ChildOnBolt(hull, "DUMMY03");
+			v->gun1 = v->turret ? rg_ChildOnBolt(v->turret, "DUMMY01") : NULL;
+			v->gun2 = v->turret ? rg_ChildOnBolt(v->turret, "DUMMY02") : NULL;
+		} else {
+			v->turret = rg_ChildOnBolt(hull, "bolt_turret");
+			v->cannon = v->turret ? rg_ChildOnBolt(v->turret, "bolt_canon") : NULL;
+			v->mount = v->turret ? rg_ChildOnBolt(v->turret, "bolt_machine_gun") : NULL;
+			v->mgun = v->mount ? rg_ChildOnBolt(v->mount, "DUMMY01") : NULL;
+		}
+		rg_AimInit(&v->aturret, v->turret, hull, sc ? "DUMMY03" : "bolt_turret");
+		rg_AimInit(&v->acannon, v->cannon, v->turret, "bolt_canon");
+		rg_AimInit(&v->amount, v->mount, v->turret, "bolt_machine_gun");
+		rg_AimInit(&v->amgun, v->mgun, v->mount, "DUMMY01");
+		rg_AimInit(&v->agun1, v->gun1, v->turret, "DUMMY01");
+		rg_AimInit(&v->agun2, v->gun2, v->turret, "DUMMY02");
+	}
+	Body_VehicleAimParams(ent, v->params);
+	if (!v->turret || (sc ? !v->gun2 : !v->mgun))
+		gi.dprintf("vehicle: load did not find the guns on %s\n", ent->classname ? ent->classname : "?");
+}
+
 void rg_VehicleWrite(edict_t *ent, roster_chunk_write_t w, void *ctx)
 {
 	RgVehicle *v = VEH(ent);
@@ -771,8 +807,13 @@ bool rg_VehicleRead(edict_t *ent, roster_chunk_read_t r, void *ctx)
 {
 	RgVehicle *v = VEH(ent);
 	uint8_t b[52];
-	if (!v || !r(ctx, "AITA", b, sizeof(b)))
+	if (!v)
 		return false;
+	veh_Rebind(ent, v);
+	if (!r(ctx, "AITA", b, sizeof(b))) {
+		v->lof = true; /* spawn default when the chunk is absent */
+		return false;
+	}
 	v->idcounter = get32(b, 0);
 	v->curid = get32(b, 4);
 	int k = get32(b, 8);
