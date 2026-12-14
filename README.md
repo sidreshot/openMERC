@@ -17,6 +17,8 @@ Ready-made packages for Windows (`openMERC-<version>-win32.zip`) and Linux x86_6
 Each archive goes straight into your Soldier of Fortune folder; the release notes and `openMERC-README.txt` explain
 the rest. Both are built from the tagged commit by the [build workflow](.github/workflows/build.yml).
 
+The Android version is available on [RuStore](https://www.rustore.ru/catalog/app/com.openmerc.game).
+
 ## You need your own copy of the game
 
 openMERC contains **no files of the original game**. You need a legally owned copy of Soldier of Fortune (the GOG
@@ -192,6 +194,8 @@ openMERC - открытый (GPL v2) движок для **Soldier of Fortune** 
 лежат на странице [Releases](https://github.com/sidreshot/openMERC/releases). Архив распаковывается прямо в папку
 Soldier of Fortune; остальное - в описании релиза и в `openMERC-README.txt`. Обе сборки собираются из коммита с
 тегом [сборочным workflow](.github/workflows/build.yml).
+
+Версия для Android опубликована в [RuStore](https://www.rustore.ru/catalog/app/com.openmerc.game).
 
 ### Нужна своя копия игры
 
