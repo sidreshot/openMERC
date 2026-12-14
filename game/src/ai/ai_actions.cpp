@@ -12,6 +12,12 @@ namespace om_ai {
 
 bool IsDyingClass(int cls) { return cls == 3 || cls == 4 || cls == 5; }
 
+/* A/B switch for the old directional corpse shove. The measured corpse
+ * placement path is the default; keeping this opt-in preserves a direct
+ * comparison with the previous behaviour without making a body travel along
+ * a nearby wall. */
+static cvar_t *om_corpse_wallpush;
+
 /* ------------------------------------------------------------------------------------------------------------------
  * common record and life cycle (A1)
  * ---------------------------------------------------------------------------------------------------------------- */
@@ -664,6 +670,11 @@ public:
 		Step(ent, ai, false, true);
 		if (!ent->inuse || ent->ai != ai)
 			return false;
+		if (!om_corpse_wallpush)
+			om_corpse_wallpush = gi.cvar("om_corpse_wallpush", "0", 0);
+		/* The old death's root-motion wall shove is opt-in. The measured corpse
+		   placement below handles the posed mesh without walking a supported body. */
+		if (om_corpse_wallpush && om_corpse_wallpush->value) {
 		/* the death's root motion and the blown-back velocity push the mesh into the wall and into the
 		   corpse already there. The clip box is only the origin; the body lies about 52 units behind it. */
 		{
@@ -708,6 +719,7 @@ public:
 					VectorMA(ent->s.origin, (32.0f - len) * 0.5f, d, ent->s.origin);
 			}
 			gi.linkentity(ent);
+		}
 		}
 		if (b->AnimDone() && !notified)
 			notified = 1;

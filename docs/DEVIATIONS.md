@@ -131,6 +131,9 @@ thunderstorm on jpn2".
   frame, by a box trace. At rest it is settled three more times (up to 40 units) before the blood pool. Death choice
   (DeathFits) sweeps a 24-wide box at two heights along the fall: a sideways death needs room on both sides (56).
   Original: none of this; bodies fell and stayed half inside walls. Off in cinematics.
+- **Directional corpse wall shove** (ai_actions.cpp DyingAction): the old facing-based fallback could move a supported
+  corpse along a nearby wall for several frames. It is now off by default; `om_corpse_wallpush 1` restores that path for
+  A/B comparison. The measured settle/placement path remains active.
 - **Death waiting in the air** (ai_actions.cpp DyingAction, g3_human.cpp CorpseState, g_phys.cpp OM_SettleDeadBody):
   a death animation that reaches its "in air" note pauses until the body lands, or for 2 s, and the corpse freeze
   (7 s) waits for a real death pose. A prop box with an upward face is a floor, including the subway train the sabre
