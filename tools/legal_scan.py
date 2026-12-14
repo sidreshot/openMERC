@@ -11,7 +11,9 @@
 # separately as "third-party" and does not fail the scan.
 #
 # usage: legal_scan.py [root] [--export] [--min-array N] [--json out.json]
-# exit status: 0 clean, 1 findings
+# exit status: 0 no unresolved findings, 1 findings (not a legal verdict)
+# A reviewed source-layout table is reported as verified-generated only after its
+# exact content, reviewed source inputs and both compiler ABIs pass verification.
 import argparse
 import json
 import fnmatch
@@ -45,6 +47,11 @@ MARKER_OK = ["CLEANROOM.md", "docs/PLAN.md", "docs/STATUS.md", "docs/process/*",
              "docs/impl/LEGAL-tables.md", "docs/private/*", "README.md", "THIRD_PARTY.md", "tools/spec_gate.py",
              "tools/approve_spec.py"]
 
+# No filename-only exemption: unknown review ids, changed bytes/inputs or a missing
+# verifier/compiler fail closed. Markers are still scanned. See docs/impl/LEGAL-tables.md.
+REVIEWED_TABLES = {"game/src/save/save_i386_layout.h": "openmerc-save-layout-v1"}
+NON_FAILING = ("third-party", "review", "verified-generated")
+
 NUM = r"(?:0x[0-9a-fA-F]+[uUlL]*|-?\d+\.\d*(?:[eE][-+]?\d+)?f?|-?\d+[uUlL]*)"
 NUMROW = re.compile(r"^\s*(?:\{\s*)?" + NUM + r"(?:\s*,\s*" + NUM + r"){3,}\s*,?\s*(?:\}\s*,?)?\s*(?://.*|/\*.*\*/)?$")
 HEXROW = re.compile(r"(?:\b[0-9a-f]{8}\b[\s\t]+){2,}[0-9a-f]{8}\b")
@@ -67,6 +74,23 @@ def tracked(root):
         return [str(p.relative_to(root)).replace("\\", "/") for p in root.rglob("*") if p.is_file()]
 
 
+def apply_table_review(root, rel, review, findings):
+    try:
+        from verify_save_layout import REVIEW_ID, TABLE, verify
+        if rel != TABLE or review != REVIEW_ID:
+            raise ValueError("unknown reviewed-table record")
+        evidence = verify(root)
+    except Exception as exc:
+        findings.append({"kind": "finding", "file": rel, "what": "source-layout review failed",
+                         "text": str(exc) + "; see docs/impl/LEGAL-tables.md"})
+        return
+    for finding in findings:
+        if finding["file"] == rel and finding["kind"] == "finding" and finding["what"] == "constant table":
+            finding["kind"] = "verified-generated"
+            finding["text"] = evidence["result"] + "; SHA-256 " + evidence["table_sha256"]
+            finding["evidence"] = evidence
+
+
 def scan_file(root, rel, min_array, findings):
     p = root / rel
     ext = p.suffix.lower()
@@ -75,6 +99,8 @@ def scan_file(root, rel, min_array, findings):
     try:
         lines = p.read_text(encoding="utf-8", errors="replace").split("\n")
     except OSError:
+        if rel in REVIEWED_TABLES:
+            findings.append({"kind": "finding", "file": rel, "what": "reviewed source-layout file unreadable"})
         return
     third = matches(rel, THIRD_PARTY)
     kind = "third-party" if third else "finding"
@@ -95,17 +121,18 @@ def scan_file(root, rel, min_array, findings):
             if (ext in SRC_EXT and nums >= min_array) or (ext in DOC_EXT and run >= 64):
                 findings.append({"kind": kind, "file": rel, "line": start + 1, "rows": run, "values": nums,
                                  "what": "constant table" if ext in SRC_EXT else "table dump in a document"})
-            run = 0
+            run, nums = 0, 0
     # 1b: long struct tables (behaviour data from the specs): listed for review, not failed
     if ext in SRC_EXT and not third:
         run = 0
         for i, l in enumerate(lines + [""]):
             if STRUCTROW.match(l) or MACROROW.match(l) or (run and re.match(r"^\s*\{.*\},?\s*(//.*)?$", l)):
                 if not run:
-                    start = i
+                    start, numeric_only = i, True
+                numeric_only = numeric_only and bool(NUMROW.match(l))
                 run += 1
             else:
-                if run >= 100:
+                if run >= 100 and not numeric_only:
                     findings.append({"kind": "review", "file": rel, "line": start + 1, "rows": run, "values": 0,
                                      "what": "struct table (spec-derived values; review)"})
                 run = 0
@@ -132,6 +159,8 @@ def scan_file(root, rel, min_array, findings):
                         continue   # numbers in code are reviewed by the table check
                     findings.append({"kind": "marker", "file": rel, "line": i + 1, "what": what,
                                      "text": l.strip()[:120]})
+    if rel in REVIEWED_TABLES:
+        apply_table_review(root, rel, REVIEWED_TABLES[rel], findings)
 
 
 def main():
@@ -155,7 +184,7 @@ def main():
                 findings.append({"kind": "finding", "file": rel, "what": "path excluded from publication"})
             continue
         scan_file(root, rel, a.min_array, findings)
-    bad = [f for f in findings if f["kind"] not in ("third-party", "review")]
+    bad = [f for f in findings if f["kind"] not in NON_FAILING]
     groups = {}
     for f in findings:
         groups.setdefault((f["kind"], f["file"], f["what"]), []).append(f)
@@ -170,7 +199,7 @@ def main():
     tp = sorted({f["file"] for f in findings if f["kind"] == "third-party"})
     print("third-party files with tables (THIRD_PARTY.md, not failed): %d" % len(tp))
     print("%d files scanned; %d findings in %d groups (excluded from scan: %s)" %
-          (len(files), len(bad), len([g for g in groups if g[0] not in ("third-party", "review")]), ", ".join(excl) or "none"))
+          (len(files), len(bad), len([g for g in groups if g[0] not in NON_FAILING]), ", ".join(excl) or "none"))
     if a.json:
         Path(a.json).write_text(json.dumps(findings, indent=1), encoding="utf-8")
     return 1 if bad else 0

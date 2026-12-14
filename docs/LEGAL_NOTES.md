@@ -28,6 +28,17 @@ OpenMerc). See docs/DEVIATIONS.md "Fixed tables" and docs/impl/LEGAL-tables.md.
 - Snapshots published before this cleanup (tags v0.1, v0.1.1) contained the copied tables and are not part of this
   history.
 
+## Independently verified source layouts (2026-12-14)
+
+`game/src/save/save_i386_layout.h` describes openMERC's own i386/64-bit OMG2 records. It is not excluded from
+scanning: `tools/legal_scan.py` reports its numeric runs as `verified-generated` only when the exact reviewed
+SHA-256, all seven reviewed source-header inputs and independent Clang checks of both ABIs pass. Unknown content,
+changed inputs, a missing verifier/compiler or a failed check remain blocking findings. Marker scanning still runs.
+This classification is evidence about the current source layout, **not legal approval or proof of the historical
+generation process**. The original generator was not found in the public history. Review evidence, requirements,
+commands and limitations are in [impl/LEGAL-tables.md](impl/LEGAL-tables.md#omg2-save-layout-review-2026-12-14).
+Do not update a review fingerprint automatically to clear a failure; investigate and re-review the changed inputs.
+
 ## Owner decision on the class-(c) tables (2026-10-26)
 
 The class-(c) tables are kept deliberately as gameplay data, in full:
