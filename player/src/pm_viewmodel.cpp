@@ -99,6 +99,8 @@ public:
         case CB_SOUND:
             if (IsClient() && g_haveCl && g_cl.NoteSound)
                 g_cl.NoteSound(arg);
+            else if (!IsClient() && inv->st.wstate == WS_RELOAD)
+                inv->FeedMagazine(arg);
             break;
         case CB_EFFECT:
             if (IsClient() && g_haveCl && g_cl.NoteEffect)
@@ -350,6 +352,24 @@ bool Inventory::Play(const char *name, int mode, float start)
     if (!seq)
         return false;
     float t = start < 0.f ? Now() : start;
+    // Ghoul speed is a frame-duration index replicated with the instance. Keep
+    // all shotgun phases on the same clock, including the shell-loading EOS.
+    const int fastReload = 13;
+    if (st.wstate == WS_RELOAD && x && (x->survivalSkills & SKILL_GUNSMITH) && !strncmp(name, "reload", 6)) {
+        st.inst->SetSpeed(4);
+        float normal = st.inst->SequenceDuration(seq, mode, NULL);
+        st.inst->SetSpeed(fastReload);
+        float duration = st.inst->SequenceDuration(seq, mode, NULL);
+        if (duration >= normal) { /* engines without index 13 clamp it to 2x duration */
+            st.inst->SetSpeed(4);
+        } else if (W() == W_SHOTGUN) {
+            // At 10 Hz, rounding each 160 ms loop separately erases the bonus.
+            if (strcmp(name, "reload_1") && t >= x->nextShell && t - x->nextShell < 0.101f)
+                t = x->nextShell;
+            x->nextShell = t + duration;
+        }
+    } else if (st.inst->GetSpeed() == fastReload)
+        st.inst->SetSpeed(4);
     st.inst->Play(seq, t, 0.f, true, mode, false, false);
     Q_strncpyz(st.seqName, name, sizeof(st.seqName));
     return true;

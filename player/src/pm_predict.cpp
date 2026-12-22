@@ -121,6 +121,7 @@ void Inventory::ApplyEvent(int id, int value)
     case 3: SetE(value); break;
     case 4: KnifeBlood(value); break;
     case 5: ToggleHolster(); break;
+    case EV_SURVIVAL_SKILLS: SetSurvivalSkills(value); break;
     default: break;
     }
 }

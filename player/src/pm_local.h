@@ -20,6 +20,7 @@ enum {
     NUM_SELECTABLE = 12,
     NUM_AMMO = 11,
     NUM_ISLOTS = 6,
+    NUM_CARRIED = NUM_ISLOTS + 2,
     HAND_HURT_SLOT = 12,
     HAND_THROW_SLOT = 13,
 };
@@ -31,7 +32,9 @@ enum WeaponId {
 
 enum AmmoType { AM_NONE, AM_KNIFE, AM_44, AM_9MM, AM_SHELLS, AM_556, AM_ROCKETS, AM_BATTERY, AM_FUEL, AM_SLUG };
 
-enum ItemType { IT_NONE, IT_FPAK, IT_C4, IT_GOGGLES, IT_CLAYMORE, IT_MEDKIT, IT_GRENADE, IT_FLAG, IT_LM };
+enum { SKILL_GUNSMITH = 1, SKILL_ASSAULT = 4, SKILL_SUPPLY = 16, EV_SURVIVAL_SKILLS = 6 };
+
+enum ItemType { IT_NONE, IT_FPAK, IT_C4, IT_GOGGLES, IT_CLAYMORE, IT_MEDKIT, IT_GRENADE, IT_FLAG, IT_LM, IT_TURRET, IT_WIRE, IT_BAGS };
 
 /* weapon state, SPEC-600 Behaviour 3 */
 enum WState { WS_IDLE = 0, WS_RELOAD = 1, WS_FIRE1 = 2, WS_FIRE2 = 3, WS_PUTAWAY = 4, WS_HAND = 5 };
@@ -173,6 +176,10 @@ struct InvExtra {
     int nout;
     InvEvent in[MAX_EVENTS];
     int nin;
+    int survivalSkills;   /* current match only, not part of the save block */
+    ItemSlot fort[2];     /* Survival kits follow the six saved slots in the tray */
+    int pendingMagazine;  /* weapon awaiting its insert note, zero once paid */
+    float nextShell;      /* exact end of this shotgun reload phase */
     int value73;          /* not used: slot 73/74 live in the state block (ownerPredicts) */
     float pendingFire1;   /* server, predicting owner: fire times read in this think */
     float pendingFire2;
@@ -326,6 +333,10 @@ public:
     virtual void ReadFullState(sizebuf_t *msg);                /* 77 */
     virtual void SendFullState(int clientIndex);               /* 78 */
     virtual int ItemCount(int type);                           /* 79, OpenMerc: the count of an item type */
+    virtual bool TakeAmmo(int type, int amount);               /* 80, openMERC: consume ammo if enough (sentry reload) */
+    virtual void SetSurvivalSkills(int mask);                  /* 81 */
+    virtual float WeaponKickScale() const;                     /* 82 */
+    virtual void FillSurvivalCargo();                           /* 83 */
 
     /* ---------------- data, exact layout ---------------- */
     InvExtra *x;             /* 0x04 */
@@ -349,6 +360,7 @@ public:
     bool CanPay(bool alt);
     bool StartAttack(bool alt, bool held);
     bool StartReload(bool automatic);
+    void FeedMagazine(const char *sound);
     void EndOfSequence();
     void FireNote(bool alt, const char *arg);
     bool ProcessRequest();
@@ -398,6 +410,7 @@ public:
     void DropSelectedItem();
     void AdvanceItemSelection(int dir);
     int FindItemSlot(int type);
+    ItemSlot *CarriedSlot(int slot);
 
     /* events / prediction (pm_predict.cpp) */
     void QueueEvent(int id, int value);
@@ -468,9 +481,9 @@ extern const int kGiveOrder[12];               /* persistence give order */
 extern const char *const kAmmoNames[NUM_AMMO];
 extern const int kAmmoMax[NUM_AMMO];
 extern const int kAmmoPickup[NUM_AMMO][2];
-extern const char *const kItemNames[9];        /* cvar names (index = item type) */
-extern const char *const kItemDisplay[9];
-extern const int kItemStringId[9];
+extern const char *const kItemNames[10];        /* cvar names (index = item type) */
+extern const char *const kItemDisplay[10];
+extern const int kItemStringId[10];
 extern const int kBestSafe[12], kBestUnsafe[12], kKeepExplosive[3];
 int SlotOfWeapon(int weapon);                  /* fixed slot of a weapon id, -1 if none */
 

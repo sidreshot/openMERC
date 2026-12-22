@@ -289,6 +289,11 @@ void Inventory::DryFire()
 }
 
 /* fire / altfire notes (SPEC-600 Behaviour 5) */
+float Inventory::WeaponKickScale() const
+{
+    return x && (x->survivalSkills & SKILL_ASSAULT) ? 0.8f : 1.f;
+}
+
 void Inventory::FireNote(bool alt, const char *arg)
 {
     if (st.wstate != (alt ? WS_FIRE2 : WS_FIRE1))
@@ -321,7 +326,7 @@ void Inventory::FireNote(bool alt, const char *arg)
             g_sv.FirePrimary(st.ctx, Owner(), this);
     }
     if (st.ctx && st.ctx->kick)
-        st.ctx->kick[0] = -(alt ? kWeapons[w].kick2 : kWeapons[w].kick1);
+        st.ctx->kick[0] = -(alt ? kWeapons[w].kick2 : kWeapons[w].kick1) * WeaponKickScale();
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -348,6 +353,8 @@ void Inventory::GoIdle()
 
 void Inventory::EndOfSequence()
 {
+    if (st.wstate == WS_RELOAD && x && x->pendingMagazine)
+        FeedMagazine(NULL); /* fallback for a sequence without an insert note */
     /* SPEC-600 Behaviour 10, flamethrower: owners with server flag 0x200 (believed: bots) fire one extra attack
        directly whenever an in-view sequence ends while the attack button is held */
     if (!IsClient() && W() == W_FLAMEGUN && s_att && Owner() && g_haveSv &&
@@ -385,6 +392,8 @@ void Inventory::EndOfSequence()
         if (want) {
             st.spread++;
             if (!TakeShot(alt, true)) {
+                if (st.wstate == WS_RELOAD && x && x->pendingMagazine)
+                    break; /* do not replace a still-unpaid reload with idle */
                 /* the automatic reload (if any) has moved the rounds; going idle replaces its animation */
                 GoIdle();
                 break;
@@ -424,6 +433,36 @@ void Inventory::EndOfSequence()
 /* ---------------------------------------------------------------------------------------------- */
 /* reloading (SPEC-600 Behaviour 11)                                                              */
 /* ---------------------------------------------------------------------------------------------- */
+static int load_magazine(WeaponSlot &slot, int &reserve, int size, bool discard)
+{
+    int need = discard ? size : size - slot.clip;
+    int rounds = need < reserve ? need : reserve;
+    if (rounds <= 0)
+        return 0;
+    slot.clip = discard ? rounds : slot.clip + rounds;
+    reserve -= rounds;
+    return rounds;
+}
+
+void Inventory::FeedMagazine(const char *sound)
+{
+    if (!x || !x->pendingMagazine || st.wstate != WS_RELOAD || x->pendingMagazine != W())
+        return;
+    if (sound) {
+        const char *leaf = strrchr(sound, '/');
+        leaf = leaf ? leaf + 1 : sound;
+        if (Q_stricmp(leaf, "putin") && Q_stricmp(leaf, "reloadin") && Q_stricmp(leaf, "reload"))
+            return;
+    }
+    x->pendingMagazine = 0;
+    const WeaponInfo &weapon = kWeapons[W()];
+    if (CurSlot().weapon == W() && CurSlot().clip < weapon.clip)
+        load_magazine(CurSlot(), st.ammo[weapon.ammo1], weapon.clip, st.varE != 0);
+    if (W() == W_ASSAULT || W() == W_MACHINEGUN)
+        ShellBullets(); /* the part note can precede the magazine insert */
+    WriteCounters();
+}
+
 bool Inventory::StartReload(bool automatic)
 {
     (void)automatic;
@@ -444,29 +483,18 @@ bool Inventory::StartReload(bool automatic)
     st.spread = 0;
     int loaded = 0;
     bool shellByShell = (w == W_SHOTGUN && st.varC && !st.varE);
+    bool defer = st.varC && x && (x->survivalSkills & SKILL_GUNSMITH) && HasSeq(seq);
+    if (x)
+        x->pendingMagazine = 0;
     if (!Ammo()) {
         loaded = 1;
     } else if (shellByShell) {
         loaded = (s.clip < size && st.ammo[type] > 0) ? 1 : 0;
-    } else if (st.varE) {
-        if (st.ammo[type] >= size) {
-            st.ammo[type] -= size;
-            s.clip = size;
-            loaded = size;
-        } else if (st.ammo[type] > 0) {
-            s.clip = st.ammo[type];
-            loaded = st.ammo[type];
-            st.ammo[type] = 0;
-        }
+    } else if (defer && st.ammo[type] > 0) {
+        x->pendingMagazine = w;
+        loaded = 1;
     } else {
-        int need = size - s.clip;
-        if (need > st.ammo[type])
-            need = st.ammo[type];
-        if (need > 0) {
-            s.clip += need;
-            st.ammo[type] -= need;
-            loaded = need;
-        }
+        loaded = load_magazine(s, st.ammo[type], size, st.varE != 0);
     }
     unsigned char *ps = PS();
     if (!loaded) {

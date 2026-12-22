@@ -30,7 +30,7 @@ static int item_type_by_use_name(const char *name)
         const char *name;
         int type;
     } names[] = {{"fpak", IT_FPAK}, {"c4", IT_C4}, {"goggles", IT_GOGGLES}, {"medkit", IT_MEDKIT},
-                 {"grenade", IT_GRENADE}, {"ctf_flag", IT_FLAG}, {"lm", IT_LM}};
+                 {"grenade", IT_GRENADE}, {"ctf_flag", IT_FLAG}, {"lm", IT_LM}, {"turret", IT_TURRET}};
     for (const auto &n : names)
         if (!Q_stricmp(name, n.name))
             return n.type;
@@ -104,19 +104,45 @@ int Inventory::Command(const char *cmd, int force)
 /* ---------------------------------------------------------------------------------------------- */
 /* item slots                                                                                     */
 /* ---------------------------------------------------------------------------------------------- */
+ItemSlot *Inventory::CarriedSlot(int slot)
+{
+    if (slot < 0 || slot >= NUM_CARRIED)
+        return NULL;
+    if (slot < NUM_ISLOTS)
+        return &st.items[slot];
+    return x ? &x->fort[slot - NUM_ISLOTS] : NULL;
+}
+
 int Inventory::FindItemSlot(int type)
 {
-    for (int i = 0; i < NUM_ISLOTS; i++)
-        if (st.items[i].type == type && st.items[i].count > 0)
+    for (int i = 0; i < NUM_CARRIED; i++) {
+        ItemSlot *s = CarriedSlot(i);
+        if (s && s->type == type && s->count > 0)
             return i;
+    }
     return -1;
 }
 
 int Inventory::AddItems(int type, int count, int max)
 {
-    if (type <= 0 || type > IT_LM)
+    /* The server starts the preview on itemuse and debits only on placement. */
+    if (type == IT_WIRE || type == IT_BAGS) {
+        int slot = NUM_ISLOTS + type - IT_WIRE;
+        ItemSlot *kit = CarriedSlot(slot);
+        if (!kit || !count || count < -kit->count || (count > 0 && max >= 0 && count > max - kit->count))
+            return false;
+        kit->count += count;
+        kit->type = kit->count ? type : IT_NONE;
+        if (count > 0) {
+            st.selItem = slot;
+            st.itemRequest = 0;
+        } else if (!kit->count && st.selItem == slot)
+            AdvanceItemSelection(1);
+        return true;
+    }
+    if (type <= 0 || type > IT_TURRET)
         return false;
-    const bool selEmpty = st.selItem < 0 || st.selItem >= NUM_ISLOTS || st.items[st.selItem].count <= 0;
+    const bool selEmpty = SelectedItemCount() <= 0;
     int slot = -1;
     for (int i = 0; i < NUM_ISLOTS && slot < 0; i++)
         if (st.items[i].type == type)
@@ -144,15 +170,18 @@ int Inventory::AddItems(int type, int count, int max)
 void Inventory::AdvanceItemSelection(int dir)
 {
     int start = st.selItem;
-    if (start < 0 || start >= NUM_ISLOTS)
+    if (start < 0 || start >= NUM_CARRIED)
         start = 0;
-    for (int k = 1; k <= NUM_ISLOTS; k++) {
-        int i = ((start + dir * k) % NUM_ISLOTS + NUM_ISLOTS) % NUM_ISLOTS;
-        if (st.items[i].type && st.items[i].count > 0) {
+    for (int k = 1; k <= NUM_CARRIED; k++) {
+        int i = (start + dir * k + NUM_CARRIED) % NUM_CARRIED;
+        ItemSlot *s = CarriedSlot(i);
+        if (s && s->type && s->count > 0) {
             st.selItem = i;
             return;
         }
     }
+    if (st.selItem >= NUM_ISLOTS)
+        st.selItem = 0;
 }
 
 /* goggles switch-off rule (also used by slot 59 with the selected slot, SPEC-601 Behaviour 4 quirk) */
@@ -202,6 +231,7 @@ void Inventory::UseItemSlot(int slot)
         case IT_FPAK: used = g_sv.UseFlashpack && g_sv.UseFlashpack(Owner(), &s); break;
         case IT_C4: used = g_sv.UseC4 && g_sv.UseC4(Owner(), &s); break;
         case IT_LM: used = g_sv.UseC4 && g_sv.UseC4(Owner(), &s); break;
+        case IT_TURRET: used = g_sv.UseTurret && g_sv.UseTurret(Owner(), &s); break;
         case IT_CLAYMORE: used = g_sv.UseClaymore && g_sv.UseClaymore(Owner(), &s); break;
         case IT_MEDKIT: used = g_sv.UseMedkit && g_sv.UseMedkit(Owner(), &s); break;
         case IT_GRENADE: used = g_sv.UseGrenade && g_sv.UseGrenade(Owner(), &s); break;

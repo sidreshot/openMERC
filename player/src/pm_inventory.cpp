@@ -77,6 +77,10 @@ void Inventory::Clear(bool alsoFlag)
         st.slots[i].weapon = 0;
     }
     st.owned = 0;
+    if (x)
+        memset(x->fort, 0, sizeof(x->fort));
+    if (st.selItem >= NUM_ISLOTS)
+        st.selItem = 0;
     for (int i = 0; i < NUM_AMMO; i++)
         st.ammo[i] = 0;
     for (int i = 0; i < NUM_ISLOTS; i++) {
@@ -90,9 +94,16 @@ void Inventory::Clear(bool alsoFlag)
 
 void Inventory::RemoveItemType(int type)
 {
+    if (type == IT_WIRE || type == IT_BAGS) {
+        AddItems(type, -ItemCount(type), -1);
+        return;
+    }
+    bool advance = type == IT_TURRET && SelectedItemType() == type && (HasItem(IT_WIRE) || HasItem(IT_BAGS));
     for (int i = 0; i < NUM_ISLOTS; i++)
         if (st.items[i].type == type)
             memset(&st.items[i], 0, sizeof(ItemSlot));
+    if (advance)
+        AdvanceItemSelection(1);
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -133,6 +144,36 @@ void Inventory::TopUpClips()
     }
 }
 
+/* One refill per owned calibre. AddAmmo enforces the personal supply cap;
+ * a pending reload note sees a full magazine and must not debit it again. */
+void Inventory::FillSurvivalCargo()
+{
+    bool filled[NUM_AMMO] = {};
+    for (int i = 0; i < NUM_SELECTABLE; ++i) {
+        WeaponSlot &slot = st.slots[i];
+        if (slot.weapon <= W_KNIFE || slot.weapon >= W_HURTHAND)
+            continue;
+        slot.clip = kWeapons[slot.weapon].clip;
+        int type = kWeapons[slot.weapon].ammo1;
+        if (type > AM_KNIFE && type < NUM_AMMO - 1 && type != AM_FUEL && !filled[type]) {
+            filled[type] = true;
+            AddAmmo(type, kAmmoMax[type] + kAmmoMax[type] / 4);
+        }
+    }
+    ShellBullets();
+    WriteCounters();
+}
+
+void Inventory::SetSurvivalSkills(int mask)
+{
+    mask &= SKILL_GUNSMITH | SKILL_ASSAULT | SKILL_SUPPLY;
+    if (!x || x->survivalSkills == mask)
+        return;
+    x->survivalSkills = mask;
+    if (!IsClient())
+        QueueEvent(EV_SURVIVAL_SKILLS, mask);
+}
+
 int Inventory::AddAmmo(int type, int amount)
 {
     if (type <= 0 || type >= NUM_AMMO - 1)
@@ -147,11 +188,14 @@ int Inventory::AddAmmo(int type, int amount)
             clip = kAmmoMax[AM_FUEL];
         return true;
     }
-    if (st.ammo[type] >= kAmmoMax[type])
+    int limit = kAmmoMax[type];
+    if (type != AM_KNIFE && x && (x->survivalSkills & SKILL_SUPPLY))
+        limit += limit / 4;
+    if (st.ammo[type] >= limit)
         return false;
     st.ammo[type] += amount;
-    if (st.ammo[type] > kAmmoMax[type])
-        st.ammo[type] = kAmmoMax[type];
+    if (st.ammo[type] > limit)
+        st.ammo[type] = limit;
     return true;
 }
 
@@ -160,6 +204,17 @@ int Inventory::WeaponMessageId(int weapon)
     if (weapon < 0 || weapon >= NUM_WEAPONS)
         return 20000;
     return kWeapons[weapon].msgValue + 20000;
+}
+
+/* openMERC: consume ammo only when the stock covers it (sentry reload) */
+bool Inventory::TakeAmmo(int type, int amount)
+{
+    if (type <= 0 || type >= NUM_AMMO - 1)
+        return false;
+    if (st.ammo[type] < amount)
+        return false;
+    st.ammo[type] -= amount;
+    return true;
 }
 
 int Inventory::AddAmmoForWeapon(int weapon, int amount)
@@ -309,15 +364,14 @@ int Inventory::Armor() { return st.armor; }
 /* ---------------------------------------------------------------------------------------------- */
 int Inventory::HasItem(int type)
 {
-    for (int i = 0; i < NUM_ISLOTS; i++)
-        if (st.items[i].type == type && st.items[i].count > 0)
-            return true;
-    return false;
+    return FindItemSlot(type) >= 0;
 }
 
 /* OpenMerc (interface slot 79): all slots of a type together (the touch grenade button counts its grenades) */
 int Inventory::ItemCount(int type)
 {
+    if (x && (type == IT_WIRE || type == IT_BAGS))
+        return x->fort[type - IT_WIRE].count;
     int n = 0;
     for (int i = 0; i < NUM_ISLOTS; i++)
         if (st.items[i].type == type && st.items[i].count > 0)
@@ -327,16 +381,14 @@ int Inventory::ItemCount(int type)
 
 int Inventory::SelectedItemType()
 {
-    if (st.selItem < 0 || st.selItem >= NUM_ISLOTS)
-        return 0;
-    return st.items[st.selItem].type;
+    ItemSlot *s = CarriedSlot(st.selItem);
+    return s ? s->type : 0;
 }
 
 int Inventory::SelectedItemCount()
 {
-    if (st.selItem < 0 || st.selItem >= NUM_ISLOTS)
-        return 0;
-    return st.items[st.selItem].count;
+    ItemSlot *s = CarriedSlot(st.selItem);
+    return s ? s->count : 0;
 }
 
 int Inventory::ScopeActive() { return st.scoped; }

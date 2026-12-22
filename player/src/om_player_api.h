@@ -119,8 +119,9 @@ struct PlayerServerImport {
     void (*SZ_Write)(sizebuf_t *, const void *, int); /* 35 */
     void (*WriteChunk)(int fourcc, const void *data, int len); /* 36 */
     int (*ReadChunk)(int fourcc, void *dst, int len, void **alloc); /* 37: returns the chunk length */
+    int (*UseTurret)(edict_t *, ItemSlot *);      /* 38: survival sentry gun (deploy at the aim point) */
 };
-static_assert(sizeof(PlayerServerImport) == 152 || sizeof(void *) != 4, "SPEC-003: 152 bytes");
+static_assert(sizeof(PlayerServerImport) == 152 + sizeof(void *) || sizeof(void *) != 4, "SPEC-003: 152 bytes + slot 38");
 
 /* Export table, 12 entries (SPEC-003). Function entries use the C calling convention. */
 struct PlayerExport {
