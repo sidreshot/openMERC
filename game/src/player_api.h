@@ -47,7 +47,7 @@ struct ItemSlot {
 class PlayerInventory;
 void PlayerApplySurvivalSkills(edict_t *ent, int mask);
 
-// Server import table, 38 pointers / 152 bytes, supplied by the game
+// Server import table, 38 SoF pointers / 152 bytes plus the openMERC slot 38, supplied by the game
 struct PlayerServerImport {
 	ghoul::IGhoulSystem *(*GetGhoul)(void);                                  // 0
 	float *time;                                                             // 1
@@ -250,7 +250,7 @@ protected:
 
 #if defined(_M_IX86) || defined(__i386__) /* the SoF 32-bit x86 ABI (MSVC or GCC/Clang i386) */
 static_assert(sizeof(PlayerCommonImport) == 76, "SPEC-003 common import is 76 bytes");
-static_assert(sizeof(PlayerServerImport) == 152, "SPEC-003 server import is 152 bytes");
+static_assert(sizeof(PlayerServerImport) == 152 + sizeof(void *), "SPEC-003 server import is 152 bytes + slot 38");
 static_assert(sizeof(PlayerExport) == 48, "SPEC-003 export table is 48 bytes");
 static_assert(sizeof(OwnerContext) == 52, "SPEC-003 owner context is 52 bytes");
 static_assert(sizeof(ItemSlot) == 16, "SPEC-601 item slot is 16 bytes");
