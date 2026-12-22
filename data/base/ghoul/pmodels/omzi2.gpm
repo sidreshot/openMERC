@@ -1,0 +1,21 @@
+enemy/meso
+meso_menu1
+meso_player
+playerboss
+Noteam
+enemy/dth/rad
+custom/omzi2f_
+{
+a custom/omzi2a 0
+b custom/omzi2b 0
+h custom/omzi2h 0
+f custom/omzi2f_n 0
+}
+{}
+{
+_lbang 0
+_rbang 0
+_ponytail 0
+_mohawk 0
+}
+""

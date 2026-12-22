@@ -1,0 +1,16 @@
+Survival field armory — composite mesh and diffuse atlas for openMERC.
+Source assets by tevy, CC0-1.0 (https://creativecommons.org/publicdomain/zero/1.0/).
+Original downloads and SHA-256:
+https://tevy.dev/models/tool-chest-bench/v1/lod0.glb
+dd5a718abf4a1726b69b6d3055f9874310fa107115cf24d7e67e96a0fd5736a8
+https://tevy.dev/models/assault-rifle/v1/lod1.glb
+118810ea79223e3a80635c1948d08338a345da5ede22f6e56c59da80427634ea
+https://tevy.dev/models/ammo-can/v1/lod1.glb
+2e13037db73e8ee506582927c8b8d7baed37a4059d2f7c722f712b9714747413
+https://tevy.dev/models/pump-shotgun/v1/lod1.glb
+cde9914ae12f9fba4605d977dedfc828f0f3358403a3d9936b0785cb75df2894
+
+Removed trolley and workshop clutter; mounted two rifles, added a pump shotgun
+and open ammunition cans. Added rounds, pegboard, shadows and armory signage.
+Baked transforms, directional shading and UV atlas;
+simplified and quantized the combined geometry for the GL3/GLES3 shop marker.

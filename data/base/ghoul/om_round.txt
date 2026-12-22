@@ -9,7 +9,7 @@ objects/generic/barrel_chemical/
 objects/generic/trashcan_barrel/
 objects/generic/waste_basket/
 objects/generic/trash_ashtray/
-objects/newyork/trashcan/
+# NYC: boxy Pitch In bin.
 objects/iraq/basket/
 
 # cylinders and cones

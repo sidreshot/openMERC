@@ -1,0 +1,9 @@
+Automated Sentry Turret v1 by tevy, CC0 1.0
+https://tevy.dev/models/sentry-turret
+https://creativecommons.org/publicdomain/zero/1.0/
+Source: https://tevy.dev/models/sentry-turret/v1/lod0.glb
+SHA256 b35eb06c589d1613cb9946df82a1ab4ec872b9ff19b951aab0f3aeb625b5cbd4
+
+openMERC adaptation: decompressed LOD0 (13,796 triangles), local axes and
+pivots for tripod, yaw and pitch; converted base colour atlas, 2048 x 2048.
+The counter, placement hologram and laser are rendered separately.
