@@ -157,6 +157,81 @@ Cvars (all `CVAR_ARCHIVE`, defaults safe):
 
 ## 3. Volumetric fog
 
+`r_om_radialfog 1` (default) uses the per-pixel region pass **instead of**
+the march when both `r_om_volfog` and `r_om_fogpix` are active. No additional pass or textures.
+`gl3_fog.c` converts the authored squared thresholds to distances once per region. The first
+fifth of the interval stays clear, then opacity grows linearly with ray length inside each
+clipped pocket, without shimmer. The shared `omRegionFog` keeps the map colour and height
+falloff, fades premultiplied colour together with alpha and softens the far wall over 256 units.
+No authored regions means no added fog. `tests/ENG2/radial_fog.py` checks the sib1 snow path
+for white tiles on llvmpipe; the original volume shader remains available and unchanged.
+
+`r_om_fogshelter 1` (default; set to 0 for the previous look) excludes enclosed portal areas from radial weather fog.
+On `sib1` the garage and yard share a region. For a non-height region with a far wall
+covering over 90% of non-solid leaves, the renderer stores up to four skyless area
+bounds in the existing region table. It subtracts the union of sheltered ray segments
+from both haze and far-wall distance, so the yard stays foggy through an open door.
+The bounds approximate the rooms; they cannot separate a room that shares its BSP
+area with the sky. See `tests/ENG2/fog_shelter.py` for indoor and canyon controls.
+
+`r_om_tunnelfog 1` (default `-1`: GL3 High only) keeps the fog between the eye and a tunnel
+wall even when the wall lies exactly on a region face. For radial, non-weather
+pockets without height falloff, at most 256 units tall with a positive fog interval
+ending within 512 units, `PixFrame` stores `-1/end` in the unused shimmer field.
+`omRegionFog` uses `maxAlpha * (1 - exp2(-L/end))` per clipped segment instead of
+restarting a linear ramp and fading by the final surface's inset. The foreground
+fade still applies once to the whole ray. These pockets no longer have a hard
+opacity cutoff for fog culling. `tests/ENG2/tunnel_fog.py` checks both directions
+on `tsr1` against the old look and a fog-free control, then switches back.
+
+With tunnel fog active, `r_om_tunneltint 1` (default `-1`: GL3 High only) mixes only these
+regions' RGB values 75% toward their Rec. 709 luma before uploading the table.
+Opacity, light colours and explicit `gl_fogcolor` values are unchanged. Compare
+the same `tunnel_fog.py --cfg` route with tint off and on using
+`tests/ENG2/tunnel_tint.py`: the original red-channel test assumes untinted fog.
+
+With radial fog active, `r_om_radialsky 1` (default) reduces the brightness of dense
+mist towards the zenith on maps with a far fog wall. It uses the world-space ray elevation
+and accumulated opacity, not screen height or the set of visible faces. Only scattered RGB
+changes, not opacity, visibility limits or terrain geometry. `tests/ENG2/radial_ridge.py`
+compares the sib1 ridge at two pitches and checks the near wall and switch-off recovery.
+
+All quality tiers, including auto-selected Minimal, enable both radial switches and
+their `r_om_volfog` and `r_om_fogpix` prerequisites. On preset entry, `gl_fogmode 2`
+(off) becomes 0 and nonpositive volume intensity becomes 0.4. `r_om_radial_defaults`
+migrates older profiles once (Custom only if both radial switches were 0).
+`r_om_radial_preset` tracks preset changes so later manual overrides survive restarts
+and switching to Custom. Check startup without preset or fog overrides using
+`radial_fog.py RUN --angles --default`; use `--high` instead for forced High.
+
+**Cliff contour (independent of fog).** `r_om_terrain_smooth 1` (default)
+rounds horizontal joints on steep `siberia/snow_wall_smooth` world faces in `sib1` only.
+`gl3_smooth.c` estimates the change in slope at shared vertices and pins open edges,
+other materials and folds. Affected faces use the existing streamed batch on GL3/GLES.
+The BSP, collision and shadow casters stay original: the visible profile may differ
+by up to 12 map units. Toggle live; `tests/ENG2/terrain_smooth.py` checks the right
+outline above the bridge, the bridge itself and recovery after switching off.
+Use `--default` to check the unforced first view. All named presets enable both
+terrain switches. `r_om_terrain_defaults` upgrades an archived pair of zeroes
+once, not on each restart; switching to Custom keeps the current values.
+
+**Snow overhangs.** In `sib1`, `r_om_snow_rim 1` (default, live) also rounds
+the skyline where a snow cap meets an overhang. It requires `r_om_terrain_smooth`;
+set only `r_om_snow_rim 0` to keep the steep wall treatment without changing
+the rim. Only unbranched pairs of shared snow edges move. The fan fold test
+reduces the displacement before pinning unsafe corners. `tests/ENG2/snow_rim.py`
+checks the notch in motion, sky leaks, and the return to the original outline.
+
+**Other slopes.** `r_om_natural_slopes 1` (default, live) rounds
+shared world corners on selected sand, cave rock, canyon, ice and snow images
+outside `sib1`. The displacement follows the mean normal, limited to 3 units
+on upward slopes (normal Z > 0.6), 8 elsewhere. Mixed materials and open
+edges stay fixed. Collision and shadow casters still use the original mesh.
+A curved fan can face the eye even when the original plane faces away: after
+the back child marks visible leaves, submit only the affected back faces
+through the same opaque chain. See `tests/ENG2/natural_slopes.py` for A/B/A
+controls and `tests/ENG2/slope_seam.py` for the moving `sib2` canyon seam.
+
 ### 3.1 Goal
 
 Own toggle. Must **not** replace SoF region fog (lump 21 overlay). Region fog stays the
@@ -639,6 +714,58 @@ pdlight energy gate (section 8.4): tsr1 test light 400 +0.2 %, 200 +2.6 %, kos1 
 - shafts/noise had no measurable effect in the tested indoor views (no sun inside the fog regions).
 - volfog has no half-res path: ~0.3-0.4 ms at 1080p on this GPU, more on weak iGPUs.
 
+### Local air trial (`r_om_local_air`, default 0)
+
+GL3 High/Custom only, `dm/nycctf1` without BSP fog regions. A value between 0 and 1
+scales six hand-placed volumes in the existing depth-limited fog march: one layer over
+the garage apron, two fixed `h_light5` fixtures and three banks of `w_win2` windows.
+Negative height flags identify these shapes; regular BSP regions use 0 or 1. The pane
+pattern is approximate. The scene depth stops each view ray, not the incident light:
+moving characters do not project new shadows into the shafts. The dust reuses the
+beam mote shader and its clock, without spawning particles. The effect respects
+`r_om_volfog`, `r_om_volfog_intensity`, `gl_fogmode` and `r_om_beams_motes`.
+`tests/ENG2/local_air.py --cfg` records the two locations, an unrelated wall and
+the return to the original view after disabling the effect.
+
+### Automatic local air (`r_om_air_auto`, default -1)
+
+`-1` follows GL3 High, including saved presets. `0` stays off across preset changes.
+`1` enables detection on High and Custom, `2` also logs `OMAIR` bounds and counts
+on the first scan. The manual NYC layout wins when enabled. `gl3_air.h` scans
+only the static world of a v46 map and caches up to 1024 candidates until map
+load or renderer shutdown. It looks for downward emissive lamp faces, axial
+window materials, dark low ceilings over selected floors and sky-visible
+lanes enclosed across one axis. These are heuristics, not room labels. Split
+faces can produce multiple candidates; glass, props and angled panes are skipped.
+Static BSP probes limit reach but are not per-pixel light occlusion. Up to eight
+nearby volumes share the existing march, using only slots left by BSP regions.
+The radial screen pass remains separate. No map edits, new entities or assets.
+Use `tests/ENG2/local_air.py --cfg --auto` on `dm/nycctf1` with manual placement
+off to check the legacy shapes. For a second fixture look down the `tsr1` underpass at `om_fxview
+"2240 2650 -282 4 -90 0 0"`, then walk past the warm light toward the tubes.
+
+`r_om_air_natural -1` (GL3 default) follows High, `0` restores legacy shapes,
+`1` also works on Custom. This changes automatic fixtures only. Tubes and
+large panels use the distance to a rectangular emitter, with motes seeded across
+its face; small bulbs use a soft round source. Strength follows the square root of
+clamped BSP emission. Spot/flood names and the separate model beams keep their cones.
+The sky pass supplies the scaled mean brightness once per map, even with screen
+rays off. Automatic pane shafts fade in from 60 to 120 on the 0–255 scale: a sky
+with no samples stays dark. This estimates daylight, not the time of day or the
+direction of direct sunlight. The manual NYC trial bypasses these rules.
+`tests/ENG2/air_fixtures.py` compares the tsr1 intro and the subway ticket hall
+against automatic air off; see its `--help` for capture settings.
+
+`r_om_air_env 1` (default `-1`: GL3 High only) limits automatic ground mist
+to dark covered floors whose material name also contains `tunnel` or `sewer`.
+This deliberately misses unlabelled tunnels. Shape -8 replaces drifting noise
+with a smooth height falloff and fades in at 96–320 units along the view ray.
+Automatic fixtures draw 15% of the usual motes in clear air, 60% if the point
+halfway below the emitter belongs to a BSP fog region. This does not scale the
+light itself. Switching live rebuilds the candidate cache. Manual NYC boxes,
+radial fog, model beams and event smoke are independent. For the travel and
+reset checks run `tests/ENG2/air_environment.py --help`.
+
 ## 16. Owner feedback fb1 (integration 3e3efcb)
 
 - Menu EFFECTS rows set the `r_om_*` cvars live; the renderer reads them per frame, no `vid_restart`.
@@ -739,6 +866,30 @@ light beams and the composite (needs the post path, which r_om_ssao turns on by 
   0.6: Jimenez 2016 polynomial per channel, albedo guessed from a half-resolution copy of the scene colour, its hue
   at a moderate brightness). Cost now about +1.8 ms.
 
+## r_om_ssgi: screen-space indirect light (experimental, off by default)
+
+On GL3 High or Custom, enable SSAO and leave sky exclusion on. In Video → Light choose
+Indirect Light (0, 0.5, 1, 1.5). This is a local colour transfer, not a replacement for
+baked lighting. It uses the opaque scene before GTAO, smoke and the view weapon. Shaders
+and three half-resolution RGBA16F targets are created on demand. Stencil bits 0 and 7
+exclude sky portals and the weapon from the source; the AO stencil also protects receivers.
+The gather samples 16 directions along a spiral, weights by receiver normal and distance,
+and checks two intermediate depths. The previous colour is reprojected, depth-tested and
+clamped. A map or target change, skipped view or toggle invalidates history. The existing
+AO composite upsamples by depth, limits the gain on lit surfaces and fades it in fog.
+
+`r_om_ssgi_fog 1` (default) subtracts the radial fog pass's premultiplied colour
+from the bounce source, keeping extinction. The receiver gain is weighted by its
+remaining surface colour so it does not brighten the air at concave folds. This
+only runs with SSGI and a composited radial fog pass; `0` restores the old response.
+`tests/ENG2/ssgi_fog.py` compares both modes on the snow wall above the sib1 bridge.
+
+Off-screen and hidden surfaces cannot contribute. Thin occluders can fall between samples.
+`tests/ENG2/ssgi.py` checks paired views, colour response, stability and the sky control;
+use `--fallback` for Low, GLES or SSAO off. Also check `tests/ENG2/barrel_wall.py` with
+`r_om_ssgi 1` for flicker across the truck wall. Profile on the target GPU before enabling
+by default.
+
 ## r_om_hdr: float scene, filmic curve, exposure
 
 gl3_post.c. The scene target is RGBA16F (MSAA renderbuffer too); every wrapped 3D fragment shader clamps its alpha to
@@ -822,6 +973,107 @@ world shaders). Called from GL3_RenderView after r_om_ssao, before the rain and 
   NaN guards: normals from a degenerate depth neighbourhood, NaN/Inf dropped in every r_om_ssr pass and in the HDR
   luminance (a NaN fed back through the last frame's colour and spread as black blotches).
 * Follow-up 4 (owner: "everything shines the same; less shine on walls, floors as they are"): outside mirrors and glass, walls get 0.3 of their class reflectivity, ceilings 0.15 (blended by the floor factor); damp walls 0.04 instead of 0.12. Floors unchanged.
+
+### Surface relief (`r_om_microdetail`)
+
+Desktop GL3, High or preset 0, `gl_detailtexturing 1`, per-pixel lights with `r_om_dlight_model 1`.
+Set `r_om_microdetail 0` to keep the original surface. Low, Medium, Minimal, GLES, worldlite, fullbright,
+night vision and hardware with fewer than 20 fragment texture units keep the original look.
+
+* The opaque world shader samples one mipmapped array (unit 19). `gl3_material.c` builds four periodic
+  256×256 tiles locally: pores in concrete, chipped brick, asphalt aggregate and fine scratches on metal.
+  The material class, SoF surface type and texture name select the finish. World coordinates projected on
+  the dominant plane keep the pattern continuous across coplanar BSP cuts. No extra draw pass or game data.
+* RG perturbs the normal for dynamic lights and baked highlights, B varies roughness, A adds cavity shading.
+  With `r_om_microdetail_range 1`, relief fades between 192 and 640 world units. Original detail contrast
+  returns between 96 and 320. Metal keeps its scratch pattern with mip contrast compensation. Matte surfaces
+  get larger grains and stronger diffuse shading even without a point light. Set the range switch to 0 for
+  the old shading and 60–164 fade. The geometric normal still drives shadows, wetness and reflection eligibility.
+* `r_om_metal_sheen 1` adds a broad view-dependent highlight to opaque static map metal, including chrome,
+  tanks, pipes and vents. The surface type and finish must both match; rust gets a weaker highlight.
+  The world shader reuses the filtered slopes and grain before lighting, without another texture or pass.
+  This approximates an environment highlight, not a reflection of the scene. It fades over 170–465 units
+  within the relief range. Set it to 0 to keep the previous scratches. Models and moving brushes are unchanged.
+* `tests/ENG2/microdetail.py` compares paired captures on `dm/nycctf1` with and without a point light;
+  use `--fallback` for the original path. The test checks local contrast separately from mean brightness.
+  `tests/ENG2/microdetail_walk.py` compares the approach to the truck and brick wall without a test light.
+  `tests/ENG2/metal_sheen.py` checks four metal finishes and two matte controls; `--glide` compares
+  the highlight on and off through a lateral camera move.
+
+### Optional masonry maps (`r_om_masonry`)
+
+The default `-1` selects `2` on GL3 High and `0` elsewhere. Explicit saved values take precedence.
+`r_om_room_finish` and `r_om_finish_maps` also default to `-1` (enabled on GL3 High only).
+The separate `base/materials/finish.omf` supplies normal and roughness detail for wood and metal
+(ambientCG Wood049 and Metal038, CC0), not a reflection of the scene. On High, `r_om_upholstery`,
+`r_om_cloth`, `r_om_cloth_folds` and `r_om_cloth_soft` default to `1` for tagged model surfaces.
+
+The Linux build generates `base/om_materials.pak` and packages it under `openmerc/`.
+To build it separately, run `python3 tools/masonry.py /path/to/openMERC/base/om_materials.pak` before launch.
+The generator uses no game files. It builds three repeating profiles for `subway/3_redbrick`,
+`armory/3_redbrick`, `armory/3_cobble` and `bosnia/1_3_cobbledark` (the brick profile is shared).
+The layout is approximate. Exact matches on stone take priority over the adaptive profiles.
+
+* Requires the microdetail path above. `0` or a missing pack keeps the old look. `1` adds
+  UV-space normals, roughness and cavity shading. `2` also offsets colour and detail UVs. No
+  displaced geometry, lightmap shift, separate AO map or self-shadow pass.
+* `r_om_masonry_all 1` (default) adds brick and blocks, paving and coarse ground, sand and snow
+  (tags 33–35, not array layers). `MasonryKind` checks the texture name and material class.
+  Upward ground faces can also qualify by footstep material. Check `r_om_material` at the crosshair.
+  The shader estimates slopes from four neighbours and a bounded single parallax step from local
+  contrast against mip 3. No derived images are stored. Packed maps use up to eight steps instead.
+  With `r_om_microdetail_range` enabled, relief fades over 160–480 units and parallax over 96–216.
+  `r_om_masonry_all 0` limits relief to packed maps and restores the short fades (80–164 and 64–128).
+* `r_om_facades 1` also treats selected building names (e.g. subway grocery and market walls)
+  as brick. The cached facade tag resolves to brick or none per draw, without a map reload.
+* `r_om_brick_courses 1` (default within masonry) projects a common 96-unit repeat onto vertical 64×64
+  `subway/2_oldceiling1ab` and `2_oldceiling1ab2` walls on `dm/nycctf1` only. Profile 42
+  estimates staggered mortar from the pattern, not brightness. With the usual facade,
+  soft brick and joint settings enabled it fades back to the original UVs at distance
+  and grazing angles. `tests/ENG2/nyc_brick.py` measures the cut at z=96 on two walls.
+* `r_om_metal_relief 1` uses both impact type and finish to select opaque metal (40). Four
+  filtered neighbours give shallow slopes on seams and rivets; low contrast reduces the response.
+  This is an estimate from colour, not a mask for painted markings. `r_om_metal_sheen` still
+  controls the highlight separately. Set both new relief switches to 0 for the old selection.
+  `tests/ENG2/masonry_facades.py` compares walks and a light pulse on five maps.
+* `r_om_mineral 1` (within `r_om_masonry_all`) uses filtered four-neighbour slopes on concrete,
+  cement and stucco (38), and a deeper profile on tunnel and dungeon stone (39). Wet surfaces
+  soften the normal used by point lights without flattening the diffuse shading. `0` restores
+  the previous material selection. `tests/ENG2/masonry_mineral.py` covers tsr1, kos1 and ger1.
+* `r_om_joints 1` (default within relief) bevels regular subway grout in UV space (tags 36–37,
+  8 or 16 texels per tile). The grid fades as the projected tiles shrink. On soft brick it smooths
+  across three neighbouring samples along each edge before estimating slopes, or filters the packed
+  normal on authored brick. Micro tag 13 replaces triplanar grain and reduces the detail overlay.
+  `0` restores flat tiles and the previous four-neighbour brick filter. `tests/ENG2/masonry_joints.py`
+  checks the tsr1 walk and light pulse and measures grain on the rendered red brick.
+* `r_om_brick_soft 1` filters brick relief, not the base colour. Adaptive brick samples height from
+  mip 1 or coarser. Packed brick uses filtered normals and less parallax.
+  `0` restores the harder response. Ground and cobbles keep their original profiles.
+  `tests/ENG2/masonry_kos.py` checks the bottom, middle and top sewer courses on `kos1` under
+  a light pulse and compares added high-frequency contrast on the neighbouring brick.
+* `materials/masonry.omr`: `OMR1`, one byte for the layer count (1–32), then all zero-padded
+  64-byte keys followed by the 256×256 RGBA8 tiles (normal XY, height, roughness) in key order.
+  `tests/ENG2/masonry_pack.py` checks the pack; `tests/ENG2/masonry.py` compares matched walks
+  and a point light fading in and out in modes 0, 1 and 2. `tests/ENG2/masonry_all.py` exercises
+  the adaptive profiles, wood and metal controls, and the fallback paths.
+
+### Edge lighting (r_om_bevel, GL3 High and Custom)
+
+At map load, `gl3_smooth.c` matches opposite windings of shared edges on opaque, axis-aligned
+world faces before normal smoothing. A side qualifies only if all its segments meet outward-facing
+perpendicular neighbours. Missing neighbours, flat splits and inside corners do not qualify. Four
+bytes per brush vertex encode distances to eligible sides; decode before interpolation. No extra
+pass, texture, subdivision or collision change. Moving brushes and models are not bevelled.
+
+The opaque world shader bends the lighting normal within 3 units of the edge and fades the
+curve over 260–680 units. Only baked light drives the broad highlight. Dynamic lights use
+the bent normal without multiplying that highlight. `r_om_bevel_wide 0` restores the narrow
+1.4-unit profile with its 160–500 unit fade. This uses the enhanced world
+shader variant (per-pixel lighting model 1), independently of the detail texture switch. Low,
+Medium, Minimal and GLES keep the original lighting. Toggle live with `r_om_bevel 0/1`.
+`tests/ENG2/bevel.py` checks the truck lip and vertical edge against a coplanar split and an inside
+corner on `dm/nycctf1`; `--wide` checks the ambient band width, `--walk` a moving camera
+and `--fallback` the unchanged paths.
 
 ### Materials (gl3_material.c, materials/om_materials.txt)
 
@@ -947,6 +1199,25 @@ correction away and put ours in its place".
   kosovo, desert (sud, irq), siberia, castle (ger), japan (jpn). Removed with it: r_om_look_strength (Gloom), the
   split toning and toe/shoulder looks, the "adapt" share, r_om_hdr_curve and the Narkowicz ACES of the r_om_look 0
   path (that path keeps the shoulder). r_om_look 0 brings the old table and HDR grade back (renderer restart).
+
+### Soft tones (`r_om_softtone`, GL3 High and Custom)
+
+With the modern grade active, `1` lifts dark tones without raising black and rolls off highlights
+by scaling linear RGB together. `2` uses a stronger curve. `0` keeps the old composite.
+The default `-1` selects `1` on High and `0` elsewhere.
+Four neighbouring samples in the same view preserve fine contrast before motion blur. Spatial
+dither replaces the animated one-level dither; film grain and the menu gamma controls still apply.
+No extra pass or history. `tests/ENG2/softtone.py` compares a light sweep on `arm1` in modes 0/1/2;
+use `--fallback` on Low, GLES or Custom with `r_om_look 0` set before launch.
+
+### Shadow colour (`r_om_shadow_chroma`, GL3 High and Custom)
+
+In `Grade`, after the menu controls and before the LUT, mix display RGB toward its Rec. 709
+luma. The archived strength (0–1, default `-1`: on for High only) scales with the Film Camera blend. The mix peaks
+at 45% below 0.12 and falls smoothly to zero at 0.62, using the **brightest channel** so a
+bright red signal is not mistaken for a shadow. No history, additional samples or passes.
+`tests/ENG2/shadow_chroma.py` checks shadow colour, luma, lamps and reset on a moving `tsr1`
+camera. Compare 0 and 1 with `--fallback` on Low, GLES or with `r_om_camera 0`.
 
 ## r_om_probes: reflection probes behind SSR (gl3_post.c)
 
@@ -1081,6 +1352,8 @@ correction away and put ours in its place".
   with OM_GHL_BEAM_HINT 3; an instance that drew such a texture is remembered by its handle (gl3_ghoul.c) and from its
   next frame the whole model is tessellated at r_om_tess_models - the whole model, so lid and body meet without a
   crack. The arm1 bin's five-sided lid gets a round silhouette. r_om_tess_round 0 turns it off.
+  Keep the rectangular NYC “Pitch In” bin out of this list: the smoothed corner normals bow its
+  sides and lettering. `tests/ENG2/bin_round.py` compares both bins over a full turn on tsr1 and arm1.
 
 ## r_om_lshadow: lamp shadows of moving casters (owner: "at least dynamic shadows from the lights")
 
@@ -1222,6 +1495,13 @@ correction away and put ours in its place".
   sides under a bright floor and a lamp-lit ceiling, jpn2), the side facing the lit part of the room is lighter,
   coloured walls tint. Applied in the emulator's ambient term, vertex (Lighting) and per-pixel (omLit) paths, with
   the view's eye-to-world rotation; all lit Ghoul draws on arm1, jpn2, kos1 go through it.
+* `r_om_model_bounce` (0..1, default `-1`: on for desktop GL3 High only) estimates diffuse colour bleed
+  on models only. Each existing hit stores the baked RGB times the wall texture's mean RGB,
+  attenuated by incidence and distance (half at 96 units). Misses contribute nothing. The
+  interpolated return favours the facing axis, with a smaller contribution from the four sides.
+  This uses the existing ambient cube, not extra rays or a screen pass. It does not relight smoke.
+  `tests/ENG2/model_bounce.py` checks the bin and a control wall on `arm1` during approach,
+  retreat and reset, with SSR history off to isolate the model response.
 * `r_om_ambcube_debug 1`: +x red, +y green, +z blue (checked: the side facing +x is red); 2 prints the factors
   (OMAMB). arm1 shop: the sides differ by about 15 %, at a doorway or window up to 2 : 0.25.
 * Not done: the map lights still reach a model through walls (no occlusion test in GatherWorldLights). Done later:
@@ -1453,6 +1733,12 @@ shadows 256 / 2 lamps / 4 taps, no SSAO / SSR, half-size volumetric fog, mirrors
 upscale, FXAA without MSAA, no tessellation, no per-pixel model light), 2 medium, 3 high (this build's defaults).
 Applied once when it changes, the single settings stay editable; GLES builds start on 1. tsr1 GTX 1050 Ti 1280x720:
 high 9.94 ms GPU, medium 9.24, low 3.73.
+
+High enables `r_om_terrain_smooth` and `r_om_natural_slopes` on GL3 and GLES3.
+Minimal, Low and Medium disable both; Custom leaves both alone. The separate
+`r_om_terrain_preset` tracks the last selection so an existing High profile
+gets just these keys once, without reapplying other settings. See
+`tests/ENG2/terrain_preset.cfg` and `tests/ENG2/terrain_preset.py`.
 
 ## Lamp shadows on 16-unit GPUs
 
@@ -1694,6 +1980,15 @@ client fx module) to start an effect in front of the eye.
   at 90 degrees 3 px, under 40 degrees the 14 px cap. The fixed 9 px made the tsr1 intro's high wide shots look like
   a tilt-shift model; now wide shots stay nearly sharp and long lenses (close-ups, the scope) blur the background.
   Checked on the tsr1 intro (cl_cinematicfreeze 1 there).
+
+## Survival: Blood Night sky
+
+* Only while configstring 3553 announces combat, `cl_view` derives a smooth
+  1.5 s onset from the wave start and interpolated game clock. The sky alone
+  eases out for one second on victory; defeat cancels it. The intensity
+  travels in local `RDF_NIGHT_MASK` bits, not playerstate or saved cvars.
+  `omBloodNight` in the GL3/GLES sky shader colours the lower sky before the
+  opaque fog override, protecting bright windows. No post pass or flashes.
 
 ## r_om_skyflow: drifting cloud masses over the painted sky (2026-11-11)
 
