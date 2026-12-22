@@ -31,10 +31,49 @@ writes into it.
   changes; console always available.
 - **Graphics**: defaults at maximum quality; bloom on emissive surfaces, volumetric fog, soft sun shadows,
   per-pixel dynamic lights, soft particles and other effects, each with its own switch in the Video menu (some are
-  still being tuned).
+  still being tuned). On desktop GL3, High and the default desktop settings bring out scratches on metal
+  and the grain of concrete, brick and asphalt as you approach. A rough highlight moves across metal
+  map surfaces as you turn. Use `r_om_metal_sheen 0` to keep the scratches without the highlight,
+  `r_om_microdetail_range 0` for the shorter range or `r_om_microdetail 0` for the original detail
+  textures alone. On High or Custom GL3, light wraps around convex right angles on static
+  map geometry. Use `r_om_bevel_wide 0` for a narrower highlight or `r_om_bevel 0` for sharp edges.
+  With ambient occlusion enabled on these presets, `r_om_ssgi 1` adds colour reflected from nearby
+  visible surfaces. This experimental option is off by default (`r_om_ssgi 0`).
+  Linux builds include `om_materials.pak`. On GL3 High or Custom, `r_om_masonry 1` adds relief to
+  brick, subway tiles, paving, ground, concrete, rough stone and metal; `2` adds parallax.
+  `r_om_facades 0` disables the extra brick facades. `r_om_metal_relief 0` flattens metal seams
+  and rivets without disabling the sheen.
+  On `dm/nycctf1`, brick relief now aligns two adjacent strips up close and recesses the mortar.
+  `r_om_brick_courses 0` restores the previous brick layout.
+  `r_om_mineral 0` disables the concrete and rough stone profiles. `r_om_joints 0` restores the previous
+  brick shading and flat subway tiles. `r_om_brick_soft 0` restores the sharper brick surface.
+  Set `r_om_masonry_all 0` to limit relief to the four packed profiles. With `r_om_look 1`,
+  `r_om_softtone 1` softens highlights and lifts shadow detail; `2` makes the effect stronger.
+  Both options default to `0` (original look).
+  With Film Camera active on GL3 High or Custom, `r_om_shadow_chroma 1` tones down colour casts
+  in shadows while preserving bright signals. Try `0.5` for a lighter touch or `0` (default) to disable it.
+  On GL3 High or Custom, `r_om_model_bounce 1` lets nearby walls and floors tint the light on
+  characters, weapons and props. Requires `r_om_ambcube`. Use `0.5` for half strength or `0` (default) for the original lighting.
+  On `dm/nycctf1`, `r_om_local_air 1` adds ground mist and dust under the garage lights,
+  and shafts through the warehouse windows. Experimental, off by default. Requires GL3 High
+  or Custom and `r_om_volfog 1`. `r_om_beams_motes 0` disables the dust specks.
+  GL3 High automatically adds shafts and mist around detected lights, windows, dark
+  low rooms and alleys. `r_om_air_auto -1` follows High (default), `0` disables it,
+  `1` also enables it on Custom with volume fog. The manual NYC layout takes precedence.
+  High spreads light and dust across fluorescent fixtures and suppresses automatic
+  window shafts under dark skies. `r_om_air_natural -1` follows High (default),
+  `0` restores the original cones, `1` also uses the new shapes with automatic air on Custom.
+  Try `r_om_air_env 1` for less dust under lights and clear floors in rooms and alleys.
+  Only sheltered tunnel and sewer floors keep a faint mist in the distance. Default: `0`.
+  With radial fog, `r_om_tunnelfog 1` softens abrupt fog boundaries along the subway tracks.
+  Add `r_om_tunneltint 1` to soften the red cast of the haze without desaturating the lights.
+  Both default to `0`.
 - **Menus**: a new widescreen menu with free fonts (Play, JetBrains Mono) that scale to any resolution and cover
   Latin and Cyrillic text. The parental lock is removed; violence is always at full level.
 - **Movement**: Quake II player movement with SoF's differences.
+- **Campaign on desktop Linux**: ordinary human enemies can fall with joint limits and collisions. `om_ragdoll_campaign 0` restores the original death animations for new kills; `om_ragdoll_arms 0` disables extra arm damping.
+- **Zombie Survive (preview)**: a cooperative PvE mode on the CTF maps, playable from the main menu — waves of
+  common infected, a shop, buildable defenses and event trials. See its section below.
 - **One mode**: Only mode B is built and maintained. That is everything open source (engine, renderer, sound, game and player modules). All 32 campaign maps load and run; AI, some scripted sequences and some weapon details are unfinished. The retail Windows game DLL (mode A) is not a development target.
 - **Multiplayer**: openMERC servers and clients play with each other. Original 1.07f servers, clients and demos are
   **not** compatible (see *Clean room*), and no compatibility mode is planned.
@@ -111,6 +150,40 @@ To do:
 - [ ] E16. Lava and molten metal
 - [ ] E17. Breath in the cold, respawn and teleport
 - [ ] C1. Characters really speak: the mouth opens and moves with the voice, no swapped face texture
+
+## Zombie Survive (preview)
+
+A cooperative PvE mode in the making, built on the CTF maps. Waves of common infected rush the old blue flag
+base; between waves the survivors buy equipment and dig in. The match ends the moment every survivor is down or
+one infected reaches the flag. Rules, waves and equipment are still changing; most additions sit behind their
+own switches, and the plans live in [docs/PLAN-zombie-survive.md](docs/PLAN-zombie-survive.md),
+[docs/PLAN-zombie-anims.md](docs/PLAN-zombie-anims.md) and
+[docs/PLAN-survival-progression.md](docs/PLAN-survival-progression.md).
+
+Start it from the main menu: **ZOMBIE SURVIVE - PREVIEW** (runs `menus/om_survival_preview.cfg`).
+
+In the preview today:
+
+- waves of common infected: knife-only bot clients with hidden spawns, waypoint pursuit, pack pressure and
+  varied feral gaits, wound reactions (limps, a guarded arm, staggers) and per-runner voices;
+- short preparation breaks with a wave HUD: shop and armory purchases, kill bounties, ready votes and a break
+  loop under the map score;
+- equipment: the patrol sentry turret, fort buildables (wire, sandbags) and the LM trip mine;
+- events and trials: cargo drops, night waves, the fog forecast and the progression vote.
+
+### Fog trial
+
+Set `om_survival_progression 1` and `om_survival_fog 1` before loading
+the map. Watch for the forecast on the break before wave 8 (wave 2 if
+cargo is off). Cover a short approach with the sentry. Infected lose
+distant targets in the fog, but gunfire still gives you away.
+
+### Patrol sentry
+
+With `om_sentry_patrol 1`, set `om_sentry_auto 1` before loading the map for
+continuous fire on visible targets and faster handoffs. `om_sentry_brass 1`
+adds spinning cases that bounce and ring on landing. Both options default
+to off. Aim at the empty sentry and press Use to load it with your 9 mm rounds.
 
 ## Build (Windows)
 
@@ -208,10 +281,53 @@ GOG или диск с патчем 1.07f). openMERC читает `.pak`-фай�
   сохранения и переходы между уровнями; консоль доступна всегда.
 - **Графика**: по умолчанию максимальное качество; bloom только на светящихся поверхностях, объёмный туман, мягкие
   тени от солнца, попиксельные динамические источники света, мягкие частицы и другие эффекты, у каждого свой
-  переключатель в меню «Видео» (часть ещё дорабатывается).
+  переключатель в меню «Видео» (часть ещё дорабатывается). На ПК с GL3 на высоком качестве и при стандартных
+  настройках по мере приближения видны царапины на металле и фактура бетона, кирпича и асфальта.
+  При смене угла обзора по металлическим поверхностям карты скользит зернистый блик.
+  `r_om_metal_sheen 0` убирает только блик, оставляя царапины.
+  Команда `r_om_microdetail_range 0` возвращает прежнюю короткую дистанцию, а `r_om_microdetail 0`
+  оставляет только исходные детальные текстуры. На высоких или своих настройках GL3 свет плавно
+  огибает выпуклые прямые углы неподвижных поверхностей карты. `r_om_bevel_wide 0` возвращает узкий
+  блик, а `r_om_bevel 0` — резкие грани.
+  При включённом затенении SSAO на этих настройках `r_om_ssgi 1` добавляет отражённый свет от
+  соседних видимых поверхностей. Экспериментальная настройка по умолчанию выключена (`r_om_ssgi 0`).
+  В сборку Linux входит `om_materials.pak`. На высоких или своих настройках GL3 `r_om_masonry 1`
+  добавляет рельеф кирпичу, плитке метро, брусчатке, грунту, бетону, камню и металлу, `2` добавляет параллакс.
+  `r_om_facades 0` отключает рельеф дополнительных кирпичных фасадов. `r_om_metal_relief 0`
+  убирает рельеф стыков и заклёпок на металле, сохраняя блеск.
+  На `dm/nycctf1` рельеф кирпича вблизи совмещает ряды на стыке двух участков стены
+  и углубляет швы. `r_om_brick_courses 0` возвращает прежнюю кладку.
+  `r_om_mineral 0` отключает профили бетона и грубого камня.
+  `r_om_joints 0` возвращает прежнее освещение кирпича и плоскую плитку, `r_om_brick_soft 0` —
+  резкую фактуру кирпича. С `r_om_masonry_all 0` рельеф остаётся только у четырёх текстур
+  с готовыми профилями. При `r_om_look 1`
+  настройка `r_om_softtone 1` смягчает яркий свет и проявляет детали в тенях, `2` усиливает эффект.
+  Обе настройки по умолчанию выключены (`0` — исходный вид).
+  С включённой плёночной камерой на GL3 High и Custom `r_om_shadow_chroma 1` приглушает цвет
+  в тенях, сохраняя яркие сигналы. `0.5` даёт более мягкий эффект, `0` (по умолчанию) отключает его.
+  На GL3 High и Custom `r_om_model_bounce 1` добавляет персонажам, оружию и предметам мягкий
+  отсвет от ближайших стен и пола. Нужен `r_om_ambcube`. `0.5` уменьшает силу вдвое, `0` (по умолчанию) возвращает прежний свет.
+  На `dm/nycctf1` команда `r_om_local_air 1` добавляет дымку над асфальтом, пыль в свете
+  фонарей у гаражей и лучи из окон склада. По умолчанию выключено. Нужны высокие или свои
+  настройки GL3 и `r_om_volfog 1`. Команда `r_om_beams_motes 0` отключает пылинки.
+  На высоких настройках GL3 автоматически добавляет лучи у фонарей и окон, дымку
+  в тёмных низких помещениях и переулках. `r_om_air_auto -1` следует профилю High
+  (по умолчанию), `0` отключает эффект, `1` разрешает его и на своих настройках
+  с объёмным туманом. Ручная разметка NYC имеет приоритет.
+  На High свет и пыль распределены по всей длине ламп дневного света, а при тёмном небе
+  из окон не идут солнечные лучи. `r_om_air_natural -1` следует профилю High (по умолчанию),
+  `0` возвращает прежние конусы, `1` применяет новую форму и на своих настройках с включённым `r_om_air_auto`.
+  С `r_om_air_env 1` под лампами меньше пыли, а в комнатах и переулках нет дымки у пола.
+  Лёгкая дымка остаётся вдали под сводами тоннелей и канализации. По умолчанию `0`.
+  При радиальном тумане `r_om_tunnelfog 1` убирает резкую границу тумана поперёк путей метро.
+  Вместе с ним `r_om_tunneltint 1` приглушает рыжий оттенок дымки, сохраняя цвет огней.
+  Обе настройки по умолчанию выключены (`0`).
 - **Меню**: новое широкоформатное меню со свободными шрифтами (Play, JetBrains Mono), которые масштабируются под
   любое разрешение и поддерживают латиницу и кириллицу. Родительского замка нет, насилие всегда на максимуме.
 - **Перемещение**: движение игрока Quake II с отличиями SoF.
+- **Кампания в Linux на ПК**: при падении обычных противников учитываются столкновения и ограничения суставов. `om_ragdoll_campaign 0` возвращает исходные анимации для новых смертей, `om_ragdoll_arms 0` отключает дополнительное гашение раскачки рук.
+- **Zombie Survive (пробная версия)**: кооперативный PvE-режим на CTF-картах, запускается из главного меню —
+  волны заражённых, магазин, строящаяся оборона и события. Подробности в отдельном разделе ниже.
 - **Один режим**: Only mode B is built and maintained. Это всё открытое (движок, рендерер, звук, игровой модуль и модуль игрока). Все 32 карты кампании загружаются и работают, но ИИ противников, часть скриптовых сцен и детали оружия ещё не доделаны. Розничная Windows-библиотека игры (режим A) не является целью разработки.
 - **Сетевая игра**: серверы и клиенты openMERC играют друг с другом. С оригинальными серверами, клиентами и демо
   1.07f openMERC **не совместим** (см. «Чистая комната»), режима совместимости не будет.
@@ -288,6 +404,41 @@ GOG или диск с патчем 1.07f). openMERC читает `.pak`-фай�
 - [ ] E16. Лава и расплавленный металл
 - [ ] E17. Дыхание на морозе, возрождение и телепорт
 - [ ] C1. Персонажи по-настоящему говорят: рот открывается и двигается с голосом, без подмены текстуры лица
+
+### Zombie Survive (пробная версия)
+
+Кооперативный PvE-режим, который строится на CTF-картах. Волны заражённых идут к старой синей базе с флагом;
+между волнами выжившие закупаются и укрепляются. Матч кончается, когда все выжившие пали или заражённый
+добрался до флага. Правила, волны и снаряжение ещё меняются; большинство нововведений включено своими
+переключателями, а планы лежат в [docs/PLAN-zombie-survive.md](docs/PLAN-zombie-survive.md),
+[docs/PLAN-zombie-anims.md](docs/PLAN-zombie-anims.md) и
+[docs/PLAN-survival-progression.md](docs/PLAN-survival-progression.md).
+
+Запуск из главного меню: **ZOMBIE SURVIVE - PREVIEW** (выполняет `menus/om_survival_preview.cfg`).
+
+Что уже есть в пробной версии:
+
+- волны обычных заражённых: боты с ножом, скрытые точки появления, погоня по вейпоинтам, давление стаи,
+  разные звериные походки, реакции на ранения (хромота, оберегание руки, шатание) и голоса у каждого бегуна;
+- короткие перерывы с HUD волны: магазин и оружейная, награды за убийства, голосование о готовности и музыка
+  перерыва поверх темы карты;
+- снаряжение: патрульная турель, укрепления (проволока, мешки) и мины-растяжки LM;
+- события и испытания: грузы, ночные волны, прогноз тумана и голосование прогрессии.
+
+#### Туман (испытание)
+
+До загрузки карты включите `om_survival_progression 1` и `om_survival_fog 1`.
+Прогноз появится перед восьмой волной, а если груз выключен — перед второй.
+Ставьте турель ближе к проходу. В тумане заражённые теряют вас из виду
+на расстоянии, но выстрелы по-прежнему выдают позицию.
+
+#### Патрульная турель
+
+При `om_sentry_patrol 1` до загрузки карты включите `om_sentry_auto 1`,
+чтобы турель вела непрерывный огонь по видимой цели и быстрее переходила
+к следующей. С `om_sentry_brass 1` из корпуса вылетают гильзы и со звоном
+отскакивают от пола. Обе настройки по умолчанию выключены. Для зарядки
+наведите прицел на пустую турель и нажмите «Использовать». Нужны патроны 9 мм.
 
 ### Сборка (Windows)
 
