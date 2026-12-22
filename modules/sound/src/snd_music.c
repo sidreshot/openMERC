@@ -61,6 +61,9 @@ static struct {
 
 static track_t tracks[NTRACKS];
 static int mstate, designer, lastmode, intensity;
+static cvar_t *break_music;
+static int break_wave;
+static char break_status[64];
 
 static const char *track_names[NTRACKS] = {"calm", "middle", "action", "unused", "designer"};
 static const char *state_names[3] = {"none", "playing", "silenced"};
@@ -159,7 +162,10 @@ static void free_set(void)
 {
     int i;
     Mus_Stop();
-    for (i = 0; i < mset.count; i++) {
+    break_wave = 0;
+    break_status[0] = 0;
+    /* load_set reserves one extra piece for the current shopping break. */
+    for (i = 0; mset.p && i <= mset.count; i++) {
         free(mset.p[i].l);
         free(mset.p[i].r);
     }
@@ -314,6 +320,7 @@ static void load_set(const char *name)
 
 void Mus_Init(void)
 {
+    break_music = eng.Cvar_Get("om_survival_break_music", "0", 0, NULL);
     free_set();
     mstate = S_SILENCED;
     designer = 0;
@@ -463,7 +470,8 @@ void Mus_SetDesignerInfo(int value)
         designer = 0;
         /* intensity 3 selects the unused track (silence); >= 4 would crash the original: taken as 3 */
         t = intensity >= 0 && intensity <= 3 ? intensity : T_UNUSED;
-        fade(t, 255, FADE_IN);
+        if (t != T_UNUSED || tracks[t].piece < 0)
+            fade(t, 255, FADE_IN);
         fade(T_DESIGNER, 0, FADE_OUT);
     } else if (value == 0) {
         silence_all(FADE_QUICK);
@@ -479,6 +487,50 @@ void Mus_SetDesignerInfo(int value)
 
 static void stream_track(int t);
 
+/* The wave HUD publishes "wave left seconds ready" in CS_SURVIVAL_WAVE.
+   Only local, numbered files are selectable. Leave the map's music state and
+   playback position alone: crossfade the spare source over it during prep. */
+static void update_break(void)
+{
+    const char *status = break_music->value && s_musicenabled->value ? CL_ConfigString(3551) : "";
+    track_t *tr = &tracks[T_UNUSED];
+    piece_t *pc = &mset.p[mset.count];
+    int wave, left, seconds, ready, number = 0;
+
+    if (!strcmp(status, break_status))
+        return;
+    _snprintf_s(break_status, sizeof(break_status), _TRUNCATE, "%s", status);
+    if (sscanf(status, "%6d %6d %6d %1d", &wave, &left, &seconds, &ready) != 4 ||
+        wave <= 0 || left != 0 || seconds <= 0)
+        wave = 0;
+    if (wave == break_wave)
+        return;
+    break_wave = wave;
+    if (wave) {
+        number = 1 + (wave - 1) % 4;
+        free(pc->l);
+        free(pc->r);
+        memset(pc, 0, sizeof(*pc));
+        memset(tr, 0, sizeof(*tr));
+        tr->piece = -1;
+        tr->gen = ++gen_counter;
+        _snprintf_s(pc->left, sizeof(pc->left), _TRUNCATE, "sound/music/om_break/l%d.adp", number);
+        _snprintf_s(pc->right, sizeof(pc->right), _TRUNCATE, "sound/music/om_break/r%d.adp", number);
+        load_piece(pc);
+        if (!pc->ok || pc->rate > MUS_MAXRATE || pc->srclen < pc->rate)
+            return; /* missing optional asset: keep the level soundtrack */
+        pc->volume = 255;
+        tr->piece = mset.count;
+        fade(T_UNUSED, 255, FADE_IN);
+    } else if (tr->piece >= 0) {
+        fade(T_UNUSED, 0, FADE_OUT);
+    } else {
+        return;
+    }
+    if ((int)om_debug->value & 1)
+        Snd_Printf("OMsnd: [p=%d] break wave %d track %d\n", paintedtime, wave, number);
+}
+
 void Mus_Update(void)
 {
     int t, m;
@@ -491,6 +543,8 @@ void Mus_Update(void)
             apply_mode(m);
             lastmode = m;
         }
+        if (break_music->value || break_wave)
+            update_break();
     }
     out_init();
     /* levels (SPEC-040 5.2) */
@@ -535,7 +589,7 @@ static void piece_end(int t)
                 tr->stopped = true;
         }
         /* flag 1 with a designer number: the same piece loops */
-    } else if (!designer) {
+    } else if (t != T_UNUSED && !designer) {
         int n = random_piece(t);
         if (n >= 0)
             tr->piece = n;
@@ -580,6 +634,8 @@ static void stream_track(int t)
 
     audible = s_musicenabled->value && Snd_ClientActive() && tr->level > 0 && tr->piece >= 0;
     gain = audible ? (float)(int)(tr->level * s_musicvolume->value) / 256.0f : 0.0f;
+    if (tracks[T_UNUSED].piece >= 0)
+        gain *= t == T_UNUSED ? 0.75f : 1.0f - tracks[T_UNUSED].level / 255.0f;
     alSourcef(src, AL_GAIN, gain > 0 ? gain : 0.0f);
     if (!audible) {
         /* a silent track does not advance (SPEC-040 5.2) */
