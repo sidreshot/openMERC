@@ -187,51 +187,60 @@ to off. Aim at the empty sentry and press Use to load it with your 9 mm rounds.
 
 ## Footage
 
-Clips recorded during verification runs. They are assets of the
-[media release](https://github.com/sidreshot/openMERC/releases/tag/media), not files of this repository.
+Clips recorded during verification runs. Every preview plays right in the page; clicking it opens the full
+clip. The files are assets of the [media release](https://github.com/sidreshot/openMERC/releases/tag/media),
+not files of this repository.
 
-### Zombie Survive in motion
+### Zombie Survive
 
-The preview profile on `dm/nycctf1`: the mode in motion, a doorway pile-up and a stairs playtest.
+**The preview profile on `dm/nycctf1`: the mode in motion.**
 
-[![zs-preview](https://github.com/sidreshot/openMERC/releases/download/media/zs-preview.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-preview.mp4)
-[![zs-horde-doorway](https://github.com/sidreshot/openMERC/releases/download/media/zs-horde-doorway.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-horde-doorway.mp4)
-[![zs-playtest-stairs](https://github.com/sidreshot/openMERC/releases/download/media/zs-playtest-stairs.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-playtest-stairs.mp4)
-The ZMotion movement set: raised arms on the sprint, the guarded wounded arm, the limp clock, the outrigger
-balance.
+[![Zombie Survive preview](https://github.com/sidreshot/openMERC/releases/download/media/zs-preview.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-preview.mp4)
 
-[![zs-rush-arms](https://github.com/sidreshot/openMERC/releases/download/media/zs-rush-arms.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-rush-arms.mp4)
-[![zs-arm-guard](https://github.com/sidreshot/openMERC/releases/download/media/zs-arm-guard.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-arm-guard.mp4)
-[![zs-limp-clock](https://github.com/sidreshot/openMERC/releases/download/media/zs-limp-clock.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-limp-clock.mp4)
-[![zs-outrigger](https://github.com/sidreshot/openMERC/releases/download/media/zs-outrigger.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-outrigger.mp4)
-Events and equipment: the fog trial, a night wave, the patrol sentry, the brass cases.
+**A doorway pile-up with press-in, and a stairs playtest.**
 
-[![zs-fog-wave](https://github.com/sidreshot/openMERC/releases/download/media/zs-fog-wave.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-fog-wave.mp4)
-[![zs-night-wave](https://github.com/sidreshot/openMERC/releases/download/media/zs-night-wave.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-night-wave.mp4)
-[![zs-sentry-patrol](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-patrol.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-patrol.mp4)
-[![zs-sentry-brass](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-brass.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-brass.mp4)
+[![Doorway pile-up](https://github.com/sidreshot/openMERC/releases/download/media/zs-horde-doorway.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-horde-doorway.mp4)
+[![Stairs playtest](https://github.com/sidreshot/openMERC/releases/download/media/zs-playtest-stairs.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-playtest-stairs.mp4)
+
+**The ZMotion movement set:** raised arms on the sprint, the guarded wounded arm, the limp clock, the outrigger balance.
+
+[![Raised arms on the sprint](https://github.com/sidreshot/openMERC/releases/download/media/zs-rush-arms.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-rush-arms.mp4)
+[![Guarded wounded arm](https://github.com/sidreshot/openMERC/releases/download/media/zs-arm-guard.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-arm-guard.mp4)
+[![Limp clock](https://github.com/sidreshot/openMERC/releases/download/media/zs-limp-clock.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-limp-clock.mp4)
+[![Outrigger balance](https://github.com/sidreshot/openMERC/releases/download/media/zs-outrigger.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-outrigger.mp4)
+
+**Events and equipment:** the fog trial, a night wave, the patrol sentry, the brass cases.
+
+[![Fog trial](https://github.com/sidreshot/openMERC/releases/download/media/zs-fog-wave.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-fog-wave.mp4)
+[![Night wave](https://github.com/sidreshot/openMERC/releases/download/media/zs-night-wave.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-night-wave.mp4)
+[![Patrol sentry](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-patrol.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-patrol.mp4)
+[![Brass cases](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-brass.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-brass.mp4)
+
 ### Campaign ragdoll (desktop Linux)
 
-A prototype run, then campaign deaths with `om_ragdoll_campaign 1`.
+**A prototype run, then campaign deaths with `om_ragdoll_campaign 1`.**
 
-[![ragdoll-prototype](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-prototype.gif)](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-prototype.mp4)
-[![ragdoll-campaign](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-campaign.gif)](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-campaign.mp4)
+[![Ragdoll prototype](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-prototype.gif)](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-prototype.mp4)
+[![Campaign deaths](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-campaign.gif)](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-campaign.mp4)
+
 ### Graphics: original against the new look
 
-A/B clips: terrain smoothing, film tone, contact shadows, the sof27 set.
+**A/B clips:** terrain smoothing, film tone, contact shadows, the sof27 set.
 
-[![gfx-terrain-ab](https://github.com/sidreshot/openMERC/releases/download/media/gfx-terrain-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-terrain-ab.mp4)
-[![gfx-tone-ab](https://github.com/sidreshot/openMERC/releases/download/media/gfx-tone-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-tone-ab.mp4)
-[![gfx-contact-shadows-ab](https://github.com/sidreshot/openMERC/releases/download/media/gfx-contact-shadows-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-contact-shadows-ab.mp4)
-[![gfx-sof27-ab](https://github.com/sidreshot/openMERC/releases/download/media/gfx-sof27-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-sof27-ab.mp4)
-Single new looks: SSGI, the metal sheen, bevels, masonry relief, radial fog, natural air.
+[![Terrain smoothing A/B](https://github.com/sidreshot/openMERC/releases/download/media/gfx-terrain-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-terrain-ab.mp4)
+[![Film tone A/B](https://github.com/sidreshot/openMERC/releases/download/media/gfx-tone-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-tone-ab.mp4)
+[![Contact shadows A/B](https://github.com/sidreshot/openMERC/releases/download/media/gfx-contact-shadows-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-contact-shadows-ab.mp4)
+[![sof27 A/B](https://github.com/sidreshot/openMERC/releases/download/media/gfx-sof27-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-sof27-ab.mp4)
 
-[![gfx-ssgi](https://github.com/sidreshot/openMERC/releases/download/media/gfx-ssgi.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-ssgi.mp4)
-[![gfx-metal-sheen](https://github.com/sidreshot/openMERC/releases/download/media/gfx-metal-sheen.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-metal-sheen.mp4)
-[![gfx-bevel](https://github.com/sidreshot/openMERC/releases/download/media/gfx-bevel.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-bevel.mp4)
-[![gfx-masonry](https://github.com/sidreshot/openMERC/releases/download/media/gfx-masonry.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-masonry.mp4)
-[![gfx-radial-fog](https://github.com/sidreshot/openMERC/releases/download/media/gfx-radial-fog.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-radial-fog.mp4)
-[![gfx-air-natural](https://github.com/sidreshot/openMERC/releases/download/media/gfx-air-natural.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-air-natural.mp4)
+**Single new looks:** SSGI, the metal sheen, bevels, masonry relief, radial fog, natural air.
+
+[![SSGI](https://github.com/sidreshot/openMERC/releases/download/media/gfx-ssgi.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-ssgi.mp4)
+[![Metal sheen](https://github.com/sidreshot/openMERC/releases/download/media/gfx-metal-sheen.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-metal-sheen.mp4)
+[![Bevels](https://github.com/sidreshot/openMERC/releases/download/media/gfx-bevel.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-bevel.mp4)
+[![Masonry relief](https://github.com/sidreshot/openMERC/releases/download/media/gfx-masonry.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-masonry.mp4)
+[![Radial fog](https://github.com/sidreshot/openMERC/releases/download/media/gfx-radial-fog.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-radial-fog.mp4)
+[![Natural air](https://github.com/sidreshot/openMERC/releases/download/media/gfx-air-natural.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-air-natural.mp4)
+
 ## Build (Windows)
 
 Requirements:
@@ -489,50 +498,60 @@ GOG или диск с патчем 1.07f). openMERC читает `.pak`-фай�
 
 ### Видео
 
-Ролики, записанные во время проверочных прогонов. Это файлы
-[медиа-релиза](https://github.com/sidreshot/openMERC/releases/tag/media), а не часть репозитория.
+Ролики, записанные во время проверочных прогонов. Превью играет прямо на странице, щелчок открывает полный
+ролик. Файлы лежат в [медиа-релизе](https://github.com/sidreshot/openMERC/releases/tag/media), а не в
+репозитории.
 
-#### Zombie Survive в движении
+#### Zombie Survive
 
-Пробный профиль на `dm/nycctf1`: режим в движении, давка в дверном проёме и плейтест на лестнице.
+**Пробный профиль на `dm/nycctf1`: режим в движении.**
 
-[![zs-preview](https://github.com/sidreshot/openMERC/releases/download/media/zs-preview.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-preview.mp4)
-[![zs-horde-doorway](https://github.com/sidreshot/openMERC/releases/download/media/zs-horde-doorway.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-horde-doorway.mp4)
-[![zs-playtest-stairs](https://github.com/sidreshot/openMERC/releases/download/media/zs-playtest-stairs.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-playtest-stairs.mp4)
-Набор движений ZMotion: поднятые руки на спринте, оберегание раненой руки, часы хромоты, баланс свободной рукой.
+[![Пробная версия Zombie Survive](https://github.com/sidreshot/openMERC/releases/download/media/zs-preview.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-preview.mp4)
 
-[![zs-rush-arms](https://github.com/sidreshot/openMERC/releases/download/media/zs-rush-arms.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-rush-arms.mp4)
-[![zs-arm-guard](https://github.com/sidreshot/openMERC/releases/download/media/zs-arm-guard.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-arm-guard.mp4)
-[![zs-limp-clock](https://github.com/sidreshot/openMERC/releases/download/media/zs-limp-clock.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-limp-clock.mp4)
-[![zs-outrigger](https://github.com/sidreshot/openMERC/releases/download/media/zs-outrigger.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-outrigger.mp4)
-События и снаряжение: испытание туманом, ночная волна, патрульная турель, гильзы.
+**Давка в дверном проёме и плейтест на лестнице.**
 
-[![zs-fog-wave](https://github.com/sidreshot/openMERC/releases/download/media/zs-fog-wave.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-fog-wave.mp4)
-[![zs-night-wave](https://github.com/sidreshot/openMERC/releases/download/media/zs-night-wave.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-night-wave.mp4)
-[![zs-sentry-patrol](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-patrol.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-patrol.mp4)
-[![zs-sentry-brass](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-brass.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-brass.mp4)
+[![Давка в дверном проёме](https://github.com/sidreshot/openMERC/releases/download/media/zs-horde-doorway.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-horde-doorway.mp4)
+[![Плейтест на лестнице](https://github.com/sidreshot/openMERC/releases/download/media/zs-playtest-stairs.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-playtest-stairs.mp4)
+
+**Набор движений ZMotion:** поднятые руки на спринте, оберегание раненой руки, часы хромоты, баланс свободной рукой.
+
+[![Поднятые руки на спринте](https://github.com/sidreshot/openMERC/releases/download/media/zs-rush-arms.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-rush-arms.mp4)
+[![Оберегание раненой руки](https://github.com/sidreshot/openMERC/releases/download/media/zs-arm-guard.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-arm-guard.mp4)
+[![Часы хромоты](https://github.com/sidreshot/openMERC/releases/download/media/zs-limp-clock.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-limp-clock.mp4)
+[![Баланс свободной рукой](https://github.com/sidreshot/openMERC/releases/download/media/zs-outrigger.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-outrigger.mp4)
+
+**События и снаряжение:** испытание туманом, ночная волна, патрульная турель, гильзы.
+
+[![Испытание туманом](https://github.com/sidreshot/openMERC/releases/download/media/zs-fog-wave.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-fog-wave.mp4)
+[![Ночная волна](https://github.com/sidreshot/openMERC/releases/download/media/zs-night-wave.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-night-wave.mp4)
+[![Патрульная турель](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-patrol.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-patrol.mp4)
+[![Гильзы турели](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-brass.gif)](https://github.com/sidreshot/openMERC/releases/download/media/zs-sentry-brass.mp4)
+
 #### Ragdoll кампании (Linux на ПК)
 
-Пробный прогон, затем смерти кампании при `om_ragdoll_campaign 1`.
+**Пробный прогон, затем смерти кампании при `om_ragdoll_campaign 1`.**
 
-[![ragdoll-prototype](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-prototype.gif)](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-prototype.mp4)
-[![ragdoll-campaign](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-campaign.gif)](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-campaign.mp4)
+[![Пробный ragdoll](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-prototype.gif)](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-prototype.mp4)
+[![Смерти кампании](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-campaign.gif)](https://github.com/sidreshot/openMERC/releases/download/media/ragdoll-campaign.mp4)
+
 #### Графика: оригинал против нового вида
 
-A/B-ролики: сглаживание склонов, плёночный тон, контактные тени, набор sof27.
+**A/B-ролики:** сглаживание склонов, плёночный тон, контактные тени, набор sof27.
 
-[![gfx-terrain-ab](https://github.com/sidreshot/openMERC/releases/download/media/gfx-terrain-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-terrain-ab.mp4)
-[![gfx-tone-ab](https://github.com/sidreshot/openMERC/releases/download/media/gfx-tone-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-tone-ab.mp4)
-[![gfx-contact-shadows-ab](https://github.com/sidreshot/openMERC/releases/download/media/gfx-contact-shadows-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-contact-shadows-ab.mp4)
-[![gfx-sof27-ab](https://github.com/sidreshot/openMERC/releases/download/media/gfx-sof27-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-sof27-ab.mp4)
-Отдельные новые виды: SSGI, блик металла, фаски, рельеф кладки, радиальный туман, естественный воздух.
+[![Сглаживание склонов A/B](https://github.com/sidreshot/openMERC/releases/download/media/gfx-terrain-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-terrain-ab.mp4)
+[![Плёночный тон A/B](https://github.com/sidreshot/openMERC/releases/download/media/gfx-tone-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-tone-ab.mp4)
+[![Контактные тени A/B](https://github.com/sidreshot/openMERC/releases/download/media/gfx-contact-shadows-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-contact-shadows-ab.mp4)
+[![Набор sof27 A/B](https://github.com/sidreshot/openMERC/releases/download/media/gfx-sof27-ab.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-sof27-ab.mp4)
 
-[![gfx-ssgi](https://github.com/sidreshot/openMERC/releases/download/media/gfx-ssgi.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-ssgi.mp4)
-[![gfx-metal-sheen](https://github.com/sidreshot/openMERC/releases/download/media/gfx-metal-sheen.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-metal-sheen.mp4)
-[![gfx-bevel](https://github.com/sidreshot/openMERC/releases/download/media/gfx-bevel.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-bevel.mp4)
-[![gfx-masonry](https://github.com/sidreshot/openMERC/releases/download/media/gfx-masonry.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-masonry.mp4)
-[![gfx-radial-fog](https://github.com/sidreshot/openMERC/releases/download/media/gfx-radial-fog.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-radial-fog.mp4)
-[![gfx-air-natural](https://github.com/sidreshot/openMERC/releases/download/media/gfx-air-natural.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-air-natural.mp4)
+**Отдельные новые виды:** SSGI, блик металла, фаски, рельеф кладки, радиальный туман, естественный воздух.
+
+[![SSGI](https://github.com/sidreshot/openMERC/releases/download/media/gfx-ssgi.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-ssgi.mp4)
+[![Блик металла](https://github.com/sidreshot/openMERC/releases/download/media/gfx-metal-sheen.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-metal-sheen.mp4)
+[![Фаски](https://github.com/sidreshot/openMERC/releases/download/media/gfx-bevel.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-bevel.mp4)
+[![Рельеф кладки](https://github.com/sidreshot/openMERC/releases/download/media/gfx-masonry.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-masonry.mp4)
+[![Радиальный туман](https://github.com/sidreshot/openMERC/releases/download/media/gfx-radial-fog.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-radial-fog.mp4)
+[![Естественный воздух](https://github.com/sidreshot/openMERC/releases/download/media/gfx-air-natural.gif)](https://github.com/sidreshot/openMERC/releases/download/media/gfx-air-natural.mp4)
+
 ### Сборка (Windows)
 
 Нужны Visual Studio 2022 Build Tools (MSVC **x86**), CMake 3.20+, Ninja, vcpkg (classic) с `sdl3:x86-windows` и
