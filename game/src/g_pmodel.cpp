@@ -9,6 +9,7 @@
 #include "damage/damage_api.h"  /* G3: player bodies */
 #include "modes/g_modes.h"       /* G9: carried CTF flag */
 #include "bots/bot_api.h"        /* G5: a bot must not play a pose that points the gun off the shot */
+#include "bots/bot_local.h"      /* BotFor: the survival limp state */
 
 using namespace ghoul;
 
@@ -32,6 +33,8 @@ struct PModel {
 
 static PModel pmodels[MAX_PMODELS];
 static int npmodels;
+static int publicModels;
+static constexpr int infectedSkins = 6;
 static int pmodel_default = -1;
 static PBolton pboltons[MAX_PBOLTONS];
 static int npboltons;
@@ -53,7 +56,7 @@ static void PM_FreeDescs(void)
 			pboltons[i].desc->Destroy(1);
 	memset(pmodels, 0, sizeof(pmodels));
 	memset(pboltons, 0, sizeof(pboltons));
-	npmodels = npboltons = 0;
+	publicModels = npmodels = npboltons = 0;
 	pmodel_default = -1;
 }
 
@@ -143,7 +146,7 @@ static void PM_PrecacheVoices(const char *dir)
 			gi.soundindex(va("%s/%s%d.wav", dir, g.e, k));
 }
 
-static void PM_LoadModel(const char *name)
+static void PM_LoadModel(const char *name, bool skinOnly = false)
 {
 	if (npmodels >= MAX_PMODELS)
 		return;
@@ -190,7 +193,10 @@ static void PM_LoadModel(const char *name)
 		if (d->GetBoltonEntry(i, &be))
 			PM_Bolton(be.file, lastskin);
 	}
-	PM_PrecacheBody(pm);
+	// The infected reuse meso_player. Another temporary body would roll a
+	// head cap in G3Gore and shift the first AI decisions of the wave.
+	if (!skinOnly)
+		PM_PrecacheBody(pm);
 	if (pmodel_default < 0)
 		pmodel_default = npmodels;
 	npmodels++;
@@ -306,13 +312,32 @@ void PModel_LevelStart(void)
 		PM_ReadList(alt->string, false);
 	if (pmodel_default < 0)
 		PM_LoadModel("mullins");
+	// Keep the optional records out of userinfo resolution. Prepare them before
+	// Ghoul signon, or use the normal roster for the entire map on a partial pack.
+	publicModels = npmodels;
+	if (GM_Mode() != GM_SURVIVAL || !gi.cvar("om_survival_common_skins", "0", 0)->value ||
+	    !gi.cvar("om_survival_common_infected", "0", 0)->value || !gix.FS_FileExists ||
+	    npmodels + infectedSkins > MAX_PMODELS)
+		return;
+	for (int k = 1; k <= infectedSkins; ++k) {
+		if (!gix.FS_FileExists(va("ghoul/pmodels/omzi%d.gpm", k)))
+			return;
+		for (const char *suffix : {"a", "b", "h", "f_n", "f_b", "f_p", "f_d"})
+			if (!gix.FS_FileExists(va("ghoul/custom/omzi%d%s.tga", k, suffix)))
+				return;
+	}
+	for (int k = 1; k <= infectedSkins; ++k) {
+		char name[16];
+		Com_sprintf(name, sizeof(name), "omzi%d", k);
+		PM_LoadModel(name, true);
+	}
 }
 
 void PModel_Shutdown(void) { PM_FreeDescs(); }
 
 static int PM_Find(const char *name)
 {
-	for (int i = 0; i < npmodels; i++)
+	for (int i = 0; i < publicModels; i++)
 		if (!Q_stricmp(pmodels[i].name, name))
 			return i;
 	return -1;
@@ -404,6 +429,10 @@ static void PM_PlantFeet(edict_t *ent)
 	int slot = PMSlot(ent);
 	float pitch = pm_gunpitch[slot];
 	float yaw = pm_gunyaw[slot];
+	if (ent->ghoulInst->GetAttachBolt()) {
+		PM_Root(ent, ent->mins[2], pitch, yaw);
+		return;
+	}
 	PM_Root(ent, 0, pitch, yaw);
 	vec3_t g;
 	float floorz = ent->s.origin[2] + ent->mins[2];
@@ -419,6 +448,11 @@ static void PM_SeatDead(edict_t *ent)
 {
 	if (!ent->ghoulInst)
 		return;
+	/* A wave clear can hand the live instance to bodyque without PModel_Died.
+	 * Release its ground pivot before seating the fall by the lowest bolt. */
+	GhoulID pivot = ent->ghoulInst->GetAttachBolt();
+	if (pivot && pivot == ent->ghoulInst->GetGhoulObject()->FindPart("quake_ground"))
+		ent->ghoulInst->SetAttachBolt(0);
 	PM_Root(ent, 0, 0, 0);
 	static const char *bolts[] = {"sbolt_heel_r", "sbolt_heel_l", "quake_ground"};
 	float lowest = 1.0e9f;
@@ -535,7 +569,20 @@ void PModel_Setup(edict_t *ent)
 	if (i < 0)
 		gi.error("No default player model.");
 	PModel *pm = &pmodels[i];
+	PModel *original = pm;
+	if (npmodels - publicModels == infectedSkins) {
+		Bot *bot = BotFor(ent);
+		if (bot && bot->survival_zombie && bot->common_infected &&
+		    !gi.cvar("om_survival_test_skin", "", 0)->string[0]) {
+			// Slot-stable across armour rebuilds. Do not consume the AI random stream.
+			pm = &pmodels[publicModels + (game.maxclients - bot->clientnum) % infectedSkins];
+		}
+	}
 	GGInst *oi = pm->rec ? GG_NewInst(pm->rec, ent) : NULL;
+	if (!oi && pm != original) {
+		pm = original;
+		oi = pm->rec ? GG_NewInst(pm->rec, ent) : NULL;
+	}
 	if (!oi && i != pmodel_default && pmodel_default >= 0) {
 		pm = &pmodels[pmodel_default];
 		oi = pm->rec ? GG_NewInst(pm->rec, ent) : NULL;
@@ -577,8 +624,12 @@ void PModel_Setup(edict_t *ent)
 
 	G3Body *body = Body_CreateForPlayer(ent, pm->base);
 	if (body) {
-		body->SetVoice(NULL, 1, 7, pm->sounddir);
-		body->SetFace(pm->face);
+		bool infected = c->pmodel >= publicModels;
+		body->SetVoice(NULL, 1, 7, infected ? original->sounddir : pm->sounddir);
+		// Preserve the original blink schedule (G3 shares the game RNG).
+		body->SetFace(infected && !original->face[0] ? "" : pm->face);
+		if (infected && gix.cvar_value("om_botdebug") >= 4)
+			gi.dprintf("CI_SKIN ent %d model %s\n", G_EdictNum(ent), pm->name);
 	}
 	c->pm_anim[0] = 0;
 	c->pm_crouched = (c->ps.pmove.pm_flags & PMF_DUCKED) != 0;
@@ -608,6 +659,8 @@ void PModel_ArmourChanged(edict_t *ent, bool armoured)
 // SPEC-780 7: on death in deathmatch the weapon models in both hands are taken off the body
 void PModel_Died(edict_t *ent)
 {
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE)
+		ent->s.skinnum &= 255;
 	G3Body *b = Body_Of(ent);
 	if (b) {
 		b->ClearHand(0);
@@ -673,6 +726,40 @@ static const char *PM_LocoName(int situation, int wclass, const char *side, char
 	return buf;
 }
 
+static int PM_CommonSprint(edict_t *ent)
+{
+	if (!(ent->spawnflags & SF_SURVIVAL_ZOMBIE))
+		return 0;
+	static cvar_t *sprint = gi.cvar("om_survival_common_sprint", "0", 0);
+	Bot *b = sprint->value ? BotFor(ent) : NULL;
+	return b && b->common_infected ? (int)sprint->value : 0;
+}
+
+static int PM_FeralGait(edict_t *ent)
+{
+	if (PM_CommonSprint(ent) < 2 || ent->health <= 0 || ent->deadflag)
+		return 0;
+	static cvar_t *feral = gi.cvar("om_survival_common_feral", "0", 0);
+	return feral->value ? 1 + BotFor(ent)->survival_gait : 0;
+}
+
+static bool PM_VariantStride(edict_t *ent, const char *clip)
+{
+	return PM_FeralGait(ent) && (!strcmp(clip, "std_raim_n_mrs_2") || !strcmp(clip, "cch_raim_fwd_mrs_2"));
+}
+
+static bool PM_UprightCommon(edict_t *ent)
+{
+	static cvar_t *upright = gi.cvar("om_survival_common_upright", "0", 0);
+	return upright->value && !(ent->client->ps.pmove.pm_flags & PMF_DUCKED) && PM_FeralGait(ent);
+}
+
+static bool PM_WoundedPose(edict_t *ent)
+{
+	static cvar_t *pose = gi.cvar("om_survival_common_wounded_pose", "0", 0);
+	return pose->value && PM_FeralGait(ent);
+}
+
 // Locomotion on the ground (AMEND-005 G18.26): facing = entity yaw, movement = horizontal velocity; running while the
 // run button counts (held, not exhausted); c = facing . movement: forwards c >= 0.8, backwards c <= -0.8, else
 // strafing, `lt` when moving right (right . movement >= 0), `rt` otherwise; crouched: still / moving lists. Standing
@@ -684,16 +771,84 @@ static const char *PM_Locomotion(edict_t *ent, char *buf, int len)
 	float speed = VectorNormalize(hv);
 	bool crouched = (c->ps.pmove.pm_flags & PMF_DUCKED) != 0;
 	int wc = PM_WeaponClass(c->inv ? InvCurWeapon(c->inv) : 0);
+	if ((!crouched || PM_FeralGait(ent)) && ent->g3body && PM_CommonSprint(ent)) {
+		Bot *b = BotFor(ent);
+		bool wounded = level.time < b->survival_limp_until;
+		if (!wounded || PM_WoundedPose(ent)) {
+			// After the hit reaction use the low-arm walk/rest while slowed.
+			// The legacy run and shuffle both bypass the infected arm pose.
+			static cvar_t *slouch = gi.cvar("om_survival_common_slouch", "0", 0);
+			if (!crouched && (wounded || (slouch->value && ent->groundentity && b->common_state == CI_IDLE &&
+			                             PM_FeralGait(ent) && (speed == 0 || b->common_wander_until > 0)))) {
+				const char *pose = speed ? "std_wnormal_n_pk_a" : "std_istand_n_a_n";
+				if (ent->g3body->HasAnim(Anim_Human(pose)))
+					return pose;
+				pose = speed ? "std_waim_fwd_p_2" : "std_a_dwn_p_2";
+				if (ent->g3body->HasAnim(Anim_Human(pose)))
+					return pose;
+			}
+			// A gait is a style, not a duck command. Keep the per-bot phase,
+			// knee and shoulder variation on the full-height loop.
+			if (PM_UprightCommon(ent)) {
+				const char *pose = speed ? "std_raim_n_mrs_2" : "std_a_dwn_p_2";
+				if (ent->g3body->HasAnim(Anim_Human(pose)))
+					return pose;
+			}
+			/* trun is a one-shot. A crowd stop also selected ashuffle, a
+			 * stationary aiming gesture carried into the next stride. */
+			if (speed > 0) {
+				int gait = PM_FeralGait(ent);
+				// The approach to base is CI_IDLE. Keep the runner's silhouette
+				// there, but leave acceleration to PM_StrideSpeed on contact.
+				static cvar_t *march = gi.cvar("om_survival_common_march_gaits", "0", 0);
+				if (!crouched && gait > 1 && (b->common_state == CI_CHASE || b->common_state == CI_ATTACK ||
+				                            (march->value && b->common_state == CI_IDLE))) {
+					const char *stride = gait == 2 ? "std_raim_n_mrs_2" : "cch_raim_fwd_mrs_2";
+					if (ent->g3body->HasAnim(Anim_Human(stride)))
+						return stride;
+				}
+				if (ent->g3body->HasAnim(Anim_Human("cch_r_n_pk_n")))
+					return "cch_r_n_pk_n";
+				if (ent->g3body->HasAnim(Anim_Human("std_r_n_pk_n")))
+					return "std_r_n_pk_n";
+				return PM_LocoName(LS_RUN_FWD, wc, "", buf, len);
+			} else if (ent->g3body->HasAnim(Anim_Human("cch_a_fwd_p_2")))
+				return "cch_a_fwd_p_2";
+		}
+	}
 	if (speed == 0) {
 		if (crouched)
 			return PM_LocoName(LS_CCH_STILL, wc, "", buf, len);
 		/* The standing aim holds a pistol straight up on dm/irqdm1, so a bot who has stopped
 		   to shoot looks like he is aiming at the ceiling. The walk-forward aim points the
 		   gun along the facing. A player who is not in a fight keeps the standing aim. */
-		if (Bot_IsBot(ent) && Bot_Fighting(ent))
+		if (Bot_IsBot(ent) && Bot_Fighting(ent)) {
+			/* a wave zombie fights shuffling, not aiming a pistol one-handed */
+			if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+				GGInst *oi = GG_ObjInstOfEntity(ent);
+				if (oi) {
+					GGModel *m = GG_InstModel(oi);
+					if (GG_FindSequence(m, "std_wcarry1_n_n_n"))
+						return "std_wcarry1_n_n_n";
+					if (GG_FindSequence(m, "std_ashuffle_n_p_a"))
+						return "std_ashuffle_n_p_a";
+				}
+			}
 			return PM_LocoName(LS_WALK_FWD, wc, "", buf, len);
+		}
 		static const char *const aim[] = {"std_a_fwd_p_2", "std_a_fwd_p_2", "std_ialert_n_p_n", "std_a_fwd_r_2",
 		                                  "std_a_fwd_ms_2", "std_a_fwd_ms_2", "std_a_fwd_l_2"};
+		/* a wave zombie idles loose (commoves) or hunched, not in a pistol alert */
+		if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+			GGInst *oi = GG_ObjInstOfEntity(ent);
+			if (oi) {
+				GGModel *m = GG_InstModel(oi);
+				if (GG_FindSequence(m, "std_i_n_a_a"))
+					return "std_i_n_a_a";
+				if (GG_FindSequence(m, "cch_a_fwd_p_2"))
+					return "cch_a_fwd_p_2";
+			}
+		}
 		return aim[wc];
 	}
 	if (crouched)
@@ -710,6 +865,47 @@ static const char *PM_Locomotion(edict_t *ent, char *buf, int len)
 	int sit = cf >= 0.8f ? (run ? LS_RUN_FWD : LS_WALK_FWD)
 	        : cf <= -0.8f ? (run ? LS_RUN_BACK : LS_WALK_BACK)
 	                      : (run ? LS_RUN_STRAFE : LS_WALK_STRAFE);
+	/* wave zombies: the stock lists aim a pistol one-handed — there are no
+	 * unarmed run lists.  commoves.gsq carries plain sequences instead:
+	 * a weaponless tactical run for the charge and a carry pose (both arms
+	 * out front) for the shamble.  Fall back to the table when a model
+	 * lacks them. */
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+		const char *z = NULL, *z2 = NULL;
+		Bot *zb = BotFor(ent);
+		int gait = zb ? zb->survival_gait : 0;
+		if (sit == LS_RUN_FWD || sit == LS_RUN_STRAFE || sit == LS_RUN_BACK) {
+			z = "std_trun_n_a_n";
+			z2 = "cch_r_n_pk_n";
+		} else if (sit == LS_WALK_FWD || sit == LS_WALK_STRAFE || sit == LS_WALK_BACK) {
+			/* a leg-shot zombie limps; else the walk by gait: the shuffle,
+			 * a left-limp or a right-limp (some of the horde are lame) */
+			if (zb && level.time < zb->survival_limp_until) {
+				z = ((int)(ent - g_edicts) & 1) ? "std_plimp_lt_n_n" : "std_plimp_rt_n_n";
+				z2 = "std_ashuffle_n_p_a";
+			} else {
+				switch (gait) {
+				case 1: z = "std_plimp_lt_n_n"; z2 = "std_ashuffle_n_p_a"; break;
+				case 2: z = "std_plimp_rt_n_n"; z2 = "std_ashuffle_n_p_a"; break;
+				default: z = "std_ashuffle_n_p_a"; break;
+				}
+			}
+		}
+		if (z) {
+			/* check the G3 body — it is what actually plays the anim (the
+			 * ghoul model and the body do not always agree per skin) */
+			G3Body *bd = ent->g3body;
+			const G3Anim *ga = bd ? Anim_Human(z) : NULL;
+			if ((!ga || !bd->HasAnim(ga)) && z2) {
+				ga = bd ? Anim_Human(z2) : NULL;
+				z = (ga && bd->HasAnim(ga)) ? z2 : NULL;
+			}
+			if (z) {
+				Com_sprintf(buf, len, "%s", z);
+				return buf;
+			}
+		}
+	}
 	return PM_LocoName(sit, wc, side, buf, len);
 }
 
@@ -768,6 +964,17 @@ static bool PM_OnLadder(edict_t *ent)
 	return tr.fraction < 1 && (tr.contents & CONTENTS_LADDER);
 }
 
+/* A climber can lose vertical speed against the next pair of boots.
+ * Keep the current cycle only while still pushing up on the ladder. */
+static bool PM_KeepLadderAscent(edict_t *ent)
+{
+	if (!(ent->spawnflags & SF_SURVIVAL_ZOMBIE) || strcmp(ent->client->pm_anim, "std_xladder_up_a_a"))
+		return false;
+	static cvar_t *hold = gi.cvar("om_survival_common_ladder_hold", "0", 0);
+	Bot *b = hold->value ? BotFor(ent) : NULL;
+	return b && b->common_infected && b->common_ladder && b->view_pitch < -15 && b->fwd > 0;
+}
+
 // SPEC-780 16: third-person animation (deathmatch)
 // SPEC-780 §16: playback speed class from the speed factor — the player's movement scale (the value G9 also writes
 // into the pmove block, SPEC-790 B3/B5/B11): q = 1 ÷ scale; index 12 for q > 1.875, 11 for q > 1.75, … 1 for
@@ -792,17 +999,228 @@ static int PM_SpeedClass(edict_t *ent)
 
 static void PM_AnimateChoose(edict_t *ent);
 
+/* Play samples the speed at entry, while clients also receive it in
+ * snapshots. Do not let the short stride clock leak into the next clip. */
+static int PM_StrideSpeed(edict_t *ent, const char *clip)
+{
+	if (PM_CommonSprint(ent) < 2 || (strcmp(clip, "cch_r_n_pk_n") && !PM_VariantStride(ent, clip)) ||
+	    ((ent->client->ps.pmove.pm_flags & PMF_DUCKED) && !PM_FeralGait(ent)))
+		return -1;
+	Bot *b = BotFor(ent);
+	if (level.time < b->survival_limp_until)
+		return -1;
+	if (b->common_state != CI_CHASE && b->common_state != CI_ATTACK)
+		return 4;
+	// Only the bent loop trails pursuit speed. The duck fallback and
+	// low runner share a different loop that skates backwards at index 0.
+	static cvar_t *bent = gi.cvar("om_survival_common_bent_cadence", "0", 0);
+	return bent->value && !strcmp(clip, "cch_raim_fwd_mrs_2") ? 0 : 1;
+}
+
+static void PM_EndStride(edict_t *ent)
+{
+	if (ent->ghoulInst && PM_CommonSprint(ent) >= 2 &&
+	    (!strcmp(ent->client->pm_anim, "cch_r_n_pk_n") || PM_VariantStride(ent, ent->client->pm_anim)))
+		ent->ghoulInst->SetSpeed(PM_SpeedClass(ent));
+}
+
 void PModel_Animate(edict_t *ent)
 {
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+		static cvar_t *gaze = gi.cvar("om_survival_common_gaze", "0", 0);
+		int gait = PM_FeralGait(ent);
+		ent->s.renderfx = (ent->s.renderfx & ~RF_SURVIVAL_GAIT) | (gait << 26);
+		/* Ghoul players keep their slot in the low byte. Send the actual
+		 * prey once on acquisition, not new head angles on every tick. */
+		ent->s.skinnum &= 255;
+		if (gait && gaze->value) {
+			Bot *b = BotFor(ent);
+			if ((b->common_state == CI_CHASE || b->common_state == CI_ATTACK || b->common_state == CI_STAGGER) &&
+			    CommonTargetValid(ent, b->common_target))
+				ent->s.skinnum |= G_EdictNum(b->common_target) << 8;
+		}
+	}
 	PM_AnimateChoose(ent);
 	// with a record chosen (also a hit reaction G3 forced with speed index 4, AMEND-006 G3.19) the playback speed is
 	// set as for locomotion, at the end of the player's frame
 	if (deathmatch->value && ent->client && ent->ghoulInst && ent->health > 0 && !ent->deadflag) {
-		int k = PM_SpeedClass(ent);
+		int k = PM_StrideSpeed(ent, ent->client->pm_anim);
+		if (k < 0)
+			k = PM_SpeedClass(ent);
 		if (ent->ghoulInst->GetSpeed() != k)
 			ent->ghoulInst->SetSpeed(k);
 		PM_MatchBarrel(ent);
+		/* A sequence change still samples the previous pose at blend start.
+		 * Bind to the evaluated pose instead, including on the client between
+		 * snapshots (SPEC-AMEND-005 I3.14). The hull stays in PMove. */
+		static cvar_t *playerFeet = gi.cvar("om_player_feet", "1", 0);
+		bool bind = playerFeet->value != 0;
+		if (!bind && (ent->spawnflags & SF_SURVIVAL_ZOMBIE)) {
+			static cvar_t *feet = gi.cvar("om_survival_common_feet", "0", 0);
+			Bot *b = BotFor(ent);
+			bind = feet->value && b && b->common_infected;
+		}
+		if (bind != (ent->ghoulInst->GetAttachBolt() != 0)) {
+			GhoulID bolt = bind ? ent->ghoulInst->GetGhoulObject()->FindPart("quake_ground") : 0;
+			ent->ghoulInst->SetAttachBolt(bolt);
+			PM_PlantFeet(ent);
+		}
+		static cvar_t *feetDebug = gi.cvar("om_player_feet_debug", "0", 0);
+		if (feetDebug->value || ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && gix.cvar_value("om_botdebug") >= 5)) {
+			Matrix4 root;
+			ent->ghoulInst->GetTransform(&root);
+			vec3_t g = {}, l = {}, r = {};
+			GhoulBoltPos(ent, "quake_ground", g);
+			GhoulBoltPos(ent, "sbolt_heel_l", l);
+			GhoulBoltPos(ent, "sbolt_heel_r", r);
+			float floorz = ent->s.origin[2] + ent->mins[2];
+			gi.dprintf("%s_FEET ent %d t %.2f anim %s ground %d floor %.2f lift %.2f bolt %.2f heels %.2f %.2f\n",
+			           (ent->spawnflags & SF_SURVIVAL_ZOMBIE) ? "CI" : "PM", G_EdictNum(ent), level.time,
+			           ent->client->pm_anim, !!ent->groundentity, floorz,
+			           root.m[3][2], g[2] - floorz, l[2] - floorz, r[2] - floorz);
+			if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && gix.cvar_value("om_botdebug") >= 6)
+				gi.dprintf("CI_STRIDE ent %d t %.2f speed %d y %.2f left %.2f %.2f right %.2f %.2f\n",
+				           G_EdictNum(ent), level.time, k, ent->s.origin[1], l[1], l[2] - floorz, r[1], r[2] - floorz);
+			if (PM_FeralGait(ent) && k <= 1 && gix.cvar_value("om_botdebug") >= 6) {
+				vec3_t head;
+				if (GhoulBoltPos(ent, "abolt_head_t", head))
+					gi.dprintf("CI_HEIGHT gait %d duck %d clip %s head %.2f\n", PM_FeralGait(ent),
+					           !!(ent->client->ps.pmove.pm_flags & PMF_DUCKED), ent->client->pm_anim, head[2] - floorz);
+			}
+		}
 	}
+}
+
+static bool PM_AltSwipe()
+{
+	static cvar_t *altSwipe = gi.cvar("om_survival_common_alt_swipe", "0", 0);
+	return altSwipe->value != 0;
+}
+
+void PModel_CommonInfectedAttack(edict_t *ent, bool swipe)
+{
+	if (!ent || !ent->client || !ent->g3body || ent->health <= 0)
+		return;
+	PM_EndStride(ent);
+	Bot *zb = BotFor(ent);
+	static cvar_t *armWound = gi.cvar("om_survival_common_arm_wound", "0", 0);
+	/* Select at windup only. G3 owns recovery; don't reset the series or
+	 * restart a committed strike when a wound expires. */
+	const G3Anim *attack = NULL;
+	if (armWound->value && zb && zb->common_infected) {
+		int arms = ent->g3body->LimbInjury() & (LIMB_LARM | LIMB_RARM);
+		if (arms == LIMB_LARM || arms == LIMB_RARM) {
+			const G3Anim *good = Anim_Human(arms == LIMB_RARM ? "std_tknife_n_k_a" : "std_mslash_n_kp_n");
+			if (good && ent->g3body->HasAnim(good))
+				attack = good;
+		}
+	}
+	/* some of the horde maul wide (the shove) — gait 2; NO swipe anims at all */
+	if (!attack && zb && zb->survival_gait == 2) {
+		const G3Anim *shove = Anim_Human("std_epushover_n_pk_a");
+		if (shove && ent->g3body->HasAnim(shove)) {
+			ent->g3body->SetAnim(shove, true);
+			Com_sprintf(ent->client->pm_anim, sizeof(ent->client->pm_anim), "%s", shove->name);
+			ent->client->anim_priority = ANIM_ATTACK;
+			ent->client->anim_until = level.time + GhoulSeqDuration(ent, shove->name, kPlayOnce);
+			gi.dprintf("ZMAUL ent %d anim %s\n", G_EdictNum(ent), shove->name);
+			return;
+		}
+		gi.dprintf("ZMAUL ent %d: shove missing on this body\n", G_EdictNum(ent));
+	}
+	/* no swipe anims ever (the owner: they read as arm-waving): the slash and
+	 * the overarm claw only */
+	if (!attack)
+		attack = Anim_Human(swipe ? "std_tknife_n_k_a" : "std_mslash_n_kp_n");
+	if (!attack || !ent->g3body->HasAnim(attack))
+		attack = Anim_Human("std_mslash_n_kp_n");
+	if (!attack || !ent->g3body->HasAnim(attack))
+		return;
+	ent->g3body->SetAnim(attack, true);
+	Com_sprintf(ent->client->pm_anim, sizeof(ent->client->pm_anim), "%s", attack->name);
+	ent->client->anim_priority = ANIM_ATTACK;
+	ent->client->anim_until = level.time + GhoulSeqDuration(ent, attack->name, kPlayOnce);
+	gi.dprintf("ZMAUL ent %d anim %s\n", G_EdictNum(ent), attack->name);
+}
+
+/* L4D climb: the ladder-up sequence held for the climb duration */
+void PModel_SurvivalClimb(edict_t *ent, float secs)
+{
+	if (!ent || !ent->client || !ent->g3body || ent->health <= 0)
+		return;
+	const G3Anim *climb = Anim_Human("std_xladder_up_a_a");
+	if (!climb || !ent->g3body->HasAnim(climb))
+		return;
+	PM_EndStride(ent);
+	ent->g3body->SetAnim(climb, true);
+	Com_sprintf(ent->client->pm_anim, sizeof(ent->client->pm_anim), "%s", climb->name);
+	ent->client->anim_priority = ANIM_ATTACK;
+	ent->client->anim_until = level.time + secs;
+}
+
+/* a calm zombie scans: a slow look to a random heading (no sequence needed) */
+void PModel_SurvivalIdleBreak(edict_t *ent)
+{
+	(void)ent; /* the look is driven by the bot's view, not a model sequence */
+}
+
+/* A swing owns FINISH_CYCLE even after a miss. Do not carry it into
+ * the next sprint. CI_CHASE also covers gaps between combinations;
+ * keep the follow-through there, and never interrupt a wound or climb. */
+static bool PM_ResumePursuit(edict_t *ent, const G3Body *body)
+{
+	static cvar_t *resume = gi.cvar("om_survival_common_resume_run", "0", 0);
+	if (!resume->value || !body || !body->cur || ent->client->anim_priority != ANIM_ATTACK)
+		return false;
+	Bot *b = BotFor(ent);
+	if (!b || !b->common_infected || b->common_state != CI_CHASE || b->common_front ||
+	    !b->common_target || level.time < b->survival_climb_until)
+		return false;
+	const char *clip = body->cur->name;
+	return !strcmp(clip, "std_mslash_n_kp_n") || !strcmp(clip, "std_tknife_n_k_a") ||
+	       !strcmp(clip, "std_epushover_n_pk_a");
+}
+
+/* PMove has already cleared the low passage. The stationary posture
+ * records otherwise own FINISH_CYCLE for part of the next sprint. */
+static bool PM_RiseIntoRun(edict_t *ent, const G3Body *body)
+{
+	static cvar_t *rise = gi.cvar("om_survival_common_rise_run", "0", 0);
+	if (!rise->value || !body || !body->cur || !(ent->client->buttons & BUTTON_RUN) ||
+	    (ent->client->ps.pmove.pm_flags & PMF_EXHAUSTED))
+		return false;
+	const char *clip = body->cur->name;
+	if (strcmp(clip, "std_xcrouch_dwn_pk_a") && strcmp(clip, "cch_xcrouch_up_pk_a") &&
+	    !(ent->client->pm_crouched && body->cur->cls == ANIMCLS_MOVE))
+		return false;
+	Bot *b = BotFor(ent);
+	return b && b->common_infected && b->common_state == CI_CHASE && level.time >= b->survival_climb_until;
+}
+
+/* PMove carries the climber over the lip after losing the brush. */
+static const char *PM_CommonLadderExit(edict_t *ent, G3Body *body)
+{
+	if (!(ent->spawnflags & SF_SURVIVAL_ZOMBIE) || !body || !body->cur)
+		return NULL;
+	static cvar_t *exitPose = gi.cvar("om_survival_common_ladder_exit", "0", 0);
+	Bot *b = exitPose->value ? BotFor(ent) : NULL;
+	if (!b || !b->common_infected)
+		return NULL;
+	const char *clip = body->cur->name;
+	if (!strcmp(clip, "std_jrun_fwd_a_a"))
+		return clip;
+	if (strcmp(clip, "std_xladder_up_a_a") && strcmp(clip, "std_xladder_dwn_a_a"))
+		return NULL;
+	/* A peer can push the climber just off the rungs below the exit.
+	 * CommonFollow is still steering back onto the same ladder. */
+	if (b->common_ladder && b->common_following_route && b->view_pitch < -15) {
+		const float *lip = b->common_ladder < 0 ? b->common_hatch_exit : g_wps.wp[b->common_ladder + 2].origin;
+		if (ent->s.origin[2] < lip[2] - 18)
+			return ent->velocity[2] < -2 ? "std_xladder_dwn_a_a" : "std_xladder_up_a_a";
+	}
+	if (ent->velocity[2] <= 0 || strcmp(clip, "std_xladder_up_a_a"))
+		return NULL;
+	return body->HasAnim(Anim_Human("std_jrun_fwd_a_a")) ? "std_jrun_fwd_a_a" : NULL;
 }
 
 static void PM_AnimateChoose(edict_t *ent)
@@ -822,6 +1240,15 @@ static void PM_AnimateChoose(edict_t *ent)
 		return;
 	G3Body *body = Body_Of(ent);
 
+	/* A fresh locomotion selection would cancel the alert pause. Never
+	 * hold a dead player or a listener already released by a peer. */
+	if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && body && body->pauseKind == CI_ALERT_PAUSE) {
+		Bot *b = BotFor(ent);
+		if (b && b->common_state == CI_ALERT && ent->health > 0 && !ent->deadflag)
+			return;
+		body->Resume();
+	}
+
 	// the weapon model in the right hand follows the current weapon (SPEC-722 right-hand rule)
 	if (ent->health > 0 && body && c->inv) {
 		int w = InvCurWeapon(c->inv);
@@ -830,7 +1257,9 @@ static void PM_AnimateChoose(edict_t *ent)
 			WeaponDesc *d = PlayerWeaponDesc(w);
 			int at = d ? *(int *)((uint8_t *)d + WDESC_ATTACK_PRI) : 0;
 			body->ClearHand(0);
-			if (at > 0)
+			/* wave zombies fight bare-handed: the knife is the damage
+			 * mechanics, never a model in the hand */
+			if (at > 0 && !(ent->spawnflags & SF_SURVIVAL_ZOMBIE))
 				body->SetRightHand(at);
 		}
 	}
@@ -840,12 +1269,36 @@ static void PM_AnimateChoose(edict_t *ent)
 	const char *anim;
 	char namebuf[48];
 	int mode = kPlayLoop;
+	float offset = 0;
 	vec3_t hv = {ent->velocity[0], ent->velocity[1], 0};
 	float hspeed = VectorLength(hv);
 	bool crouched = (c->ps.pmove.pm_flags & PMF_DUCKED) != 0;
 	if (crouched)
 		c->wave_pending = 0; // `wave` is ignored when crouched
-	if (ent->health > 0 && body && body->cur && (body->cur->flags & ANIMF_FINISH_CYCLE) && !body->AnimDone()) {
+	if (ent->health > 0 && !ent->deadflag && (ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	    ent->groundentity && !crouched && hspeed > 180 && PM_RiseIntoRun(ent, body)) {
+		c->pm_crouched = false;
+		c->pm_posture_until = 0;
+		anim = PM_Locomotion(ent, namebuf, sizeof(namebuf));
+	} else if (ent->health > 0 && !ent->deadflag && (ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	    hspeed > 0 && PM_ResumePursuit(ent, body)) {
+		c->anim_until = level.time;
+		anim = PM_Locomotion(ent, namebuf, sizeof(namebuf));
+	} else if (ent->health > 0 && !ent->deadflag && (ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	    c->anim_priority == ANIM_ATTACK && body && body->cur && !strcmp(body->cur->name, "std_tknife_n_k_a") &&
+	    PM_AltSwipe() && level.time - body->playStart >= 4 * FRAMETIME - 0.001f) {
+		/* Cut the neutral tail of the bare-handed overarm swing after four
+		 * ticks. A hit reaction replacing it still owns its full cycle. */
+		Bot *b = BotFor(ent);
+		if (b && hspeed == 0 && ent->groundentity && !PM_UprightCommon(ent) && body->HasAnim(Anim_Human("cch_a_fwd_p_2"))) {
+			/* The same limited moveset lacks the shuffle and would aim a pistol. */
+			anim = "cch_a_fwd_p_2";
+			c->anim_until = b->common_next_attack;
+		} else {
+			c->anim_until = level.time;
+			anim = PM_Locomotion(ent, namebuf, sizeof(namebuf));
+		}
+	} else if (ent->health > 0 && body && body->cur && (body->cur->flags & ANIMF_FINISH_CYCLE) && !body->AnimDone()) {
 		// SPEC-AMEND-006 G3.19 / AMEND-005 G18.26: the current record is kept while it is not done and carries flag
 		// 0x00400000 — every hit reaction G3 forces (`std_sarmunhurt_lt_a_n`: play once, 0.2 s); afterwards this
 		// frame's movement or standing choice replaces it (below, also when the chosen name is unchanged)
@@ -865,7 +1318,9 @@ static void PM_AnimateChoose(edict_t *ent)
 			}
 		}
 		mode = kPlayOnce;
-	} else if (c->anim_priority == ANIM_ATTACK && level.time < c->anim_until) {
+	} else if (c->anim_priority == ANIM_ATTACK && level.time < c->anim_until &&
+	           !(hspeed > 0 && (ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	             !strcmp(c->pm_anim, "cch_a_fwd_p_2") && PM_AltSwipe())) {
 		c->throw_pending = false; // the throw plays to its end; a wave asked for meanwhile is ignored
 		c->wave_pending = 0;
 		return;
@@ -889,8 +1344,15 @@ static void PM_AnimateChoose(edict_t *ent)
 		c->anim_priority = ANIM_WAVE;
 		c->anim_until = level.time + GhoulSeqDuration(ent, anim, kPlayOnce);
 		mode = kPlayOnce;
-	} else if (!ent->groundentity && PM_OnLadder(ent) && fabsf(ent->velocity[2]) > 2) {
-		anim = ent->velocity[2] > 2 ? "std_xladder_up_a_a" : "std_xladder_dwn_a_a";
+	} else if (!ent->groundentity && PM_OnLadder(ent) &&
+	           (fabsf(ent->velocity[2]) > 2 || PM_KeepLadderAscent(ent))) {
+		anim = ent->velocity[2] < -2 ? "std_xladder_dwn_a_a" : "std_xladder_up_a_a";
+	} else if (!ent->groundentity && (anim = PM_CommonLadderExit(ent, body)) != NULL) {
+		if (!strcmp(body->cur->name, anim))
+			return;
+		/* Already airborne: skip the ground push-off. */
+		if (!strcmp(anim, "std_jrun_fwd_a_a"))
+			offset = 0.25f * GhoulSeqDuration(ent, anim, kPlayOnce);
 	} else if (c->lean || c->pm_lean) {
 		// SPEC-780 16 lean: `std|cch_hlean{lt|rt}sht_{to|mid|frm}_{a_n|l_2}` — into the lean once, hold, out of it
 		// once; lean +1 = left, -1 = right (SPEC-780 12); `l_2` with the rocket launcher (the L class token)
@@ -925,9 +1387,23 @@ static void PM_AnimateChoose(edict_t *ent)
 		} else
 			anim = ent->groundentity ? PM_Locomotion(ent, namebuf, sizeof(namebuf)) : "std_ialert_n_p_n";
 	} else if (!ent->groundentity && hspeed > 250) {
-		vec3_t f, r, u;
-		AngleVectors(c->v_angle, f, r, u);
-		anim = (Bot_IsBot(ent) || DotProduct(f, hv) > 0) ? "std_jrun_fwd_a_a" : "std_ialert_n_p_n";
+		/* The jump clip swings the gun sideways. Matching that barrel tips a
+		 * firing bot into the floor as he runs off a ledge. Match the slower
+		 * airborne bot path from the first tick of combat flight. */
+		static cvar_t *airAim = gi.cvar("om_bot_airaim", "0", 0);
+		if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) || (airAim->value && Bot_Fighting(ent)))
+			anim = PM_Locomotion(ent, namebuf, sizeof(namebuf));
+		else {
+			vec3_t f, r, u;
+			AngleVectors(c->v_angle, f, r, u);
+			anim = (Bot_IsBot(ent) || DotProduct(f, hv) > 0) ? "std_jrun_fwd_a_a" : "std_ialert_n_p_n";
+		}
+	} else if (ent->groundentity && PM_FeralGait(ent) &&
+	           (level.time >= BotFor(ent)->survival_limp_until || PM_WoundedPose(ent))) {
+		// Switch straight to the appropriate stride, without a weapon-ready transition.
+		c->pm_crouched = crouched;
+		c->pm_posture_until = 0;
+		anim = PM_Locomotion(ent, namebuf, sizeof(namebuf));
 	} else if (ent->groundentity && crouched != c->pm_crouched) {
 		// posture change: going down or standing up once, then the crouched / standing lists (AMEND-005 G18.26;
 		// the forward roll into the crouch, `std_xrolltocch_fwd_a_a`, has entity conditions that are UNVERIFIED and
@@ -935,6 +1411,7 @@ static void PM_AnimateChoose(edict_t *ent)
 		c->pm_crouched = crouched;
 		anim = PM_LocoName(crouched ? LS_GO_DOWN : LS_STAND_UP, PM_WeaponClass(c->inv ? InvCurWeapon(c->inv) : 0),
 		                   "", namebuf, sizeof(namebuf));
+		PM_EndStride(ent);
 		c->pm_posture_until = level.time + GhoulSeqDuration(ent, anim, kPlayOnce);
 		mode = kPlayOnce;
 	} else if (ent->groundentity && level.time < c->pm_posture_until) {
@@ -953,6 +1430,11 @@ static void PM_AnimateChoose(edict_t *ent)
 	   A death plays once and is not started again. */
 	bool replay = ga && body && body->cur == ga && body->AnimDone() &&
 	              !(ga->flags & ANIMF_LOOP) && ga->cls != ANIMCLS_DEATH;
+	/* A listener can launch without changing sequence. SetSpeed alone
+	 * would leave the server sampling the previous, slower cycle. */
+	int stride = PM_StrideSpeed(ent, anim);
+	if (stride >= 0 && ga && body->cur == ga && ent->ghoulInst->GetSpeed() != stride)
+		replay = true;
 	// the same name is not replayed — unless the body plays another record (a hit reaction G3 forced)
 	if (!strcmp(anim, c->pm_anim) && !(ga && body->cur && body->cur != ga) && !replay) {
 		if (ent->health <= 0)
@@ -963,9 +1445,28 @@ static void PM_AnimateChoose(edict_t *ent)
 	// body applies the SPEC-722 playback rules, among them the hand open/closed parts of the record (G3 report:
 	// the original shows `_lopen/_ropen` on death and `_lclosed` with two-handed weapons)
 	if (ga) {
-		if (!body->SetAnim(ga, replay || mode == kPlayOnce))
+		/* The run is a one-shot. Stagger only entry, never skip part of
+		 * every subsequent stride or change the melee clock. */
+		if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && body->cur != ga && !strcmp(anim, "std_trun_n_a_n")) {
+			static cvar_t *phase = gi.cvar("om_survival_common_run_phase", "0", 0);
+			Bot *b = BotFor(ent);
+			if (phase->value && b && b->common_infected && b->common_state == CI_CHASE)
+				offset = b->survival_gait * 0.19f * GhoulSeqDuration(ent, anim, kPlayOnce);
+		}
+		if (stride >= 0) {
+			ent->ghoulInst->SetSpeed(stride);
+			/* The rally starts several loops on the same tick. Offset the
+			 * entry once, using the cycle duration at the selected speed. */
+			static cvar_t *phase = gi.cvar("om_survival_common_sprint_phase", "0", 0);
+			if (stride <= 1 && phase->value > 0 && phase->value <= 0.5f)
+				offset = BotFor(ent)->survival_gait * phase->value * GhoulSeqDuration(ent, anim, kPlayLoop);
+		} else
+			PM_EndStride(ent);
+		if (!body->SetAnim(ga, replay || mode == kPlayOnce, offset))
 			return;
 		Com_sprintf(c->pm_anim, sizeof(c->pm_anim), "%s", anim);
+		if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && gix.cvar_value("om_botdebug"))
+			gi.dprintf("ZANIM %d %s\n", G_EdictNum(ent), anim);
 		if (ent->health > 0)
 			PM_PlantFeet(ent);
 		else

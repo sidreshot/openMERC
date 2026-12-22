@@ -53,6 +53,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define SPAWNFLAG_NOT_HARD 0x00000400
 #define SPAWNFLAG_NOT_DEATHMATCH 0x00000800
 
+// OpenMERC survival prototype character flag; consumed only by the test zombie path.
+#define SF_SURVIVAL_ZOMBIE 0x40000000
+
 // edict->flags (SPEC-760 3)
 #define FL_FLY 0x00000001
 #define FL_SWIM 0x00000002
@@ -102,6 +105,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define RF_LASERBEAM 0x00000020
 #define RF_NOLERP 0x00000040
 #define RF_INLINEMODEL 0x00000400
+#define RF_SURVIVAL_ZONE 0x01000000
+#define RF_SURVIVAL_GAIT 0x0c000000 /* bits 26..27: common infected pose, 0 = unmodified */
 #define RF_BRUSHMODEL 0x00000800
 #define RF_GHOUL 0x00400000
 
@@ -193,6 +198,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define OM_SWAP_HOLDING 0x1000  /* the use key is held for the swap */
 #define OM_SWAP_OTHER 0x2000    /* not possible with the weapon in hand, but with another of the player's */
 #define STAT_DAMAGEDIR 15
+#define STAT_OM_MONEY STAT_METER /* Survival has neither stealth nor fatigue. */
 
 typedef enum { DAMAGE_NO, DAMAGE_YES, DAMAGE_AIM } damage_t;
 
@@ -611,7 +617,7 @@ typedef struct gitem_s {
 } gitem_t;
 
 extern gitem_t itemlist[];
-#define NUM_ITEMS 39
+#define NUM_ITEMS 40
 #define ITEM_INDEX(x) ((int)((x) - itemlist) + 1)
 
 //==================================================================
@@ -663,6 +669,9 @@ void PModel_Shutdown(void);
 void PModel_Setup(edict_t *ent);
 bool PModel_Resolve(const char *skin, char *model, int mlen, char *team, int tlen);
 void PModel_Animate(edict_t *ent);
+void PModel_CommonInfectedAttack(edict_t *ent, bool swipe);
+void PModel_SurvivalClimb(edict_t *ent, float secs);
+void PModel_SurvivalIdleBreak(edict_t *ent);
 void PModel_ThrowUsed(edict_t *ent);
 void PModel_Died(edict_t *ent);
 void PModel_ArmourChanged(edict_t *ent, bool armoured);
@@ -701,6 +710,7 @@ void ItemsFinalize(void);
 void ItemsFrame(void);
 void ItemRemoveFromList(edict_t *ent);
 edict_t *DropWeaponItem(edict_t *ent, int weapon, int rounds);
+int ItemCarryLimit(int itemtype);
 int WeaponCarryLimit(void);                      /* openMERC: weight the weapons may add up to, 0 = no limit */
 bool WeaponItemAvailable(edict_t *item);         /* openMERC: a weapon item that can be taken now */
 bool WeaponItemTake(edict_t *item, edict_t *other); /* openMERC weapon swap: give it as a pickup */
@@ -793,6 +803,8 @@ void BeginIntermission(edict_t *targ);
 
 // p_client.cpp
 void respawn(edict_t *ent);
+void CopyToBodyQue(edict_t *ent);
+bool G_CommonCorpseHits(const edict_t *ent);
 void PutClientInServer(edict_t *ent);
 void InitClientPersistant(gclient_t *client);
 void InitClientResp(gclient_t *client);
@@ -819,12 +831,15 @@ edict_t *PlayerTrail_PickNext(edict_t *self);
 edict_t *PlayerTrail_LastSpot(void);
 
 // g_weapon.cpp (SPEC-782)
+bool G_SegmentHitsBox(const vec3_t start, const vec3_t end, const edict_t *e);
 void WeaponsLevelPrecache(void);
 void WeaponPrecacheAttack(int attack);
 void WeaponFire(edict_t *ent, PlayerInventory *inv, int alt);
+void Weapon_CommonInfectedAttack(edict_t *ent, edict_t *target);
 int WeaponUseFlashpack(edict_t *ent, ItemSlot *slot);
 int WeaponUseC4(edict_t *ent, ItemSlot *slot);
 int WeaponUseClaymore(edict_t *ent, ItemSlot *slot);
+int WeaponUseTurret(edict_t *ent, ItemSlot *slot); /* survival sentry deploy (TF2-style equipment) */
 int WeaponUseMedkit(edict_t *ent, ItemSlot *slot);
 int WeaponUseGrenade(edict_t *ent, ItemSlot *slot);
 int WeaponGoggles(edict_t *ent, ItemSlot *slot);
@@ -866,6 +881,8 @@ void G_MoverSoundsReset(void);
 void G_AddEvent(edict_t *ent, int ev, int parm);
 void SV_CheckGround(edict_t *ent);
 void OM_SettleDeadBody(edict_t *ent);
+bool G_CampaignRag(edict_t *ent);
+int G_CampaignStep(edict_t *ent, float *chest);
 float OM_CorpseBolt(edict_t *ent);
 float OM_CorpseLowest(edict_t *ent, float *handz);
 float OM_CorpseMeshBottom(edict_t *ent);

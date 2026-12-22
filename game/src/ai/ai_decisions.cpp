@@ -7,6 +7,9 @@
  * Owner: package G2.
  */
 #include "ai_decisions.h"
+#include "../modes/g_modes.h"
+#include "../bots/bot_api.h"
+
 
 #include <stdio.h>
 
@@ -35,6 +38,7 @@ bool BodyHasSeq(AI *ai, const char *name)
 }
 
 static float FacingYawTo(edict_t *ent, const vec3_t p) { return AngleWrap(YawTo(ent->s.origin, p) - ent->s.angles[YAW]); }
+
 
 /* G3MoveInput for a body choice (SPEC-722 inputs) */
 void FillInput(G3MoveInput &in, edict_t *ent, AI *ai, const vec3_t dest, const vec3_t face, edict_t *target,
@@ -146,6 +150,17 @@ void D3Rule(edict_t *ent, AI *ai, const G3Anim *rec, edict_t *target, int *cls_o
 		}
 		break;
 	}
+	/* Some legacy human models expose only stationary hand/foot strike records.  In
+	 * Zombie Survive those records are still intentional melee attacks, not idles. */
+	if (ent && (ent->spawnflags & SF_SURVIVAL_ZOMBIE) && target && rec && rec->name &&
+	    (!Q_stricmp(rec->name, "std_mkicklow_n_a_a") || !Q_stricmp(rec->name, "std_mninjakick_n_a_b") ||
+	     !Q_stricmp(rec->name, "std_mpistolwhip_n_p_n") || !Q_stricmp(rec->name, "std_mriflebutt_n_mrs_2") ||
+	     !Q_stricmp(rec->name, "std_rswipe_n_k_n"))) {
+		cls = 13;
+		dur = 0.25f;
+		ends = true;
+		tgt = target;
+	}
 	*cls_out = cls;
 	*dur_out = dur;
 	*ends_out = ends;
@@ -203,6 +218,8 @@ void Relax(Decision *d)
 
 bool CombatDecision::Enemy(edict_t *ent, AI *ai, edict_t *e)
 {
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE)
+		return e && e->client;
 	if (!SameTeam(ent, e))
 		return true;
 	return kind == DK_RETREAT && ai->perceive_teammates;
@@ -227,15 +244,32 @@ void CombatDecision::Accept(edict_t *e, const Percept &p)
 	target_time = p.time;
 }
 
-void CombatDecision::UpdateTarget(edict_t *ent, AI *ai)
-{
+	void CombatDecision::UpdateTarget(edict_t *ent, AI *ai)
+	{
+		if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && kind == DK_COMBAT) {
+		edict_t *player = SightClient();
+		if (player && player->inuse && player->health > 0) {
+			if (ClearShotTo(ent, ai, nullptr, player, player->s.origin)) {
+				Percept p;
+				p.ent = player;
+				VectorCopy(player->s.origin, p.pos);
+				p.time = Now();
+				p.kind = PK_SEEN;
+				Accept(player, p);
+			}
+		} else if (!Valid(ent, ai) || Now() - target_time > 4.0f) {
+			target = nullptr;
+		}
+		return;
+	}
 	Percept pp = ai->NewestPlayer(), pc = ai->NewestCharacter();
 	bool keep = target && (target->client || target->ai) && target != pp.ent && target != pc.ent && target->inuse &&
 	            target->health > 0;
 	if (!keep) {
 		auto fresh = [&](const Percept &p) {
-			return p.ent && p.ent->inuse && p.ent->health > 0 &&
-			       (p.time >= target_time || fabsf(p.time - target_time) < 0.01f || !target) && Enemy(ent, ai, p.ent);
+			return p.ent && p.ent->inuse && p.ent->health > 0 && Enemy(ent, ai, p.ent) &&
+			       ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) ||
+			        (p.time >= target_time || fabsf(p.time - target_time) < 0.01f || !target));
 		};
 		if (fresh(pp))
 			Accept(pp.ent, pp);
@@ -273,12 +307,17 @@ void CombatDecision::ActionDone(edict_t *ent, AI *ai, Action *a, float m)
 		success = 0.75f * success + 0.25f * m;
 	if (last_plan_move) {
 		if (m <= 0.25f) {
-			move_fails++;
-			move_fail_time = Now();
+			if (!((ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+			      CvarValue(cv.survival_wrs_route) != 0.0f)) {
+				move_fails++;
+				move_fail_time = Now();
+			}
 		} else
 			move_fails = 0;
 	}
-	if (m <= 0.25f)
+	if (m <= 0.25f &&
+	    !((ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	      CvarValue(cv.survival_wrs_route) != 0.0f))
 		Unstick(ent, ai);
 	else if (pending_set && !PendingExecutable(ent))
 		pending_set = 0;
@@ -615,6 +654,8 @@ void CombatDecision::IdealPlan(edict_t *ent, AI *ai)
 bool CombatDecision::NavPoint(edict_t *ent, AI *ai, const vec3_t goal, int mode, vec3_t out)
 {
 	if (CvarValue(cv.ai_nonodes) || !Nav_Active()) {
+		if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && CvarValue(cv.survival_wrs_route) != 0.0f)
+			return false;
 		if (mode == NAV_APPROACH) {
 			VectorCopy(goal, out);
 			return true;
@@ -1411,6 +1452,38 @@ void CombatDecision::Plan(edict_t *ent, AI *ai)
 {
 	/* the action that just finished already read this in ActionDone */
 	last_plan_move = false;
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+		/* WRS validates CTF edges with a 32-unit hull step. Give the physics
+		 * solver a small margin: a curb measured at exactly 32 units otherwise
+		 * alternates between a valid graph edge and a refused first step. */
+		if (ai->step_height < 40.0f)
+			ai->step_height = 40.0f;
+		edict_t *player = SightClient();
+		/* SightClient is PVS/visibility based. A zombie spawned at the blue
+		 * flag must still start walking toward the red team spawn before a
+		 * player enters its PVS; otherwise the preview produces idle mobs at
+		 * the base and looks like the wave never started. */
+		if (!player || !player->client || player->health <= 0) {
+			float best = 9999999.0f;
+			player = nullptr;
+			for (int i = 1; i <= game.maxclients; i++) {
+				edict_t *candidate = &g_edicts[i];
+				if (!candidate->inuse || !candidate->client || candidate->health <= 0 ||
+				    candidate->client->resp.spectator)
+					continue;
+				float distance = Dist2(ent->s.origin, candidate->s.origin);
+				if (distance < best) {
+					best = distance;
+					player = candidate;
+				}
+			}
+		}
+		if (CvarValue(cv.ai_trace) && player && ai->target != player)
+			Dbg("ai %d survival target player %d at %.0f %.0f %.0f\n", G_EdictNum(ent), G_EdictNum(player),
+			    player->s.origin[0], player->s.origin[1], player->s.origin[2]);
+		SurvivalPlan(ent, ai, player);
+		return;
+	}
 	if (kind >= DK_DEKKER1 && kind <= DK_DEKKER_LAST)
 		DekkerShock(ent, ai);
 	if (kind == DK_SEARCH) {
@@ -1418,6 +1491,376 @@ void CombatDecision::Plan(edict_t *ent, AI *ai)
 		return;
 	}
 	CombatPlan(ent, ai);
+}
+
+/* The base anchor can sit inside a pedestal or just past the graph's edge.
+ * A hull-clear straight approach is taken when it exists; otherwise a small
+ * ring around the anchor is probed — any point still inside the breach
+ * radius ends the match. */
+static bool SurvivalDirectApproach(edict_t *ent, const vec3_t target_pos, vec3_t out)
+{
+	if (Bot_WaypointHullClear(ent->s.origin, target_pos, ent->mins, ent->maxs, ent, 32.0f)) {
+		VectorCopy(target_pos, out);
+		return true;
+	}
+	for (int k = 0; k < 8; k++) {
+		float a = (float)k * (float)(M_PI / 4.0);
+		VectorSet(out, target_pos[0] + cosf(a) * 64.0f, target_pos[1] + sinf(a) * 64.0f,
+		          target_pos[2]);
+		if (Bot_WaypointHullClear(ent->s.origin, out, ent->mins, ent->maxs, ent, 32.0f))
+			return true;
+	}
+	return false;
+}
+
+void CombatDecision::SurvivalPlan(edict_t *ent, AI *ai, edict_t *player)
+{
+	if (!player || !player->inuse || player->health <= 0)
+		return;
+	/* The route graph is validated with a 32-unit hull step.  Give the
+	 * physics solver a small margin: a riser measured at exactly 32 units
+	 * otherwise alternates between a valid edge and a refused first step.
+	 * (This fast path bypasses CombatDecision::Plan, which sets the same.) */
+	if (ai->step_height < 40.0f)
+		ai->step_height = 40.0f;
+	/* Self-rescue from an embedded hull: a previous step descended next to a
+	 * wall and every sweep now reports startsolid.  Nudge to the first free
+	 * spot around instead of grinding refused steps forever. */
+	trace_t self = Trace(ent->s.origin, ent->mins, ent->maxs, ent->s.origin, ent, 0x2020003);
+	if (self.startsolid || self.allsolid) {
+		bool rescued = false;
+		static const float ring[] = {10.0f, 24.0f, 40.0f};
+		for (int r = 0; r < 3 && !rescued; r++)
+			for (int k = 0; k < 8 && !rescued; k++) {
+				float a = (float)k * (float)(M_PI / 4.0);
+				vec3_t cand = {ent->s.origin[0] + cosf(a) * ring[r],
+				               ent->s.origin[1] + sinf(a) * ring[r],
+				               ent->s.origin[2] + 2.0f + (r == 2 ? 32.0f : 0.0f)};
+				trace_t free_spot = Trace(cand, ent->mins, ent->maxs, cand, ent, 0x2020003);
+				if (!free_spot.startsolid && !free_spot.allsolid) {
+					VectorCopy(cand, ent->s.origin);
+					gi.linkentity(ent);
+					rescued = true;
+				}
+			}
+		if (CvarValue(cv.ai_trace) >= 2)
+			Dbg("ai %d survival embedded at %s rescue %d\n", G_EdictNum(ent),
+			    vtos(ent->s.origin), rescued ? 1 : 0);
+	}
+	vec3_t base_goal;
+	const bool have_base = GM_SurvivalPlayerBase(base_goal);
+	/* MvM target priority: a survivor the zombie actually sees pulls it off
+	 * the base route at once.  After losing sight the hunt continues at the
+	 * last seen position for four seconds, then the route resumes. */
+	edict_t *pursuit = nullptr;
+	bool seen_now = false;
+	for (int i = 1; i <= game.maxclients; i++) {
+		edict_t *candidate = &g_edicts[i];
+		if (!candidate->inuse || !candidate->client || candidate->health <= 0 ||
+		    candidate->client->pers.spectator)
+			continue;
+		bool vis = Visible(ent, candidate, true);
+		if (!vis && CvarValue(cv.ai_trace) >= 3 &&
+		    HDist2(ent->s.origin, candidate->s.origin) < 300.0f * 300.0f) {
+			vec3_t eye_a, eye_b;
+			EyePoint(ent, eye_a);
+			EyePoint(candidate, eye_b);
+			trace_t tr = Trace(eye_a, nullptr, nullptr, eye_b, ent, 0x19);
+			Dbg("ai %d pursuit scan: player %d at %s inPVS %d/%d frac %.2f eyez %.0f/%.0f\n",
+			    G_EdictNum(ent), G_EdictNum(candidate), vtos(candidate->s.origin),
+			    InPVS(eye_a, eye_b) ? 1 : 0, InPVS(eye_b, eye_a) ? 1 : 0, tr.fraction,
+			    eye_a[2], eye_b[2]);
+		}
+		if (!vis)
+			continue;
+		if (!pursuit ||
+		    Dist2(ent->s.origin, candidate->s.origin) < Dist2(ent->s.origin, pursuit->s.origin))
+			pursuit = candidate;
+		seen_now = true;
+	}
+	if (seen_now) {
+		Percept p;
+		p.ent = pursuit;
+		VectorCopy(pursuit->s.origin, p.pos);
+		p.time = Now();
+		p.kind = PK_SEEN;
+		Accept(pursuit, p);
+	} else if (target && target->inuse && target->health > 0 && Now() - target_time <= 4.0f)
+		pursuit = target;
+	const bool pursue_player = pursuit != nullptr;
+	const float player_dist = pursuit ? HDist(ent->s.origin, pursuit->s.origin) : 999999.0f;
+	/* The base is the wave objective.  A survivor only pulls a zombie off the
+	 * authored base route while the zombie can actually see that survivor.  A
+	 * PVS/nearest-player target behind a wall is not an engagement target: keep
+	 * following the route instead of trying to cut through the wall.  After a
+	 * real sighting, keep the last seen position briefly, but route to it. */
+	if (pursue_player && seen_now)
+		VectorCopy(pursuit->s.origin, target_pos);
+	else if (have_base)
+		if (!pursue_player)
+			VectorCopy(base_goal, target_pos);
+	else
+		if (!pursue_player)
+			VectorCopy(player->s.origin, target_pos);
+	float route_distance = HDist(ent->s.origin, target_pos);
+	if (!pursue_player && ai->survival_last_route_time > 0.0f) {
+		float elapsed = Now() - ai->survival_last_route_time;
+		if (route_distance >= ai->survival_last_route_distance - 12.0f)
+			ai->survival_stuck_time += elapsed;
+		else
+			ai->survival_stuck_time = 0.0f;
+	}
+	ai->survival_last_route_distance = route_distance;
+	ai->survival_last_route_time = Now();
+	if (CvarValue(cv.ai_trace) >= 2)
+		Dbg("ai %d survival plan %s player %d pdist %.0f bdist %.0f nav %d\n", G_EdictNum(ent),
+		    pursue_player ? "player" : "base", pursuit ? G_EdictNum(pursuit) : -1, player_dist,
+		    have_base ? HDist(ent->s.origin, base_goal) : -1.0f,
+		    CvarValue(cv.survival_nav_route) != 0.0f);
+	if (CvarValue(cv.survival_route_debug) != 0.0f && seen_now) {
+		vec3_t from, to;
+		VectorCopy(ent->s.origin, from);
+		VectorCopy(pursuit->s.origin, to);
+		from[2] += 8.0f;
+		to[2] += 8.0f;
+		Bot_WaypointDebugLine(from, to, 0xffff2020u, 1);
+	}
+
+	if (ai->nav.current_node > 0)
+		ai->survival_last_nav_node = ai->nav.current_node;
+	if (pursue_player && player_dist > 80.0f) {
+		/* The survivor is visible: run at him.  nycctf1 has no .nvb data, so
+		 * NavPoint cannot answer here; the same hull-checked direct approach
+		 * used at the base also guards the chase against wall-cutting. */
+		vec3_t chase_goal;
+		if (SurvivalDirectApproach(ent, target_pos, chase_goal)) {
+			last_plan_move = true;
+			PlanMove(ent, ai, chase_goal, pursuit ? pursuit->s.origin : target_pos, true, false, false);
+			return;
+		}
+		/* No straight approach (a staircase band is only walkable step by
+		 * step): keep the assault route, it passes the visible survivor. */
+	}
+	if (pursue_player && player_dist <= 80.0f)
+	{
+		if (ai->body && Now() >= ai->survival_attack_time) {
+			vec3_t hit;
+			vec3_t start, dir;
+			VectorCopy(pursuit->s.origin, hit);
+			VectorCopy(ent->s.origin, start);
+			start[2] += 20.0f;
+			VectorSubtract(hit, start, dir);
+			if (VectorNormalize(dir) < 0.01f)
+				return;
+			/* Melee must obey the same wall visibility rule as ordinary combat.
+			 * The old direct damage path could hit a player through world geometry. */
+			if (!ClearShotTo(ent, ai, start, pursuit, hit)) {
+				if (CvarValue(cv.ai_trace) >= 2)
+					Dbg("ai %d survival melee blocked by geometry\n", G_EdictNum(ent));
+				return;
+			}
+			int before = pursuit->health;
+			if (g3hooks.fireAttack)
+				g3hooks.fireAttack(ent, 20, start, dir, pursuit);
+			else
+				ai->body->Fire(pursuit, hit, false, 0);
+			G3_Sound(ent, CHAN_VOICE, "impact/gore/impact1.wav",
+			          1.0f, ATTN_NORM);
+			char voice[64];
+			bool dog = ent->classname &&
+			           (!Q_stricmp(ent->classname, "m_x_husky") ||
+			            !Q_stricmp(ent->classname, "m_x_rottweiler"));
+			if (dog)
+				Com_sprintf(voice, sizeof voice, "Enemy/Dog/Bite%d.wav",
+				            (G_EdictNum(ent) + ai->survival_voice_variant++) % 2 + 1);
+			else
+				Com_sprintf(voice, sizeof voice, "enemy/ra1/ger1/Wake%d.wav",
+				            (G_EdictNum(ent) + ai->survival_voice_variant++) % 5 + 1);
+			G3_Sound(ent, CHAN_VOICE, voice, 0.75f, ATTN_NORM);
+			if (CvarValue(cv.ai_trace))
+				Dbg("ai %d survival bite sounds impact/gore/impact1.wav %s\n",
+				    G_EdictNum(ent), voice);
+			ai->survival_attack_time = Now() + 0.8f;
+			if (CvarValue(cv.ai_trace)) {
+				float protect = pursuit->client ? pursuit->client->spawnprotect_time - level.time : 0.0f;
+				Dbg("ai %d survival melee at %d hp %d -> %d protect %.2f\n", G_EdictNum(ent), G_EdictNum(pursuit), before,
+				    pursuit->health, protect);
+			}
+		}
+		/* The ordinary attack planner first satisfies a posture change and can therefore
+		 * return an idle record.  Survival zombies have one explicit melee record. */
+		G3MoveInput in;
+		FillInput(in, ent, ai, nullptr, pursuit->s.origin, pursuit, -1, false, false, false, nullptr);
+		in.meleeRange = true;
+		const G3Anim *rec = nullptr;
+		static const char *const attack_records[] = {
+			"std_mslash_n_kp_n", "std_mswipe_n_kp_b", "std_mkicklow_n_a_a", "std_mninjakick_n_a_b",
+			"std_mpistolwhip_n_p_n", "std_mriflebutt_n_mrs_2", "std_rswipe_n_k_n", nullptr};
+		const G3Anim *available[sizeof(attack_records) / sizeof(attack_records[0])] = {};
+		int available_count = 0;
+		for (int i = 0; attack_records[i]; i++) {
+			const char *name = attack_records[i];
+			const G3Anim *candidate = Anim(name);
+			bool has_animation = candidate && ai->body->HasAnim(candidate);
+			if (has_animation)
+				available[available_count++] = candidate;
+		}
+		if (available_count)
+			rec = available[ai->survival_attack_variant++ % available_count];
+		if (!rec)
+			rec = ai->body->ChooseAttack(in);
+		if (CvarValue(cv.ai_trace) && rec)
+			Dbg("ai %d survival attack animation %s\n", G_EdictNum(ent), rec->name);
+		QueueRecord(ent, ai, this, rec, ent->s.origin, pursuit->s.origin, pursuit);
+	}
+	else {
+		vec3_t route;
+		vec3_t move_goal;
+		/* The route branch marches on the base.  While pursuing an unreachable
+		 * survivor (a sealed spawn behind a grate) target_pos still holds the
+		 * survivor's position; never route toward it. */
+		if (have_base)
+			VectorCopy(base_goal, target_pos);
+		if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && CvarValue(cv.survival_wrs_route) != 0.0f) {
+			/* MvM assault route: one complete hull-validated waypoint path is
+			 * computed once per zombie and then followed blindly.  A visible
+			 * survivor interrupts it above; losing sight rejoins it here. */
+			if (ai->survival_route_count <= 0) {
+				vec3_t team_goal;
+				int route_start = 0, route_dest = 0, route_next = 0;
+				if (!Bot_WaypointNextTeamRoute(ent->s.origin, 2, team_goal, &route_start,
+				                               &route_dest, &route_next) || route_dest <= 0) {
+					/* The graph thins out near the base: for the last stretch
+					 * walk straight at the anchor while it is hull-clear, and
+					 * hold only when even that direct approach is blocked. */
+					if (have_base && SurvivalDirectApproach(ent, target_pos, team_goal)) {
+						last_plan_move = true;
+						PlanMove(ent, ai, team_goal, target_pos, true, false, false);
+					} else {
+						if (CvarValue(cv.ai_trace) >= 2)
+							Dbg("ai %d survival route: no team route from %s, holding\n",
+							    G_EdictNum(ent), vtos(ent->s.origin));
+						PlanStandForward(ent, ai);
+					}
+					return;
+				}
+				ai->survival_route_dest = route_dest;
+				int avoid[AI::SURVIVAL_BLOCK_MAX];
+				int avoid_count = 0;
+				for (int i = 0; i < AI::SURVIVAL_BLOCK_MAX; i++)
+					if (ai->survival_block_nodes[i] > 0 && ai->survival_block_until[i] > level.time)
+						avoid[avoid_count++] = ai->survival_block_nodes[i];
+				ai->survival_route_count = Bot_WaypointSurvivalPath(
+					ent->s.origin, route_dest, ent->mins, ent->maxs, ent,
+					ai->survival_route_nodes, AI::SURVIVAL_ROUTE_MAX, avoid, avoid_count);
+				ai->survival_route_index = 0;
+				ai->survival_move_fails = 0;
+				if (CvarValue(cv.ai_trace) >= 2) {
+					char ids[384] = {0};
+					for (int i = 0; i < ai->survival_route_count; i++) {
+						char one[16];
+						Com_sprintf(one, sizeof one, "%d ", ai->survival_route_nodes[i]);
+						strncat(ids, one, sizeof(ids) - strlen(ids) - 1);
+					}
+					Dbg("ai %d survival route computed: %d nodes to %d [%s] at %s\n",
+					    G_EdictNum(ent), ai->survival_route_count, route_dest, ids, vtos(ent->s.origin));
+				}
+			}
+			while (ai->survival_route_index < ai->survival_route_count) {
+				int node = ai->survival_route_nodes[ai->survival_route_index];
+				vec3_t node_origin;
+				if (!Bot_WaypointSurvivalNodeOrigin(node, ent->mins, ent->maxs, ent, node_origin)) {
+					ai->survival_route_index++;
+					continue;
+				}
+				if (HDist2(ent->s.origin, node_origin) <= 32.0f * 32.0f &&
+				    fabsf(node_origin[2] - ent->s.origin[2]) <= 24.0f) {
+					ai->survival_route_index++;
+					ai->survival_move_fails = 0;
+					continue;
+				}
+				if (ai->survival_move_fails >= 3) {
+					/* Three refused steps toward this node (a closed gate or a
+					 * dynamic obstacle): skip it and blacklist it for the next
+					 * path computation, otherwise the recomputed BFS leads right
+					 * back into the same gate. */
+					int slot = 0;
+					for (int i = 0; i < AI::SURVIVAL_BLOCK_MAX; i++) {
+						if (ai->survival_block_nodes[i] == node) {
+							slot = i;
+							break;
+						}
+						if (ai->survival_block_until[i] < ai->survival_block_until[slot])
+							slot = i;
+					}
+					ai->survival_block_nodes[slot] = node;
+					ai->survival_block_until[slot] = level.time + 20.0f;
+					if (CvarValue(cv.ai_trace) >= 2)
+						Dbg("ai %d survival route skip node %d at %s from %s (blocked 20s)\n",
+						    G_EdictNum(ent), node, vtos(node_origin), vtos(ent->s.origin));
+					ai->survival_move_fails = 0;
+					/* Everything behind a gate on this path is unreachable:
+					 * force a recompute (which now avoids the blacklisted
+					 * node) instead of pressing each following node in turn. */
+					ai->survival_route_count = 0;
+					continue;
+				}
+				VectorCopy(node_origin, route);
+				if (fabsf(route[2] - ent->s.origin[2]) <= 48.0f)
+					route[2] = ent->s.origin[2];
+				if (CvarValue(cv.ai_trace) >= 3)
+					Dbg("ai %d survival route step %d/%d node %d goal %s fails %d\n",
+					    G_EdictNum(ent), ai->survival_route_index, ai->survival_route_count,
+					    node, vtos(route), ai->survival_move_fails);
+				last_plan_move = true;
+				PlanMove(ent, ai, route, target_pos, true, false, false);
+				return;
+			}
+			if (ai->survival_route_count > 0) {
+				/* Path complete: the final approach to the base anchor. */
+				if (CvarValue(cv.ai_trace) >= 2)
+					Dbg("ai %d survival route complete, final approach to %s\n",
+					    G_EdictNum(ent), vtos(target_pos));
+				ai->survival_route_count = 0;
+				last_plan_move = true;
+				PlanMove(ent, ai, target_pos, target_pos, true, false, false);
+				return;
+			}
+			/* No hull-valid path exists from here: press the anchor directly
+			 * when a clear approach exists (the graph thins out near the
+			 * base), otherwise hold rather than wall-bash. */
+			vec3_t approach_goal;
+			if (have_base && SurvivalDirectApproach(ent, target_pos, approach_goal)) {
+				last_plan_move = true;
+				PlanMove(ent, ai, approach_goal, target_pos, true, false, false);
+				return;
+			}
+			if (CvarValue(cv.ai_trace) >= 2)
+				Dbg("ai %d survival route: no hull path from %s, holding\n",
+				    G_EdictNum(ent), vtos(ent->s.origin));
+			PlanStandForward(ent, ai);
+			return;
+		}
+		bool routed = CvarValue(cv.survival_nav_route) != 0.0f &&
+		              NavPoint(ent, ai, target_pos, NAV_APPROACH, route);
+		if (routed) {
+			VectorCopy(route, move_goal);
+			if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && CvarValue(cv.survival_steer) != 0.0f) {
+				vec3_t dir;
+				VectorSubtract(move_goal, ent->s.origin, dir);
+				dir[2] = 0;
+				float distance = VectorNormalize(dir);
+				float step = distance < 10.0f ? distance : 10.0f;
+				if (step > 0.0f) {
+					VectorMA(ent->s.origin, step, dir, move_goal);
+					Steer(ent, ai, move_goal);
+				}
+			}
+			PlanMove(ent, ai, move_goal, target_pos, true, false, false);
+		}
+		else
+			PlanMove(ent, ai, target_pos, target_pos, true, false, false);
+	}
 }
 
 void CombatDecision::CombatPlan(edict_t *ent, AI *ai)
@@ -1428,6 +1871,22 @@ void CombatDecision::CombatPlan(edict_t *ent, AI *ai)
 	}
 	if (!target) {
 		PlanStandForward(ent, ai);
+		return;
+	}
+	/* Zombie Survive enemies are melee-only pursuers. Do not send them through the
+	 * firearm cover/cower branches: those are valid for armed human AI, but make an
+	 * unarmed zombie stop in a fear animation instead of closing the distance. */
+	if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	    (!ai->current || ai->current->Kind() != AK_MOVE)) {
+		float dist = sqrtf(Dist2(ent->s.origin, target_pos));
+		if (dist <= 80.0f)
+			PlanAttack(ent, ai, target, target_pos, false, nullptr);
+		else {
+			vec3_t goal;
+			VectorCopy(target_pos, goal);
+			last_plan_move = true;
+			PlanMove(ent, ai, goal, target->s.origin, true, false, false);
+		}
 		return;
 	}
 	if ((target->client || target->ai) && Enemy(ent, ai, target)) {
@@ -1628,6 +2087,12 @@ public:
 	bool Evaluate(edict_t *ent, AI *ai, int *priority) override
 	{
 		UpdateTarget(ent, ai);
+		if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+			fear = 0;
+			bonus = 0;
+			*priority = base_priority;
+			return false;
+		}
 		fear -= 0.003f;
 		if (fear < 0)
 			fear = 0;

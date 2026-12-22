@@ -31,6 +31,10 @@ void RegisterCvars(void)
 	cv.ai_trace = gi.cvar("ai_trace", "0", 0); /* OpenMerc debug: per-think trace of characters to the console */
 	cv.ai_savetest = gi.cvar("ai_savetest", "0", 0); /* OpenMerc test: memory round trip of the AI block at 20 s */
 	cv.ai_cover = gi.cvar("ai_cover", "1", CVAR_ARCHIVE);
+	cv.survival_nav_route = gi.cvar("om_survival_nav_route", "0", 0);
+	cv.survival_steer = gi.cvar("om_survival_steer", "0", 0);
+	cv.survival_wrs_route = gi.cvar("om_survival_wrs_route", "0", 0);
+	cv.survival_route_debug = gi.cvar("om_survival_route_debug", "0", 0);
 }
 
 void Dbg(const char *fmt, ...)
@@ -265,6 +269,23 @@ void CheckGround(edict_t *ent, AI *ai)
 	VectorCopy(ent->s.origin, point);
 	point[2] -= (ent->groundentity && ent->groundentity->solid == SOLID_GROUND) ? 2.5f : 0.25f;
 	trace_t tr = Trace(ent->s.origin, ent->mins, ent->maxs, point, ent, 0x2020003);
+	if (!ent->groundentity && (ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	    CvarValue(cv.survival_wrs_route) != 0.0f &&
+	    (tr.startsolid || tr.fraction >= 1.0f || tr.plane.normal[2] < 0.7f)) {
+		/* A hull touching the world floor can make the 0.25-unit probe start
+		 * solid and return no usable entity.  Reprobe from one unit above the
+		 * feet; this only restores a horizontal world contact and leaves real
+		 * wall/air cases ungrounded. */
+		vec3_t probe_from, probe_to;
+		VectorCopy(ent->s.origin, probe_from);
+		VectorCopy(ent->s.origin, probe_to);
+		probe_from[2] += 1.0f;
+		probe_to[2] -= 2.0f;
+		trace_t probe = Trace(probe_from, ent->mins, ent->maxs, probe_to, ent, 0x2020003);
+		if (!probe.startsolid && !probe.allsolid && probe.fraction < 1.0f &&
+		    probe.plane.normal[2] >= 0.7f)
+			tr = probe;
+	}
 	/* the probe is 0.25 under the origin, far above a train roof the feet rest on, so it misses and the rider
 	 * loses the car. Keep the train while he is still standing on its roof */
 	if (ent->groundentity && ent->groundentity->classname &&
@@ -283,8 +304,15 @@ void CheckGround(edict_t *ent, AI *ai)
 	if (!tr.startsolid && !tr.allsolid) {
 		edict_t *old = ent->groundentity;
 		VectorCopy(tr.endpos, ent->s.origin);
-		ent->groundentity = tr.ent;
-		ent->groundentity_linkcount = tr.ent ? tr.ent->linkcount : 0;
+		/* Some BSP ground traces have no entity pointer.  Keep a route-driven
+		 * survival zombie grounded on the world, otherwise the next StepMove
+		 * rejects the waypoint even though the floor trace is valid. */
+		edict_t *floor = tr.ent;
+		if (!floor && (ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+		    CvarValue(cv.survival_wrs_route) != 0.0f && tr.plane.normal[2] >= 0.7f)
+			floor = world;
+		ent->groundentity = floor;
+		ent->groundentity_linkcount = floor ? floor->linkcount : 0;
 		if (ai)
 			ai->ground_linkcount = ent->groundentity_linkcount;
 		ent->velocity[2] = 0;
@@ -476,20 +504,35 @@ bool StepMove(edict_t *ent, AI *ai, const vec3_t move, int flags)
 		return SlideOnTrain(ent, ground, move);
 	trace_t tr;
 	bool found = false;
-	for (int i = 0; i < 3; i++) {
-		float hh = i == 0 ? h : i == 1 ? h * 0.5f : 0.0f;
-		VectorAdd(ent->s.origin, move, neworg);
-		VectorCopy(neworg, end);
-		neworg[2] += hh;
-		end[2] -= 2 * h;
-		tr = Trace(neworg, mins, ent->maxs, end, ent, mask);
-		if (!tr.allsolid && !tr.startsolid) {
-			found = true;
-			break;
+	vec3_t sub_move;
+	VectorCopy(move, sub_move);
+	for (int shrink = 0; shrink < 3 && !found; shrink++) {
+		if (shrink > 0)
+			VectorScale(sub_move, 0.5f, sub_move);
+		for (int i = 0; i < 3; i++) {
+			float hh = i == 0 ? h : i == 1 ? h * 0.5f : 0.0f;
+			VectorAdd(ent->s.origin, sub_move, neworg);
+			VectorCopy(neworg, end);
+			neworg[2] += hh;
+			end[2] -= 2 * h;
+			tr = Trace(neworg, mins, ent->maxs, end, ent, mask);
+			if (!tr.allsolid && !tr.startsolid) {
+				found = true;
+				break;
+			}
 		}
+		/* A deep box on shallow stairs: every lift starts solid because the
+		 * front face ends inside the next riser.  Halve the horizontal move
+		 * and retry (survival only: stock movement keeps the single attempt). */
+		if (!(ent->spawnflags & SF_SURVIVAL_ZOMBIE))
+			break;
 	}
-	if (!found)
+	if (!found) {
+		if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && CvarValue(cv.ai_trace) >= 3)
+			Dbg("ai %d stepmove no-lift origin %s move %s h %.0f\n", G_EdictNum(ent),
+			    vtos(ent->s.origin), vtos(move), h);
 		return train && SlideOnTrain(ent, ground, move) ? true : false;
+	}
 	if (!(flags & MF_STEP_OFF) && StandsOnSomeone(ent, tr))
 		return false;
 	if (ent->waterlevel == 0) {
@@ -500,8 +543,12 @@ bool StepMove(edict_t *ent, AI *ai, const vec3_t move, int flags)
 			return false;
 	}
 	if (tr.fraction == 1.0f || !CheckBottomAt(ent, ai, tr.endpos, flags)) {
-		if (!(flags & MF_STEP_OFF))
+		if (!(flags & MF_STEP_OFF)) {
+			if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && CvarValue(cv.ai_trace) >= 3)
+				Dbg("ai %d stepmove bottom fail frac %.2f endpos %s origin %s move %s\n",
+				    G_EdictNum(ent), tr.fraction, vtos(tr.endpos), vtos(ent->s.origin), vtos(move));
 			return train && SlideOnTrain(ent, ground, move) ? true : false;
+		}
 		/* stepping off a ledge: partial ground when the floor 20 units below is missing or steep */
 		vec3_t below;
 		VectorCopy(tr.endpos, below);
@@ -516,8 +563,16 @@ bool StepMove(edict_t *ent, AI *ai, const vec3_t move, int flags)
 	}
 	ent->flags &= ~FL_PARTIALGROUND;
 	VectorCopy(tr.endpos, ent->s.origin);
-	ent->groundentity = tr.ent;
-	ent->groundentity_linkcount = tr.ent ? tr.ent->linkcount : 0;
+	/* Some BSP traces return a valid floor plane without an entity pointer.
+	 * A route-driven survival zombie still stands on the world in that case;
+	 * leaving groundentity null makes the next animation tick refuse every
+	 * movement step and looks like a navigation dead end. */
+	edict_t *floor = tr.ent;
+	if (!floor && (ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	    CvarValue(cv.survival_wrs_route) != 0.0f)
+		floor = world;
+	ent->groundentity = floor;
+	ent->groundentity_linkcount = floor ? floor->linkcount : 0;
 	if (ai)
 		ai->ground_linkcount = ent->groundentity_linkcount;
 	gi.linkentity(ent);

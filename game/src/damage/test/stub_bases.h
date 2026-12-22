@@ -229,4 +229,5 @@ public:
 	void ReadFullState(sizebuf_t *sb) override {}
 	void WriteFullState(int clientnum) override {}
 	int ItemCount(int itemtype) override { return 0; }
+	bool TakeAmmo(int ammotype, int amount) override { return false; }
 };

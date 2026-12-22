@@ -87,6 +87,8 @@ static void SetDest(Bot *b, int w)
 {
 	if (w < 1 || w > g_wps.count)
 		return;
+	if (w == b->refuse_dest && level.time < b->refuse_until)
+		return;
 	b->dest_wp = w;
 	VectorCopy(g_wps.wp[w].origin, b->dest_origin);
 }

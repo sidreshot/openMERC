@@ -4,6 +4,7 @@
 
 #include "props.h"
 #include "../effects/fx.h"
+#include "../modes/g_modes.h" /* GM_SURVIVAL: sentry ammo + horde targeting */
 
 namespace props {
 
@@ -62,15 +63,21 @@ static void TurretCommon(edict_t *e)
 static edict_t *Search(edict_t *self, bool notarget)
 {
 	PropData &d = D(self);
+	const bool survival = GM_Mode() == GM_SURVIVAL;
+	const float radius = survival ? GM_SurvivalSight(d.f2) : d.f2;
+	if (radius < d.f2) d.e0 = NULL; // Don't retain a lock beyond the fog.
 	for (int i = 1; i <= game.maxclients; i++) {
 		edict_t *p = g_edicts + i;
 		if (!p->inuse || !p->client)
+			continue;
+		/* in Zombie Survive a sentry guns the horde, never the survivors */
+		if (survival && !(p->spawnflags & SF_SURVIVAL_ZOMBIE))
 			continue;
 		if (notarget && (p->flags & FL_NOTARGET))
 			continue;
 		vec3_t dd;
 		VectorSubtract(p->s.origin, self->s.origin, dd);
-		if (VectorLength(dd) > d.f2)
+		if (VectorLength(dd) > radius)
 			continue;
 		trace_t tr = gi.trace(self->s.origin, vec3_origin, vec3_origin, p->s.origin, self, 0x060000B9);
 		if (!tr.ent || !tr.ent->client || tr.ent->health <= 0) {
@@ -170,9 +177,19 @@ static void autogun_think(edict_t *self)
 	VectorCopy(enemy->s.origin, t1);
 	t1[2] += 20;
 	if (TraceHitsPlayer(self, self->s.origin, t1) || TraceHitsPlayer(self, self->s.origin, enemy->s.origin)) {
-		FireFrom(self, d.inst1, "_LEFTFLASH", t1, false);
-		FireFrom(self, d.inst1, "_FLASHRIGHT", t1, false);
-		PlaySound(self, CHAN_VOICE, "Weapons/Autoshot/fire.wav", 0.9f, ATTN_NORM);
+		if (GM_Mode() == GM_SURVIVAL && d.i2 <= 0) {
+			/* empty: beep like the Aliens sentry and hold fire */
+			if (level.time >= d.t2) {
+				d.t2 = level.time + 2.0f;
+				PlaySound(self, CHAN_AUTO, "Weapons/Claymore/Beep.wav", 0.7f, ATTN_NORM);
+			}
+		} else {
+			FireFrom(self, d.inst1, "_LEFTFLASH", t1, false);
+			FireFrom(self, d.inst1, "_FLASHRIGHT", t1, false);
+			PlaySound(self, CHAN_VOICE, "Weapons/Autoshot/fire.wav", 0.9f, ATTN_NORM);
+			if (GM_Mode() == GM_SURVIVAL && d.i2 > 0)
+				d.i2 -= 2;
+		}
 	} else
 		self->s.sound = 0;
 	if (++d.i0 >= 3) {
@@ -207,6 +224,8 @@ static void AutoSetup(edict_t *e, int kind)
 	}
 	int T = game.skill_toughness;
 	e->health = kind == TK_TEST ? 10000 : 100 + T;
+	if (GM_Mode() == GM_SURVIVAL)
+		d.i2 = 200; /* survival sentry: 9mm pool, reloaded by hand */
 	if (kind == TK_AUTO2) {
 		SetBox(e, -27, -18, -8, 21, 21, 18);
 		Setup(e, T_GENERIC, 51, skin);
@@ -434,5 +453,19 @@ static const SpawnEntry s_spawns[] = {
 	{"misc_generic_gun_big", SP_gun_big},
 	{NULL, NULL}};
 static SpawnTable s_reg(s_spawns);
+
+/* Zombie Survive sentry pool (d.i2), for the shop/reload code in gm_ctf */
+int PropTurretAmmo(edict_t *t)
+{
+	if (!t || !t->classname || strcmp(t->classname, "misc_generic_gun_auto"))
+		return -1;
+	return D(t).i2;
+}
+
+void PropTurretAddAmmo(edict_t *t, int rounds)
+{
+	if (PropTurretAmmo(t) >= 0)
+		D(t).i2 += rounds;
+}
 
 } // namespace props

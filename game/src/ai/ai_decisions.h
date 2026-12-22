@@ -62,6 +62,7 @@ public:
 	int Kind() override { return kind; }
 	bool Evaluate(edict_t *ent, AI *ai, int *priority) override;
 	void Plan(edict_t *ent, AI *ai) override;
+	void SurvivalPlan(edict_t *ent, AI *ai, edict_t *player);
 	void ActionDone(edict_t *ent, AI *ai, Action *a, float m) override;
 	void ShotAt(edict_t *ent, AI *ai, const vec3_t origin, const vec3_t end, edict_t *shooter) override;
 	void AlertSoundFrom(edict_t *ent, AI *ai, const vec3_t pos, edict_t *emitter) override;

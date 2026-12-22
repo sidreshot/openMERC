@@ -204,8 +204,16 @@ int Dmg_AbsorbArmour(PlayerInventory *inv, int damage, float piercing, float fra
 	return inv->AbsorbArmor(damage, piercing, fraction); // player_api.h now declares the float (G18, 10-25)
 }
 
+// Direct swipes have no shot zones. Offer only the protected share to
+// inventory: passing the rest as a bypass fraction would discard it.
+static int SurvivalSwipeLeft(PlayerInventory *inv, int damage)
+{
+	int covered = (damage * 2 + 4) / 5; // round 40% up to whole HP
+	return damage - covered + Dmg_AbsorbArmour(inv, covered, 0, 0);
+}
+
 // Behaviour 13: returns the damage that remains
-static int PlayerDamagePath(edict_t *t, G3Hit &h)
+static int PlayerDamagePath(edict_t *t, G3Hit &h, int *swipeDamage)
 {
 	gclient_t *cl = t->client;
 	G3Body *body = t->g3body;
@@ -214,7 +222,8 @@ static int PlayerDamagePath(edict_t *t, G3Hit &h)
 		// single player (no body object)
 		int left = damage;
 		if (!(h.dflags & DMGF_NO_ARMOR) && cl && cl->inv && damage > 0) {
-			left = Dmg_AbsorbArmour(cl->inv, damage, h.armorPiercing, h.armorBypass);
+			left = swipeDamage ? SurvivalSwipeLeft(cl->inv, damage)
+			                   : Dmg_AbsorbArmour(cl->inv, damage, h.armorPiercing, h.armorBypass);
 			if (left < 0)
 				left = 0;
 		}
@@ -236,6 +245,10 @@ static int PlayerDamagePath(edict_t *t, G3Hit &h)
 	int left = body->Damage(h);
 	if (body->family == BODY_FEMALE)
 		left = (int)(left * 1.5f);
+	if (swipeDamage && left > 0) {
+		*swipeDamage = left; // measure armour saved after the body multiplier
+		left = SurvivalSwipeLeft(cl->inv, left);
+	}
 	// no hit sounds for a player with a body model (deathmatch), G3.2. When the returned damage is below the health,
 	// the body's ordinary hit-reaction choice runs with damage 1.0 (no knock-down for players) and the record is
 	// forced (SPEC-AMEND-006 G3.19); the player models lack the disarm and injured-limb records, so the choice falls
@@ -458,7 +471,16 @@ static void DamageHit(G3Hit &h)
 	// 3.4 player path
 	int damage = h.damage;
 	if (cl && !god) {
-		int left = PlayerDamagePath(targ, h);
+		bool direct = h.mod == MOD_DOGBITE && !h.dflags && attacker && (attacker->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+		              !(targ->spawnflags & SF_SURVIVAL_ZOMBIE) && GM_Mode() == GM_SURVIVAL;
+		bool swipe = direct && damage > 0 && G3_Cvar("om_survival_common_balance");
+		if (swipe)
+			h.damage = damage = (damage * 7 + 5) / 10;
+		int armour = direct && cl->inv && G3_Cvar("g3_debug") ? cl->inv->Armor() : -1;
+		int left = PlayerDamagePath(targ, h, swipe ? &damage : NULL);
+		if (armour >= 0)
+			G3_Printf("CI_GUARD target %d hp %d strike %d left %d armor %d->%d\n",
+			          G_EdictNum(targ), targ->health, damage, left, armour, cl->inv->Armor());
 		cl->g3_armorsaved += damage - left;
 		damage = left;
 	}

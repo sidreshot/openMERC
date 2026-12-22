@@ -994,6 +994,8 @@ void G_ReportNoise(edict_t *source, const vec3_t where, float radius, int kind)
 {
 	if (source && source->client)
 		Bot_PlayerNoise(source, 1.0f); /* G5: bots always hear player noises (SPEC-780 22, SPEC-741 6) */
+	if (kind == 1)
+		Bot_CommonInfectedNoise(source, where, 4000.0f, 1); /* 50 m at the gameplay scale */
 	G_TriggerSoundNoise(source, where);
 	om_ai::NoiseAlert(source, where, radius); /* G2: alert sound kind 2 to characters (SPEC-701 6) */
 }

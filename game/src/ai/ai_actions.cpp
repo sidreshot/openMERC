@@ -451,6 +451,49 @@ void GroundAction::Aim(edict_t *ent, AI *ai)
 bool GroundAction::Move(edict_t *ent, AI *ai)
 {
 	G3Body *b = ai->body;
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+		/* A drop is handled by the normal MOVETYPE_STEP gravity path. Do not
+		 * turn the first airborne frame into a permanent "blocked" action. */
+		if (!ent->groundentity)
+			return true;
+		vec3_t to;
+		/* MoveAction::destination is the navigation waypoint.  Using the player
+		 * directly here made the experimental pursuer cut through walls and
+		 * ignored the route selected by G5. */
+		vec3_t goal;
+		VectorCopy(destination, goal);
+		if (CvarValue(cv.survival_wrs_route) == 0.0f &&
+		    fabsf(destination[0] - ent->s.origin[0]) < 0.01f &&
+		    fabsf(destination[1] - ent->s.origin[1]) < 0.01f &&
+		    fabsf(destination[2] - ent->s.origin[2]) < 0.01f)
+			VectorCopy(ai->target ? ai->target->s.origin : ent->s.origin, goal);
+		VectorSubtract(goal, ent->s.origin, to);
+		to[2] = 0;
+		if (VectorNormalize(to) > 0.1f) {
+			VectorScale(to, 12.0f, step);
+			bool moved = StepMove(ent, ai, step, MF_FULL_STEP | MF_STEP_OFF);
+			if (moved)
+				return true;
+			/* The authored WRS route owns movement while it is enabled.  Local
+			 * angle detours are only a legacy direct-pursuit fallback: on a route
+			 * they can leave the graph, slide along an overhang, and make the next
+			 * plan appear to run through a wall. */
+			if (CvarValue(cv.survival_wrs_route) == 0.0f) {
+				float yaw = atan2f(to[1], to[0]);
+				static const float detours[] = {0.785398f, -0.785398f, 1.570796f, -1.570796f,
+				                               2.356194f, -2.356194f, 3.141593f};
+				for (float offset : detours) {
+					VectorSet(step, cosf(yaw + offset) * 12.0f, sinf(yaw + offset) * 12.0f, 0);
+					if (StepMove(ent, ai, step, MF_FULL_STEP | MF_STEP_OFF))
+						return true;
+				}
+			}
+			if (CvarValue(cv.ai_trace) >= 2)
+				Dbg("ai %d survival movement blocked goal %s origin %s mins %s maxs %s\n",
+				    G_EdictNum(ent), vtos(goal), vtos(ent->s.origin), vtos(ent->mins), vtos(ent->maxs));
+		}
+		return false;
+	}
 	VectorClear(step);
 	/* A corpse is not walked by the animation. In the air, clearing velocity
 	   left the body at the kill height. On the ground the posed hull is inside
@@ -651,6 +694,27 @@ public:
 			b->KeepOnFloor();
 			return false;
 		}
+		if (cls == 3 && G_CampaignRag(ent)) {
+			vec3_t chest;
+			if (G_CampaignStep(ent, chest) == 2 && !notified) {
+				notified = 1;
+				b->frozenAt = Now();
+				b->SetExpression(EXPR_DEAD, 999999.9f, false);
+				HandleEvents(ent, ai, BODYEV_THUD);
+				if (!b->pooled && !b->gibbed && b->gore && !g3locks.blood) {
+					vec3_t end = {chest[0], chest[1], chest[2] - 256};
+					trace_t tr = gi.trace(chest, vec3_origin, vec3_origin, end, ent, MASK_SOLID);
+					if (!tr.startsolid && tr.fraction < 1) {
+						b->pooled = true;
+						G3FX_BloodPool(tr.endpos);
+					}
+				}
+				if (gix.cvar_value("om_ragdoll_debug"))
+					gi.dprintf("RD_SP_DONE %d %s pool %d\n", G_EdictNum(ent), ent->classname, int(b->pooled));
+			}
+			b->Think();
+			return false;
+		}
 		/* The pause ends on a real floor. OM_SettleDeadBody puts an airborne kill on that
 		   floor first, so the death pose is not played at the kill height. */
 		if (b->pauseKind) {
@@ -739,7 +803,6 @@ public:
 
 	bool ReadyToRemove(edict_t *ent, AI *ai) override
 	{
-		(void)ai;
 		bool armour = false;
 		if (cls == 5 && ent->targetname) {
 			edict_t *e = nullptr;
@@ -749,6 +812,12 @@ public:
 					break;
 				}
 		}
+		/* Survival bodies are part of the readable wave feedback.  Keep the
+		 * Ghoul corpse visible long enough for a player to see the kill; the
+		 * normal corpse budget/fade still owns eventual cleanup. */
+		if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && ai && ai->body && ai->body->deathTime > 0.0f &&
+		    Now() - ai->body->deathTime < 20.0f)
+			return false;
 		return Body_CorpseCheck(ent, armour);
 	}
 };
@@ -808,7 +877,14 @@ public:
 			Dbg("ai %d move blocked: step %.1f %.1f %.1f ground %d vel2 %.1f\n", G_EdictNum(ent), step[0], step[1],
 			    step[2], ent->groundentity ? G_EdictNum(ent->groundentity) : -1, DotProduct(ent->velocity, ent->velocity));
 		if (!step_ok)
+		{
+			/* The precomputed survival route is followed blindly; the decision
+			 * counts consecutive failed steps and skips the node or recomputes. */
+			if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+			    CvarValue(cv.survival_wrs_route) != 0.0f)
+				ai->survival_move_fails++;
 			return !cycle;
+		}
 		if (!ends_with_anim) {
 			if (now > end_time)
 				return !cycle;

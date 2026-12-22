@@ -300,7 +300,7 @@ static void PrintCantPlay(edict_t *ent, const char *name)
 		G3_DPrintf("Some %s couldn't play animation %s!\n", ent->classname, name);
 }
 
-bool G3Body::SetAnim(const G3Anim *a, bool force)
+bool G3Body::SetAnim(const G3Anim *a, bool force, float extraOffset)
 {
 	if (!a)
 		return false;
@@ -357,8 +357,8 @@ bool G3Body::SetAnim(const G3Anim *a, bool force)
 	// 7
 	bool reversed = (a->flags & ANIMF_REVERSED) != 0;
 	GhoulID before = inst->GetPlayingSequence();
-	inst->Play(seq, start, reversed ? 1.0f : a->startOffset, restart, (a->flags & ANIMF_LOOP) ? kPlayLoop : kPlayOnce,
-	           matchPhase, reversed);
+	inst->Play(seq, start, reversed ? 1.0f : a->startOffset + extraOffset, restart,
+	           (a->flags & ANIMF_LOOP) ? kPlayLoop : kPlayOnce, matchPhase, reversed);
 	playStart = start;
 	// 8
 	if (before != seq || restart || !cur) {

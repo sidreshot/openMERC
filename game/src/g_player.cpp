@@ -147,6 +147,7 @@ void PlayerModuleLoad(void)
 	psi.SZ_Write = gix.SZ_Write;
 	psi.WriteChunk = gix.WriteChunk;
 	psi.ReadChunk = gix.ReadChunk;
+	psi.UseTurret = WeaponUseTurret;
 
 	pe = (PlayerExport *)gix.LoadPlayerDLL(&pci, NULL, &psi, 0);
 	if (!pe) {
@@ -279,6 +280,17 @@ void PlayerSetIdleContext(edict_t *ent)
 {
 	if (ent && ent->client && ent->client->inv)
 		ent->client->inv->SetOwnerContext(PlayerContextFor(ent, ent->client->inv));
+}
+
+// The mode supplies the confirmed mask (zero with progression disabled).
+void PlayerApplySurvivalSkills(edict_t *ent, int mask)
+{
+	gclient_t *c = OwnerClient(ent);
+	if (!c || !c->inv || c->pers.isbot)
+		return;
+	if (GM_Mode() != GM_SURVIVAL || c->pers.spectator || ent->health <= 0)
+		mask = 0;
+	c->inv->SetSurvivalSkills(mask);
 }
 
 void PlayerSpawning(edict_t *ent) { spawn_owner = ent; }

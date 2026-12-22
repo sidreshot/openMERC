@@ -3,7 +3,7 @@
 //
 // One game mode per level, chosen from cvar `deathmatch` at every level start (SPEC-790 1):
 //   0 single player, 1 deathmatch (Team DM with dmflags 0x80), 2 Assassin, 3 Arsenal, 4 CTF, 5 Realistic,
-//   6 Control, 7 Conquer ("CTB").
+//   6 Control, 7 Conquer ("CTB"), 8 Zombie Survive (OpenMerc, selected by om_survival).
 // Every mode-dependent decision goes through this interface: effective deathmatch flags, teams, scoring,
 // spawn kits, death drops, end-of-level rules and map rotation, scoreboards, status layouts, the game log.
 //
@@ -41,7 +41,8 @@ enum {
 	GM_CTF = 4,
 	GM_REALISTIC = 5,
 	GM_CONTROL = 6,
-	GM_CONQUER = 7
+	GM_CONQUER = 7,
+	GM_SURVIVAL = 8
 };
 
 // dmflags bits (SPEC-790 3)
@@ -67,6 +68,11 @@ enum {
 #define CS_GM_ASSASSIN 32
 #define CS_GM_TEAMGAME 33
 #define CS_GM_ASSASSIN2 34
+#define CS_SURVIVAL_ZONE 3550
+#define CS_SURVIVAL_WAVE 3551
+#define CS_SURVIVAL_CARGO 3552
+#define CS_SURVIVAL_NIGHT 3553
+#define CS_SURVIVAL_INTERCEPT 3554
 
 // string-package ids: (package id << 8) | entry (SPEC-313; package ids from the stock .sp files)
 #define SP_DM_GENERIC 0x00
@@ -78,15 +84,15 @@ enum {
 
 //-----------------------------------------------------------------------------------------------------------
 // Mode and flags
-int GM_Mode(void);                 // current mode 0..7, -1 before the first level start
+int GM_Mode(void);                 // current mode 0..8, -1 before the first level start
 const char *GM_GameTypeName(void); // SPEC-001 export 0x50; "Unknown" before a mode exists
 int GM_DMFlags(void);              // dmflags as the current mode sees them (forced on/off bits applied)
 bool GM_Flag(int bit);             // GM_DMFlags() & bit
-bool GM_Deathmatch(void);          // modes 1..7
-bool GM_TeamGame(void);            // CTF, Control always; DM, Realistic, Conquer with the mode's 0x80
+bool GM_Deathmatch(void);          // modes 1..8
+bool GM_TeamGame(void);            // CTF, Control, Survival always; DM, Realistic, Conquer with the mode's 0x80
 bool GM_TeamPlay(void);            // the mode's 0x80
 bool GM_UsesTeamSpawns(void);      // = GM_TeamGame(): info_player_team1/2 (SPEC-780 9 as corrected)
-bool GM_AssignsTeams(void);        // CTF, Control, Conquer
+bool GM_AssignsTeams(void);        // CTF, Control, Conquer, Survival
 bool GM_ForceJoin(void);           // the mode's 0x4000 (CTF, Control, Conquer)
 // Same-team rule (SPEC-790 4) for two client entities without character AI.
 bool GM_SameTeam(edict_t *a, edict_t *b);
@@ -114,6 +120,29 @@ void GM_ClientDisconnect(edict_t *ent);                // first disconnect hook
 void GM_ClientDisconnected(edict_t *ent);              // second disconnect hook
 void GM_ClientEndFrame(edict_t *ent);                  // end-of-frame rule; sends icon tables (svc 33)
 void GM_ClientDamaged(edict_t *targ, edict_t *attacker);
+// Zombie Survive objective: a safe, map-specific destination for the red team base.
+bool GM_SurvivalPlayerBase(vec3_t out);
+bool GM_SurvivalBaseAnchor(vec3_t out); // static flag position, not a walkable goal
+float GM_SurvivalSight(float normal);
+void GM_SurvivalBuy(edict_t *ent, const char *key);
+bool GM_Progression();
+void GM_FighterCommand(edict_t *ent);
+void GM_WaveVote(edict_t *ent);
+bool GM_FortCommand(edict_t *ent, const char *kit);
+void GM_FortCycle(edict_t *ent);
+void GM_FighterInput(edict_t *ent, usercmd_t *cmd);
+void GM_FighterTool(edict_t *ent, bool toggle);
+int GM_FighterToolStat(edict_t *ent);
+void GM_FighterLeave(edict_t *ent, bool disconnect);
+bool GM_SurvivalUseKey(edict_t *ent); /* shop zone / turret reload; true = the use was consumed */
+void SentryLevelSetup();
+bool SentryToggle(edict_t *ent);
+bool SentryCancel(edict_t *ent, bool disconnect = false);
+void SentryInput(edict_t *ent, usercmd_t *cmd);
+bool SentryReload(edict_t *ent, edict_t *target);
+void GM_SurvivalKillCredit(edict_t *attacker, edict_t *victim); /* horde bounties */
+int GM_SurvivalMoneyStat(edict_t *ent); /* the wallet for the HUD (0 outside survival) */
+bool GM_SurvivalEndRule(void);
 void GM_DropFlag(edict_t *ent);                        // CTF: drop a carried flag (spectator change)
 
 // Death

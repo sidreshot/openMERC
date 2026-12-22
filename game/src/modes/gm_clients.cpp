@@ -30,6 +30,16 @@ void GM_UserinfoChanged(edict_t *ent, char *userinfo, bool spawnvariant)
 	bool entered = ent->inuse;
 	gclient_t *cl = ent->client;
 	int slot = GM_Slot(ent);
+	if (gm.mode == GM_SURVIVAL) {
+		/* Survival is cooperative: all connected players use the red team spawn,
+		   while the mode's same-team rule keeps friendly fire and scoring coherent. */
+		cl->resp.team = 2;
+		gm_setteamkey(userinfo, 2);
+		GM_Cl(ent)->team = 2;
+		if (!cl->pers.isbot && !entered)
+			GM_PlayerInfo(ent);
+		return;
+	}
 	if (!GM_ForceJoin()) {
 		int team = (atoi(Info_ValueForKey(userinfo, "team_red_blue")) & 1) + 1;
 		if (!spawnvariant && cl->resp.team && cl->resp.team != team && cl->pers.connected && ent->inuse)
@@ -126,7 +136,7 @@ void GM_SendIcons(edict_t *ent)
 		return;
 	uint8_t data[3 * MAX_CLIENTS];
 	int len = 0, count = 0;
-	int n = game.maxclients < MAX_CLIENTS ? game.maxclients : MAX_CLIENTS;
+	int n = (int)maxclients->value;
 	int i = 0;
 	while (i < n) {
 		if (c->sentvalid[i] && c->sent[i] == c->icons[i]) {
@@ -175,7 +185,9 @@ void GM_ClientBegin(edict_t *ent)
 	c->fatigue = 0;
 	c->exhausted = false;
 	c->inzone = c->inzone_prev = false;
-	if (gm.mode == GM_ASSASSIN)
+	if (gm.mode == GM_SURVIVAL)
+		GM_SurvivalResetWallet(ent);
+	else if (gm.mode == GM_ASSASSIN)
 		GM_AssassinBegin(ent);
 	else if (gm.mode == GM_ARSENAL)
 		GM_ArsenalKit(ent, true);

@@ -45,6 +45,7 @@ struct ItemSlot {
 };
 
 class PlayerInventory;
+void PlayerApplySurvivalSkills(edict_t *ent, int mask);
 
 // Server import table, 38 pointers / 152 bytes, supplied by the game
 struct PlayerServerImport {
@@ -86,6 +87,7 @@ struct PlayerServerImport {
 	void (*SZ_Write)(sizebuf_t *sb, const void *data, int length);           // 35
 	int (*WriteChunk)(int id, const void *data, int length);                 // 36
 	int (*ReadChunk)(int id, void *buffer, int length, void **allocated);    // 37
+	int (*UseTurret)(edict_t *owner, ItemSlot *slot);                        // 38
 };
 
 // Export table, 12 entries / 48 bytes
@@ -204,6 +206,10 @@ public:
 	virtual void ReadFullState(sizebuf_t *sb) = 0;                             // 77
 	virtual void WriteFullState(int clientnum) = 0;                            // 78
 	virtual int ItemCount(int itemtype) = 0;                                   // 79 OpenMerc: how many of an item type (touch grenade button)
+	virtual bool TakeAmmo(int ammotype, int amount) = 0;                       // 80 openMERC: consume ammo if enough (sentry reload)
+	virtual void SetSurvivalSkills(int mask) {}                                // 81
+	virtual float WeaponKickScale() const { return 1.f; }                      // 82
+	virtual void FillSurvivalCargo() {}                                        // 83
 
 protected:
 	~PlayerInventory() {}
@@ -256,4 +262,4 @@ enum {
 	WP_MACHINEGUN, WP_ROCKET, WP_MPG, WP_FLAMEGUN, WP_HURTHAND, WP_THROWHAND
 };
 enum { AM_NONE, AM_KNIFE, AM_44, AM_9MM, AM_SHELLS, AM_556, AM_ROCKETS, AM_BATTERY, AM_FUEL, AM_SLUG };
-enum { IT_NONE, IT_FLASHPACK, IT_C4, IT_GOGGLES, IT_CLAYMORE, IT_MEDKIT, IT_GRENADE, IT_CTFFLAG, IT_LM };
+enum { IT_NONE, IT_FLASHPACK, IT_C4, IT_GOGGLES, IT_CLAYMORE, IT_MEDKIT, IT_GRENADE, IT_CTFFLAG, IT_LM, IT_TURRET, IT_WIRE, IT_BAGS };

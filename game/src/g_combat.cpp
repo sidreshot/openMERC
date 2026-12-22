@@ -29,6 +29,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "modes/g_modes.h" /* G9 */
 #include "ghoulglue/gg_ghoul.h" /* G9 */
 #include "bots/bot_api.h" /* G5 */
+#include "bots/bot_local.h" /* BotFor, survival limp */
 #include "damage/damage_api.h" /* G3 */
 
 void G_AddEvent(edict_t *ent, int ev, int parm);
@@ -140,7 +141,42 @@ void T_Damage(edict_t *targ, edict_t *inflictor, edict_t *attacker, const vec3_t
 			           (unsigned)t2.contents, inflictor ? inflictor->classname : "-");
 		}
 	}
+	/* wave zombies never hurt each other: a crowd swing at a survivor must
+	 * not cascade into a knife fight inside the horde (team damage in this
+	 * mode is MOD_FRIENDLY_FIRE at full strength) */
+	if (targ && attacker && (targ->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	    (attacker->spawnflags & SF_SURVIVAL_ZOMBIE))
+		return;
+	/* A low trace can hit the gut, and a shin can be below the old band.
+	 * Compare G3 wounds across the hit so a body shot cannot renew a limp. */
+	Bot *checkLeg = NULL;
+	int priorInjury = 0;
+	if (targ && targ->client && (targ->spawnflags & SF_SURVIVAL_ZOMBIE)) {
+		static cvar_t *legWound = gi.cvar("om_survival_common_leg_wound", "0", 0);
+		Bot *zb = BotFor(targ);
+		if (legWound->value && zb && zb->common_infected && targ->g3body) {
+			checkLeg = zb;
+			priorInjury = targ->g3body->LimbInjury();
+		} else if (zb && point && point[2] > targ->s.origin[2] - 4.0f && point[2] < targ->s.origin[2] + 14.0f)
+			zb->survival_limp_until = level.time + 6.0f;
+	}
+	/* a survivor bitten by the horde: the bite lands with a snap */
+	if (targ && targ->client && attacker && (attacker->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	    !(targ->spawnflags & SF_SURVIVAL_ZOMBIE)) {
+		Bot *zb = BotFor(attacker);
+		int variant = rand();
+		/* A claw impact belongs to the attacker, not the survivor's voice channel. */
+		if (zb && zb->common_infected && CommonVoiceEnabled())
+			gi.sound(attacker, CHAN_WEAPON, gi.soundindex(va("impact/player/hit%d.wav", 1 + variant % 4)),
+			         0.65f, ATTN_NORM, 0);
+		else
+			gi.sound(targ, CHAN_VOICE, gi.soundindex(va("enemy/dog/Bite%d.wav", 1 + variant % 2)),
+			         0.9f, ATTN_NORM, 0);
+	}
 	Dmg_Damage(targ, inflictor, attacker, dir_in, point, normal, damage, knockback, dflags, mod);
+	if (checkLeg && targ->health > 0 && targ->health < before && targ->g3body &&
+	    (targ->g3body->LimbInjury() & ~priorInjury & (LIMB_RLEG | LIMB_LLEG)))
+		checkLeg->survival_limp_until = level.time + 6.0f;
 	/* OpenMerc: the hit marker of the touch crosshair (p_hud.cpp) - a player's damage that reached a character */
 	if (character && attacker && attacker->client && before > 0 && targ->health < before)
 		OM_HitMark(attacker, targ->health <= 0);

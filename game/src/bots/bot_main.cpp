@@ -10,6 +10,8 @@
 
 #include "../modes/g_modes.h"
 
+#include <chrono>
+#include <random>
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -20,7 +22,7 @@ bool g_bot_active;
 float g_bot_wp_init_time;
 
 cvar_t *bot_waypoints, *bot_wp_edit, *bot_wp_info, *bot_listfile, *bot_random, *bot_fillserv, *bot_configexec,
-	*bot_chat, *bot_wppref, *bot_hunt, *bot_notarget, *bot_runtact, *om_botquota;
+	*bot_chat, *bot_wppref, *bot_hunt, *bot_notarget, *bot_runtact, *om_botquota, *om_survival_record_route;
 
 /* slot table (cvars bot_name0..31, bot_team0..31) */
 struct BotSlot {
@@ -31,8 +33,9 @@ struct BotSlot {
 	float request_time;
 	int bot;  /* edict number of the slot's bot, 0 = none */
 };
-static BotSlot g_slots[MAX_CLIENTS];
+static BotSlot g_slots[MAX_NET_CLIENTS];
 static bool g_avail[MAX_CLIENTS + 1]; /* client number available to bots (not taken by a human) */
+static int shoveReady[MAX_CLIENTS + 1];
 static float g_last_add = -1000;
 
 //==========================================================================================
@@ -129,23 +132,101 @@ static void RegisterCvars(void)
 	bot_hunt = gi.cvar("bot_hunt", "1", 0);
 	bot_notarget = gi.cvar("bot_notarget", "0", 0);
 	bot_runtact = gi.cvar("bot_runtact", "1", 0);
-	for (int i = 0; i < MAX_CLIENTS; i++) {
+	om_survival_record_route = gi.cvar("om_survival_record_route", "0", 0);
+	for (int i = 0; i < MAX_NET_CLIENTS; i++) {
 		g_slots[i].name = gi.cvar(va("bot_name%d", i), BOT_UNSET, 0);
 		g_slots[i].team = gi.cvar(va("bot_team%d", i), "0", 0);
 	}
 }
 
+/* Validate once per map, never probe the filesystem during a swing. */
+static constexpr int PACK_VOICES = 12;
+static bool commonVocalBank, commonPackBank, commonReactionBank;
+static char commonVocals[CIVOX_COUNT][PACK_VOICES][MAX_QPATH];
+
+static bool LoadCommonVocals(bool pack, bool reactions = false)
+{
+	static const char *const names[CIVOX_COUNT] = {"idle", "cry", "rush", "strike", "death", "swipe",
+	                                              "pain", "answer", "alarm", "flesh"};
+	const int rows = reactions ? CIVOX_COUNT : pack ? CIVOX_PAIN : CIVOX_SWIPE;
+	for (int i = 0; i < rows; ++i) {
+		for (int v = 0; v < (pack ? PACK_VOICES : 3); ++v) {
+			char *clip = commonVocals[i][v];
+			Com_sprintf(clip, MAX_QPATH, "infected/%s%s%d.wav", reactions ? "react/" : pack ? "pack/" : "", names[i], v + 1);
+			if (!gix.FS_FileExists || !gix.FS_FileExists(va("sound/%s", clip))) {
+				gi.dprintf("Missing sound/%s; %s\n", clip, reactions ? "trying previous infected bank" :
+				           pack ? "trying basic infected bank" : "using stock infected voices this map");
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/* Draw among the least represented live voices, without consuming AI randomness. */
+static int PickCommonTimbre()
+{
+	static std::minstd_rand rolls((unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
+	int uses[PACK_VOICES] = {}, choices[PACK_VOICES], count = 0, least = MAX_CLIENTS;
+	for (int n = 1; n <= game.maxclients; ++n) {
+		const Bot &peer = g_bots[n];
+		if (peer.inuse && peer.common_timbre)
+			++uses[peer.common_timbre - 1];
+	}
+	for (int i = 0; i < PACK_VOICES; ++i) {
+		if (uses[i] < least) {
+			least = uses[i];
+			count = 0;
+		}
+		if (uses[i] == least)
+			choices[count++] = i + 1;
+	}
+	return choices[std::uniform_int_distribution<int>(0, count - 1)(rolls)];
+}
+
+bool CommonHasVocals(const Bot *b)
+{
+	return commonVocalBank && (!commonPackBank || b->common_timbre) && CommonVoiceEnabled();
+}
+
+bool CommonReactions(const Bot *b)
+{
+	return commonReactionBank && b->common_timbre && CommonVoiceEnabled() && GM_Mode() == GM_SURVIVAL;
+}
+
+const char *CommonVocalClip(Bot *b, CommonVocal kind)
+{
+	if (!CommonHasVocals(b))
+		return NULL;
+	if (!commonPackBank)
+		return commonVocals[kind][b->clientnum % 3];
+	int row = kind == CIVOX_STRIKE && b->common_alt_effort ? CIVOX_SWIPE : kind;
+	int voice = b->common_timbre - 1;
+	/* Four takes per register. Only advance on playback, not rejected efforts. */
+	if (commonReactionBank)
+		voice = (voice & ~3) | ((voice + b->common_take[row]++) & 3);
+	return commonVocals[row][voice];
+}
+
 void Bot_WorldSpawn(void)
 {
-	if (!deathmatch || !deathmatch->value)
+	commonVocalBank = commonPackBank = commonReactionBank = false;
+	cvar_t *survival = gi.cvar("om_survival", "0", 0);
+	if ((!deathmatch || !deathmatch->value) && (!survival || !survival->value))
 		return;
 	RegisterCvars();
 	g_bot_active = true;
+	if (survival && survival->value && gi.cvar("om_survival_common_vocals", "0", 0)->value && CommonVoiceEnabled()) {
+		commonReactionBank = gi.cvar("om_survival_common_reactions", "0", 0)->value && LoadCommonVocals(true, true);
+		commonPackBank = commonReactionBank || (gi.cvar("om_survival_common_pack_voices", "0", 0)->value && LoadCommonVocals(true));
+		commonVocalBank = commonPackBank || LoadCommonVocals(false);
+	}
 	memset(g_bots, 0, sizeof(g_bots));
+	memset(shoveReady, 0, sizeof(shoveReady));
 	memset(g_noise, 0, sizeof(g_noise));
 	for (int i = 0; i <= MAX_CLIENTS; i++)
 		g_avail[i] = true;
-	for (int i = 0; i < MAX_CLIENTS; i++) {
+	for (int i = 0; i < MAX_NET_CLIENTS; i++) {
 		g_slots[i].request = false;
 		g_slots[i].bot = 0;
 		BotStrCpy(g_slots[i].lastteam, g_slots[i].team->string, sizeof(g_slots[i].lastteam));
@@ -169,8 +250,16 @@ void Bot_WorldSpawn(void)
 
 void Bot_WaypointLoaderThink(edict_t *self)
 {
-	if (g_bot_active && deathmatch && deathmatch->value && !g_wps.initialised)
+	cvar_t *survival = gi.cvar("om_survival", "0", 0);
+	if (g_bot_active && ((deathmatch && deathmatch->value) || (survival && survival->value)) &&
+	    !g_wps.initialised) {
 		BotWp_Init();
+		if (bot_wp_info && bot_wp_info->value)
+			gi.dprintf("SURVIVAL_NAV bot loader map %s waypoints %d paths %d ready %d blue_base %d red_base %d team1_spawn %d team2_spawn %d\n",
+			           level.mapname, g_wps.count, g_wps.npaths, g_wps.ready ? 1 : 0,
+			           g_wps.blue_base, g_wps.red_base,
+			           Bot_WaypointTeamSpawn(1, 0), Bot_WaypointTeamSpawn(2, 0));
+	}
 	G_FreeEdict(self);
 }
 
@@ -180,7 +269,7 @@ void Bot_LevelExit(void)
 		return;
 	for (int i = 1; i <= MAX_CLIENTS; i++)
 		g_bots[i].inuse = false;
-	for (int i = 0; i < MAX_CLIENTS; i++) {
+	for (int i = 0; i < MAX_NET_CLIENTS; i++) {
 		g_slots[i].bot = 0;
 		g_slots[i].request = false;
 	}
@@ -193,9 +282,10 @@ void Bot_LevelExit(void)
 //==========================================================================================
 // a bot client (3)
 
-static int FreeClientNumber(void)
+static int FreeClientNumber(bool wave = false)
 {
-	for (int n = game.maxclients; n >= 1; n--)
+	int first = wave && game.maxclients > MAX_NET_CLIENTS ? (int)maxclients->value + 1 : 1;
+	for (int n = wave ? game.maxclients : (int)maxclients->value; n >= first; n--)
 		if (g_avail[n] && !g_edicts[n].inuse && !g_bots[n].inuse)
 			return n;
 	return 0;
@@ -263,6 +353,122 @@ static bool CreateBot(int slot)
 	return true;
 }
 
+edict_t *Bot_SurvivalZombieSpawn(const vec3_t origin, float yaw)
+{
+	if (!g_bot_active || g_bot_pers.empty())
+		return NULL;
+	int n = FreeClientNumber(true);
+	if (!n)
+		return NULL;
+	edict_t *ent = g_edicts + n;
+	Bot *b = &g_bots[n];
+	memset(b, 0, sizeof(*b));
+	b->inuse = true;
+	b->clientnum = n;
+	b->slot = -1;
+	b->survival_zombie = 1;
+	b->common_infected = gi.cvar("om_survival_common_infected", "0", 0)->value != 0;
+	if (b->common_infected && commonPackBank) {
+		b->common_timbre = PickCommonTimbre();
+		b->common_alt_effort = (b->common_timbre & 1) != 0;
+		if (gix.cvar_value("om_botdebug") >= 4)
+			gi.dprintf("CI_TIMBRE ent %d voice %d\n", n, b->common_timbre);
+	}
+	b->common_state = CI_IDLE;
+	b->pers = BotPers_Choose(false);
+	if (b->pers < 0)
+		b->pers = 0;
+	g_bot_pers[b->pers].uses++;
+	BotStrCpy(b->userinfo, g_bot_pers[b->pers].userinfo, sizeof(b->userinfo));
+	/* male bodies only: the female player models carry a different anim set
+	 * (no shuffle/limp) — the horde keeps a small rotation of full-set skins */
+	{
+		/* stock male bodies (the grafted omzombie vanim body is REVERTED — the
+		 * vertex freeze corrupted the arm; the graft path needs a rewrite) */
+		static const char *const skins[4] = {"mullins", "butcher", "cleaver", "dekker"};
+		Info_SetValueForKey(b->userinfo, "skin", skins[n % 4]);
+		/* test hook: force one skin for the whole wave (grafted bodies) */
+		static cvar_t *test_skin = gi.cvar("om_survival_test_skin", "", 0);
+		if (test_skin->string[0])
+			Info_SetValueForKey(b->userinfo, "skin", test_skin->string);
+	}
+	/* blue side: survivors are red (team 2).  With team 0 the mode's SameTeam
+	 * rule could make the zombie a "teammate" of the people he must eat. */
+	b->team = 1;
+	b->walk_dir = 1;
+	b->roam_ds = 1;
+
+	ent->client = game.clients + (n - 1);
+	gclient_t *cl = ent->client;
+	memset(&cl->resp, 0, sizeof(cl->resp));
+	InitClientResp(cl);
+	InitClientPersistant(cl);
+	cl->pers.isbot = true;
+	ent->svflags |= BOT_SVFLAG;
+	/* common infected: for now the stock player bodies — the meso monster
+	 * bodies (zcommon1-3 experiment) compile with run sequences only and no
+	 * walk cycles at all; the player bodies carry the shuffle walk */
+	char ui[MAX_INFO_STRING];
+	BotStrCpy(ui, b->userinfo, sizeof(ui));
+	ClientUserinfoChanged(ent, ui, false);
+	cl->pers.connected = true;
+	ClientBegin(ent);
+	/* after ClientBegin (which placed him on a match spawn): move to the
+	 * survival spawn point, mark him for the mode and leave only the knife. */
+	cl->resp.team = 1; /* zombies are the blue side; survivors are red */
+	ent->spawnflags |= SF_SURVIVAL_ZOMBIE; /* before the info write: the
+	 * scoreboard/overhead-label entry for a wave zombie stays empty */
+	Info_SetValueForKey(b->userinfo, "team_red_blue", "0");
+	ClientUserinfoChanged(ent, b->userinfo, false);
+	/* GM_UserinfoChanged puts every survival client on the red (survivor)
+	 * side: force the zombie back to blue or it is a teammate of its prey */
+	cl->resp.team = 1;
+	/* no spawn protection for a mob: the 4 s ghost tint read as "standing" */
+	cl->spawnprotect_time = 0;
+	GhoulSetTint(ent, 1, 1, 1, 1);
+	VectorCopy(origin, ent->s.origin);
+	VectorClear(ent->velocity);
+	ent->s.angles[YAW] = yaw;
+	/* a client is simulated from pmove state: without this the next PMove
+	 * snaps him back to the match spawn ClientBegin chose (teletowp rule) */
+	if (ent->client)
+		for (int i = 0; i < 3; i++)
+			ent->client->ps.pmove.origin[i] = (short)(origin[i] * 8);
+	if (cl->inv) {
+		cl->inv->RemoveAll(true);
+		cl->inv->SetVarI(1 << WP_KNIFE);
+		cl->inv->GiveWeapon(WP_KNIFE, 0);
+		cl->inv->SwitchToWeapon(WP_KNIFE); /* CurrentWeapon is a cached selection */
+	}
+	gi.linkentity(ent);
+	b->idle_chat_time = level.time + 1.0e9f; /* zombies do not smalltalk */
+	b->survival_prey_time = -100.0f; /* born calm: shamble from the first step */
+	b->common_voice_hp = ent->health;
+	/* L4D mix: about a third of the horde are runners that never walk */
+	b->survival_runner = (n % 3) == 0;
+	static cvar_t *pace = gi.cvar("om_survival_common_pace", "0", 0);
+	if (b->common_infected && pace->value) {
+		/* Keep the shared AI random stream intact during the idle approach. */
+		static std::minstd_rand rolls(level.framenum + n);
+		b->common_pace = 100 - 2 * std::uniform_int_distribution<int>(0, 5)(rolls);
+		if (gix.cvar_value("om_botdebug") >= 4)
+			gi.dprintf("CI_PACE ent %d percent %d\n", n, b->common_pace);
+	}
+	/* a persistent gait: the horde is not a clone army */
+	{
+		static int gait_next;
+		b->survival_gait = (gait_next++) % 3;
+	}
+	/* infected look: a sickly pale-green tint with per-body variance */
+	{
+		float v = 0.9f + (float)(n % 5) * 0.05f;
+		GhoulSetTint(ent, 0.62f * v, 0.72f * v, 0.58f * v, 1.0f);
+	}
+	b->view_yaw = yaw;
+	b->last_weapon = WP_KNIFE;
+	return ent;
+}
+
 static void BotLeaveQuiet(edict_t *ent)
 {
 	/* the rules' client-leave hooks, body and hit-volume parts: G18/G9 own them (docs/impl/G5.md "Needs") */
@@ -301,8 +507,9 @@ void Bot_RemoveClient(Bot *b, bool resetslot)
 	if (gix.SP_Print)
 		gix.SP_Print(NULL, BOTMSG(BM_DISCONNECTED), name);
 	BotLeaveQuiet(ent);
-	gi.configstring(OM_CS_PLAYER(b->clientnum - 1), "");
-	if (b->slot >= 0 && b->slot < MAX_CLIENTS) {
+	if (b->clientnum <= (int)maxclients->value)
+		gi.configstring(OM_CS_PLAYER(b->clientnum - 1), "");
+	if (b->slot >= 0 && b->slot < MAX_NET_CLIENTS) {
 		if (g_slots[b->slot].bot == b->clientnum)
 			g_slots[b->slot].bot = 0;
 		if (resetslot)
@@ -320,7 +527,7 @@ static void SlotValue(int s, const char *v) { gi.cvar_set(g_slots[s].name->name,
 static int OldestRequest(void)
 {
 	int best = -1;
-	for (int s = 0; s < MAX_CLIENTS; s++)
+	for (int s = 0; s < MAX_NET_CLIENTS; s++)
 		if (g_slots[s].request && (best < 0 || g_slots[s].request_time < g_slots[best].request_time))
 			best = s;
 	return best;
@@ -330,14 +537,14 @@ static int OldestRequest(void)
 static void Drop(int P)
 {
 	int first = 0;
-	for (int n = 1; n <= game.maxclients; n++)
+	for (int n = 1; n <= (int)maxclients->value; n++)
 		if (g_bots[n].inuse) {
 			first = n;
 			break;
 		}
 	int freecount = 0;
 	if (first)
-		for (int n = first; n <= game.maxclients; n++)
+		for (int n = first; n <= (int)maxclients->value; n++)
 			if (!g_edicts[n].inuse)
 				freecount++;
 	if (first && P <= freecount)
@@ -354,7 +561,7 @@ static void Drop(int P)
 static int PendingRequests(void)
 {
 	int P = 0;
-	for (int s = 0; s < MAX_CLIENTS; s++)
+	for (int s = 0; s < MAX_NET_CLIENTS; s++)
 		if (g_slots[s].request)
 			P++;
 	return P;
@@ -365,7 +572,7 @@ static int PendingRequests(void)
  * the slot pass; every request made in this frame is checked against that value. */
 static void Manage(void)
 {
-	int maxc = game.maxclients;
+	int maxc = (int)maxclients->value;
 	int H = 0, lastHuman = 0, firstBot = 0;
 	for (int n = 1; n <= maxc; n++) {
 		if (IsHumanNumber(n)) {
@@ -393,13 +600,13 @@ static void Manage(void)
 	}
 
 	int R = 0;
-	for (int s = 0; s < MAX_CLIENTS; s++)
+	for (int s = 0; s < MAX_NET_CLIENTS; s++)
 		if (g_slots[s].request || (g_slots[s].bot && g_bots[g_slots[s].bot].inuse))
 			R++;
 
 	/* 2: poll the slots */
 	bool perbot_teams = deathmatch->value == 7 && ((int)dmflags->value & 0x8000);
-	for (int s = 0; s < MAX_CLIENTS; s++) {
+	for (int s = 0; s < MAX_NET_CLIENTS; s++) {
 		BotSlot &sl = g_slots[s];
 		const char *v = sl.name->string;
 		bool unset = !strcmp(v, BOT_UNSET);
@@ -450,7 +657,7 @@ static void Manage(void)
 	else if (gap && ((om_botquota && (int)om_botquota->value >= 0)
 				? ((int)om_botquota->value > 0 && R < (int)om_botquota->value && H + R < maxc)
 				: (bot_fillserv->value && H + R < maxc - 1))) {
-		for (int k = 0; k < MAX_CLIENTS; k++) {
+		for (int k = 0; k < MAX_NET_CLIENTS; k++) {
 			BotSlot &sl = g_slots[k];
 			if (sl.bot || sl.request || strcmp(sl.name->string, BOT_UNSET))
 				continue;
@@ -484,6 +691,30 @@ static bool EditModeAllowed(void)
 	return true;
 }
 
+/* Snapshot before the first slot is freed. Only simultaneous, nearby final
+ * breaths share the gain budget; a distant fight keeps its own mix. */
+static float CommonBreathGain(edict_t *ent, vec3_t *origins, int &count)
+{
+	if (!count) {
+		for (int n = 1; n <= game.maxclients; ++n) {
+			const Bot &b = g_bots[n];
+			const edict_t *e = g_edicts + n;
+			if (b.inuse && b.common_timbre && e->inuse && e->client && (e->health <= 0 || e->deadflag)) {
+				VectorCopy(e->s.origin, origins[count]);
+				++count;
+			}
+		}
+	}
+	int nearby = 0;
+	for (int i = 0; i < count; ++i) {
+		vec3_t delta;
+		VectorSubtract(origins[i], ent->s.origin, delta);
+		if (DotProduct(delta, delta) <= 1200.0f * 1200.0f)
+			++nearby;
+	}
+	return nearby > 2 ? 2.0f / nearby : 1.0f;
+}
+
 void Bot_RunFrame(void)
 {
 	/* start of every server frame, skipped while freezeworld is set: bot_wp_edit is forced back to 0 unless edit mode
@@ -508,16 +739,52 @@ void Bot_RunFrame(void)
 	if (g_wps.ready || g_wps.roam)
 		Manage();
 	BotChat_Frame();
+	vec3_t breaths[MAX_CLIENTS];
+	int breathCount = 0;
 	for (int n = 1; n <= game.maxclients; n++) {
 		Bot *b = &g_bots[n];
 		edict_t *ent = g_edicts + n;
 		if (!b->inuse || !ent->inuse || !ent->client)
 			continue;
+		/* Zombie Survive: a dead wave zombie becomes a lasting corpse (the
+		 * ghoul moves into the body queue at once), then the slot returns to
+		 * the pool for the next wave.  A corpse never thinks: before this the
+		 * dead client kept running Bot_Think and the body slid around. */
+		if (b->survival_zombie && (ent->health <= 0 || ent->deadflag)) {
+			if (b->common_infected)
+				b->common_state = CI_DEAD;
+			if (b->survival_dead_since <= 0.0f) {
+				b->survival_dead_since = level.time;
+				/* Keep the legacy draws: changing voices must not reroll the wave. */
+				const char *death = "enemy/dog/Die.wav";
+				if (rand() & 1) {
+					static const char *const fams[3] = {"Arab", "Fem", "Jpn"};
+					death = va("Enemy/Dth/%s/Scream%d.wav", fams[rand() % 3], 1 + rand() % 8);
+				}
+				if (b->common_infected && CommonVoiceEnabled()) {
+					/* The client slot goes away immediately. Anchor the last breath here. */
+					death = CommonVocalClip(b, CIVOX_DEATH);
+					if (!death)
+						death = va("Enemy/Dth/Arab/Choke%d.wav", 1 + (b->clientnum & 1));
+					float gain = b->common_timbre ? CommonBreathGain(ent, breaths, breathCount) : 1.0f;
+					gi.positioned_sound(ent->s.origin, ent, CHAN_VOICE, gi.soundindex(death), gain, ATTN_NORM, 0);
+				} else
+					gi.sound(ent, CHAN_VOICE, gi.soundindex(death), 1.0f, ATTN_NORM, 0);
+				CopyToBodyQue(ent); /* ghoul moves into a bodyque corpse (match-long) */
+				/* the dead client must not linger connected: an unlinked dead
+				 * client with a stale cmd queue destabilizes the pmove trace.
+				 * The corpse lives on in the body queue; the slot frees at once. */
+				Bot_RemoveClient(b, false);
+			}
+			continue;
+		} else if (b->survival_zombie)
+			b->survival_dead_since = 0.0f;
 		usercmd_t cmd;
 		memset(&cmd, 0, sizeof(cmd));
 		Bot_Think(b, ent, &cmd);
 		ClientThink(ent, &cmd);
 	}
+	BotWp_RecordFrame();
 }
 
 //==========================================================================================
@@ -525,6 +792,15 @@ void Bot_RunFrame(void)
 
 int Bot_ClientCommand(edict_t *ent)
 {
+	if (g_bot_active && GM_Mode() == GM_SURVIVAL && !Q_stricmp(gi.argv(0), "omshove")) {
+		static cvar_t *shove = gi.cvar("om_survival_common_shove", "0", 0);
+		int n = G_EdictNum(ent);
+		if (shove->value && !level.intermissiontime && !game.cinematic && n > 0 && n <= game.maxclients &&
+		    level.framenum >= shoveReady[n] && !BotFor(ent) && ent->health > 0 && !ent->deadflag &&
+		    !ent->client->resp.spectator && !ent->client->pers.spectator)
+			shoveReady[n] = level.framenum + (CommonShove(ent) ? 16 : 4);
+		return 1;
+	}
 	/* SPEC-AMEND-005 G5.12: accepted only while bot_wp_edit != 0 and edit mode is allowed; otherwise the command
 	 * falls through to the ordinary client commands (chat). Placement itself still needs edit mode (14.11). */
 	if (!g_bot_active || !bot_wp_edit || bot_wp_edit->value == 0 || !g_wps.initialised || !EditModeAllowed())
@@ -551,6 +827,7 @@ void Bot_SlotFreed(edict_t *ent)
 	int n = (int)(ent - g_edicts);
 	if (n < 1 || n > MAX_CLIENTS || g_bots[n].inuse)
 		return;
+	shoveReady[n] = 0;
 	g_avail[n] = true;
 }
 
@@ -581,13 +858,92 @@ void Bot_SpawnSpot(edict_t *ent, edict_t *spot)
 		b->last_wp = BotWp_SpawnWaypoint(spot);
 }
 
+static bool CommonHurtAlertEnabled()
+{
+	static cvar_t *hurt_alert = gi.cvar("om_survival_common_hurt_alert", "0", 0);
+	return hurt_alert->value != 0;
+}
+
+/* A different survivor can still stagger us, but cannot steal a live pursuit. */
+static bool CommonKeepTarget(const Bot *b, edict_t *ent, edict_t *candidate)
+{
+	static cvar_t *focus = gi.cvar("om_survival_common_focus", "0", 0);
+	return focus->value && b->common_target != candidate && CommonTargetValid(ent, b->common_target);
+}
+
+static void CommonStartAlert(Bot *b)
+{
+	b->common_state = CI_ALERT;
+	b->common_alert_noise = 0;
+	b->common_alert_phase = 0;
+	b->common_state_until = Bot_CommonAlertDeadline();
+}
+
+bool CommonCallActive(const Bot *b)
+{
+	return b->common_state == CI_ALERT || b->common_call_until > level.time + 4.0f;
+}
+
+int Bot_ProtectCommonCall(const edict_t *ent)
+{
+	const Bot *b = BotFor(ent);
+	/* G3 can queue a human pain line before HP is settled. The reactive bank
+	 * owns this channel through death, not just for the duration of a call. */
+	return b && b->common_infected && CommonVoiceEnabled() &&
+	       (CommonCallActive(b) || CommonReactions(b));
+}
+
 void Bot_Damaged(edict_t *targ, edict_t *attacker)
 {
 	Bot *b = BotFor(targ);
-	if (!b || !attacker || attacker == targ || !attacker->client || b->enemy)
+	if (!b || !attacker || attacker == targ)
+		return;
+	/* a wave zombie answers a turret/trap that hurt it: the machine becomes
+	 * the target until it is down (deployables are not clients) */
+	if (b->survival_zombie && !attacker->client && attacker->takedamage &&
+	    attacker->health > 0) {
+		b->survival_prop = attacker;
+		b->survival_prop_until = level.time + 20.0f;
+	}
+	/* G3 already voices wounds. Keep the old roll, not a second yelp. */
+	if (b->survival_zombie && targ->health > 0 && gix.flrand(0.0f, 1.0f) < 0.25f &&
+	    (!b->common_infected || !CommonVoiceEnabled()))
+		gi.sound(targ, CHAN_VOICE, gi.soundindex("enemy/dog/Pain.wav"), 0.9f, ATTN_NORM, 0);
+	if (!attacker->client)
 		return;
 	if (bot_notarget && bot_notarget->value)
 		return;
+	if (b->common_infected) {
+		Bot *ab = BotFor(attacker);
+		if (ab && ab->common_infected)
+			return;
+		if (!CommonKeepTarget(b, targ, attacker)) {
+			b->common_target = attacker;
+			b->enemy = attacker;
+		}
+		const bool hurt_alert = CommonHurtAlertEnabled();
+		if (hurt_alert) {
+			if (gix.cvar_value("om_botdebug") >= 4)
+				gi.dprintf("CI_HURT ent %d target %d t %.2f from %s\n", G_EdictNum(targ),
+				           G_EdictNum(b->common_target), level.time, CommonStateName(b->common_state));
+			/* A hit can wake a sleeper, but must not skip or restart its shriek. */
+			if (b->common_state == CI_IDLE)
+				CommonStartAlert(b);
+			if (b->common_state == CI_ALERT)
+				return;
+		}
+		b->common_stagger_until = hurt_alert ? (level.framenum + 2) * FRAMETIME : level.time + 0.20f;
+		b->common_state = CI_STAGGER;
+		return;
+	}
+	if (b->enemy)
+		return;
+	/* a wave zombie never turns on the horde */
+	if (b->survival_zombie) {
+		Bot *ab = BotFor(attacker);
+		if (ab && ab->survival_zombie)
+			return;
+	}
 	b->enemy = attacker;
 }
 
@@ -648,6 +1004,145 @@ void Bot_FootstepNoise(edict_t *ent)
 {
 	if (g_bot_active && ent && ent->client)
 		RecordNoise(ent, 250.0f, 2);
+	Bot *sender = BotFor(ent);
+	if (g_bot_active && ent && ent->client && (!sender || !sender->common_infected)) {
+		static cvar_t *steps = gi.cvar("om_survival_common_step_hearing", "0", 0);
+		if (gix.cvar_value("om_botdebug") >= 5)
+			gi.dprintf("CI_STEP ent %d t %.2f cycle %d speed %.2f at (%.2f %.2f %.2f)\n",
+			           G_EdictNum(ent), level.time, ent->client->bobcycle, ent->client->xyspeed,
+			           ent->s.origin[0], ent->s.origin[1], ent->s.origin[2]);
+		/* SPEC-780 also emits a footstep when stopping resets the bob clock.
+		 * Keep that event and ordinary bot hearing, but don't wake the pack. */
+		if (steps->value && ent->client->bobcycle == 0)
+			return;
+		Bot_CommonInfectedNoise(ent, ent->s.origin, 400.0f, 2);
+	}
+}
+
+float Bot_CommonAlertDeadline()
+{
+	static cvar_t *ticks = gi.cvar("om_survival_common_alert_ticks", "0", 0);
+	/* Match G_RunFrame's clock: adding 0.30f to a rounded timestamp can
+	 * overshoot the third tick and hold the infected for a fourth. */
+	return ticks->value ? (level.framenum + 3) * FRAMETIME : level.time + 0.30f;
+}
+
+/* A zero command still coasts for a tick. Brake once on sight or sound,
+ * never on damage or in the air. Later impulses still go through PMove. */
+void Bot_CommonPlantFeet(edict_t *ent)
+{
+	static cvar_t *plant = gi.cvar("om_survival_common_plant", "0", 0);
+	if (!plant->value || !ent->groundentity || !ent->client)
+		return;
+	/* Only cancel the previous walk, not a new external impulse. Keep the
+	 * velocity snapshots in sync: a mismatch alone triggers InitialSnap
+	 * and moves even a stationary bot one position quantum on each axis. */
+	gclient_t *cl = ent->client;
+	for (int i = 0; i < 2; ++i)
+		if (ent->velocity[i] != cl->old_pmove.velocity[i] * 0.125f)
+			return;
+	for (int i = 0; i < 2; ++i) {
+		ent->velocity[i] = 0;
+		cl->ps.pmove.velocity[i] = cl->old_pmove.velocity[i] = 0;
+	}
+}
+
+/* Prefer voices near the listener's prey. Break close ties by the per-life
+ * timbre without touching the AI random stream or the sound attenuation. */
+static float CommonAnswerCost(const Bot *runner, const edict_t *target)
+{
+	vec3_t delta;
+	VectorSubtract(g_edicts[runner->clientnum].s.origin, target->s.origin, delta);
+	return VectorLength(delta) + 6.0f * runner->common_timbre;
+}
+
+/* Both recruitment paths finish their scan before either reply can play. */
+void CommonQueueAnswer(Bot *listener, const Bot *caller, int responders[2])
+{
+	static cvar_t *answers = gi.cvar("om_survival_common_answers", "0", 0);
+	static cvar_t *nearby = gi.cvar("om_survival_common_near_answers", "0", 0);
+	if (!answers->value || !listener->common_timbre || !caller || !CommonVoiceEnabled() ||
+	    listener->common_state != CI_IDLE || listener->common_timbre == caller->common_timbre)
+		return;
+	for (int slot = 0; slot < 2; ++slot) {
+		Bot *prev = responders[slot] ? &g_bots[responders[slot]] : NULL;
+		int voice = listener->common_timbre;
+		if (prev && (!nearby->value || !caller->common_target ||
+		             CommonAnswerCost(prev, caller->common_target) <= CommonAnswerCost(listener, caller->common_target))) {
+			if (voice == prev->common_timbre)
+				return;
+			continue;
+		}
+		responders[slot] = listener->clientnum;
+		listener->common_answer_frame = level.framenum + (slot ? 11 + voice % 2 : 5 + voice % 3);
+		if (!prev)
+			return;
+		prev->common_answer_frame = 0;
+		if (voice == prev->common_timbre)
+			return;
+		listener = prev;
+	}
+}
+
+void Bot_CommonInfectedNoise(edict_t *source, const vec3_t where, float radius, int kind)
+{
+	if (!g_bot_active || !source)
+		return;
+	edict_t *target = source;
+	Bot *sender = BotFor(source);
+	int answers[2] = {};
+	if (sender && sender->common_infected)
+		target = sender->common_target;
+	if (!target || !target->client || target->health <= 0)
+		return;
+	for (int n = 1; n <= game.maxclients; n++) {
+		Bot *b = &g_bots[n];
+		edict_t *infected = g_edicts + n;
+		vec3_t delta;
+		VectorSubtract(infected->s.origin, where, delta);
+		if (!b->inuse || !b->common_infected || !infected->inuse || infected == source ||
+		    !infected->client || infected->health <= 0 || VectorLength(delta) > radius)
+			continue;
+		if (kind != 3 && b->common_state == CI_STAGGER) {
+			/* Noise can arrive on the release tick before the bot thinks.
+			 * Our own prey's step or shot is not a fresh sighting. */
+			static cvar_t *focus = gi.cvar("om_survival_common_shove_focus", "0", 0);
+			if (focus->value && b->common_shove_end > 0 && level.framenum <= b->common_shove_end &&
+			    b->common_target == target && CommonTargetValid(infected, target))
+				continue;
+			/* Bullet noise arrives after damage. Keep running through the stumble. */
+			if (CommonHurtAlertEnabled())
+				continue;
+		}
+		if (CommonKeepTarget(b, infected, target))
+			continue;
+		if (kind == 1)
+			b->common_heard_until = level.framenum + 20;
+		else if (b->common_target != target)
+			b->common_heard_until = 0;
+		/* A call about our current victim must not cancel a pending swipe. */
+		const bool keepAttack = kind == 3 && b->common_state == CI_ATTACK &&
+		                        b->common_target == target && gix.cvar_value("om_survival_common_contact");
+		b->common_target = target;
+		b->enemy = target;
+		if (kind == 3) {
+			CommonQueueAnswer(b, sender, answers);
+			if (!keepAttack)
+				b->common_state = CI_CHASE;
+			b->common_alert_phase = 0;
+			if (gix.cvar_value("om_botdebug") >= 4)
+				gi.dprintf("CI_HEARD ent %d caller %d target %d t %.2f dist %.1f\n", n,
+				           G_EdictNum(source), G_EdictNum(target), level.time, VectorLength(delta));
+		} else if (b->common_state == CI_IDLE || b->common_state == CI_STAGGER) {
+			if (b->common_state == CI_IDLE)
+				Bot_CommonPlantFeet(infected);
+			CommonStartAlert(b);
+			b->common_alert_noise = kind;
+			if (gix.cvar_value("om_botdebug") >= 4)
+				gi.dprintf("CI_NOISE ent %d kind %d target %d t %.2f dist %.1f\n", n,
+				           kind, G_EdictNum(target), level.time, VectorLength(delta));
+		}
+	}
 }
 
 void Bot_PlayerNoise(edict_t *ent, float loudness)

@@ -5,6 +5,7 @@
 // Implements: SPEC-781 (Behaviour 1-8, 11 partly), SPEC-006 (item classnames)
 
 #include "g_local.h"
+#include "modes/g_modes.h" /* G9: effective mode, including Zombie Survive */
 
 int SP_Id(const char *package, const char *entry);
 void PlayerMarkWeapon(int weapon);
@@ -44,6 +45,7 @@ gitem_t itemlist[NUM_ITEMS] = {
 	{"item_equip_c4", IK_EQUIP, IT_C4, 1, 30, 1, "C4_PICKUP", "C4_PICKUP", "C4_FULL", "Items/Projectiles", "c4", NULL, 1.75f, -5, "fade_c4", "C4"},
 	{"item_equip_light_goggles", IK_EQUIP, IT_GOGGLES, 100, 30, 1, "LIGHTGOGGLES_PICKUP", "LIGHTGOGGLES_PICKUP", "LIGHTGOGGLES_FULL", "enemy/bolt", "acc_nightvision", NULL, 2.0f, -4.5f, "fade_nightvision", "Light Amplification Goggles"},
 	{"item_equip_claymore", IK_EQUIP, IT_CLAYMORE, 1, 30, 1, "CLAYMORE_PICKUP", "CLAYMORE_PICKUP", "CLAYMORE_FULL", "Items/Projectiles", "claymore", NULL, 1.75f, -5, "fade_claymore", "Mine"},
+	{"item_equip_turret", IK_EQUIP, IT_TURRET, 1, 1, 1, "CLAYMORE_PICKUP", "CLAYMORE_PICKUP", "CLAYMORE_FULL", "Items/Projectiles", "claymore", NULL, 1.75f, -5, "fade_claymore", "Sentry Gun"},
 	{"item_equip_medkit", IK_EQUIP, IT_MEDKIT, 1, 30, 1, "MEDKIT_PICKUP", "MEDKIT_PICKUP", "MEDKIT_FULL", "Items/Pick-ups/MedKit", "medkit", NULL, 1.75f, 0.5f, "fade_medkit", "MedKit"},
 	{"item_equip_grenade", IK_EQUIP, IT_GRENADE, 1, 30, 1, "GRENADE_PICKUP", "GRENADE_PICKUP", "GRENADE_FULL", "Items/Projectiles", "grenade", NULL, 1.75f, 0, "fade_grenade", "Grenade"},
 	{"item_ctf_flag", IK_EQUIP, IT_CTFFLAG, 1, 0, 1, "CTF_FLAG_PICKUP", "CTF_FLAG_PICKUP_2", "CTF_FLAG_PICKUP", "Items/ctf_flag", "flag_ground_idle", "ctf_flag_red", 1.75f, 0, NULL, "Flag"},
@@ -90,7 +92,11 @@ gitem_t *FindItemForItemType(int itemtype)
 	return NULL;
 }
 
-static int Mode(void) { return (int)deathmatch->value; }
+static int Mode(void)
+{
+	int mode = GM_Mode();
+	return mode >= 0 ? mode : (int)deathmatch->value;
+}
 static bool DMFamily(void) { return Mode() != 0; }
 static int DF(void) { return (int)dmflags->value; }
 static int clamp4(float v)
@@ -117,7 +123,7 @@ qboolean SpawnItemCheck(edict_t *ent, gitem_t *item)
 {
 	int idx = ITEMNUM(item);
 	int dm = Mode(), df = DF();
-	if (idx == 36 && dm != 4) {
+	if (idx == 36 && dm != 4 && dm != GM_SURVIVAL) {
 		gi.dprintf("No flags in non control or CTF play\n");
 		G_FreeEdict(ent);
 		return false;
@@ -136,11 +142,12 @@ qboolean SpawnItemCheck(edict_t *ent, gitem_t *item)
 	}
 	if (dm == 0)
 		return true;
-	bool realistic = dm == 5, arsenal = dm == 3, ctf = dm == 4, control = dm == 6;
+	bool realistic = dm == 5, arsenal = dm == 3, ctf = dm == 4, control = dm == 6, survival = dm == GM_SURVIVAL;
 	bool remove = false;
 	if ((df & 0x1) && item->kind == IK_HEALTH && !realistic)
 		remove = true;
-	if ((df & 0x2) && item->kind == IK_EQUIP && !realistic && !(ctf && idx == 36) && !(control && idx == 39))
+	if ((df & 0x2) && item->kind == IK_EQUIP && !realistic && !(ctf && idx == 36) &&
+	    !(control && idx == 39) && !(survival && idx == 36))
 		remove = true;
 	if ((df & 0x400) && item->kind == IK_ARMOR)
 		remove = true;
@@ -457,7 +464,7 @@ static void Refuse(edict_t *ent, edict_t *other, const char *msg)
 
 static void PickupSound(edict_t *other) { G_Sound(other, CHAN_ITEM, "weapons/gpistol/cock.wav", 1, ATTN_IDLE); }
 
-static int CarryLimit(int itemtype)
+int ItemCarryLimit(int itemtype)
 {
 	bool sp = !DMFamily();
 	switch (itemtype) {
@@ -514,6 +521,19 @@ static void Touch_Item(edict_t *ent, edict_t *other, cplane_t *plane, csurface_t
 	gitem_t *it = ent->item;
 	if (!it || !other->client)
 		return;
+	/* Ignoring item goals doesn't prevent pickups on the route. The base
+	 * flag is a marker for both teams, not a zero-delay equipment pickup. */
+	bool base = it->kind == IK_EQUIP && it->value == IT_CTFFLAG;
+	if ((base || (other->spawnflags & SF_SURVIVAL_ZOMBIE)) && Mode() == GM_SURVIVAL &&
+	    gix.cvar_value("om_survival_common_infected")) {
+		static cvar_t *skip = gi.cvar("om_survival_common_no_pickup", "0", 0);
+		if (skip->value) {
+			if (gix.cvar_value("om_botdebug") >= 5)
+				gi.dprintf("CI_SKIP_ITEM ent %d t %.2f item %d %s\n", G_EdictNum(other), level.time,
+				           G_EdictNum(ent), it->classname);
+			return;
+		}
+	}
 	int idx = ITEMNUM(it);
 	if (idx != 39 && other->health <= 0)
 		return;
@@ -613,7 +633,7 @@ static void Touch_Item(edict_t *ent, edict_t *other, cplane_t *plane, csurface_t
 	case IK_EQUIP: {
 		if (idx == 36 || idx == 39)
 			return; // flag rules: game modes (G9)
-		if (!inv->AddItems(it->value, ent->itemcount, CarryLimit(it->value))) {
+		if (!inv->AddItems(it->value, ent->itemcount, ItemCarryLimit(it->value))) {
 			Refuse(ent, other, it->msg_refuse);
 			return;
 		}

@@ -126,6 +126,7 @@ bool BotWp_Links(int a, int b);              /* a has a link to b */
 int BotWp_SpawnWaypoint(edict_t *spot);
 int BotWp_EditorCommand(edict_t *ent, const char *cmd);
 void BotWp_EditFrame(void);
+void BotWp_RecordFrame(void);
 bool BotWp_Visible(const vec3_t a, const vec3_t b, edict_t *ignore);
 /* routes */
 struct BotRouteStep {
@@ -164,6 +165,11 @@ struct BotDanger {
 	int kind;
 };
 
+enum CommonInfectedState { CI_IDLE = 0, CI_ALERT, CI_CHASE, CI_ATTACK, CI_STAGGER, CI_DEAD };
+enum CommonVocal { CIVOX_IDLE, CIVOX_CRY, CIVOX_RUSH, CIVOX_STRIKE, CIVOX_DEATH, CIVOX_SWIPE,
+                   CIVOX_PAIN, CIVOX_ANSWER, CIVOX_ALARM, CIVOX_FLESH, CIVOX_COUNT };
+enum { CI_ALERT_PAUSE = 3 }; /* G3 soft pause, distinct from scripted and corpse holds */
+
 struct Bot {
 	bool inuse;
 	int clientnum;           /* edict number 1..maxclients */
@@ -173,6 +179,90 @@ struct Bot {
 	char userinfo[MAX_INFO_STRING];
 	BotShared shared;
 	int team;
+
+	/* Zombie Survive: this client is a wave zombie.  It runs the stock think
+	 * pipeline (enemy sighting, knife fight, waypoint march, doors, jumps,
+	 * ladders) with the survivor base as its destination. */
+	int survival_zombie;
+	float survival_dead_since;   /* corpse bookkeeping for the slot reaper */
+	float survival_wander_until; /* idle milling at the base: next pick time */
+	float survival_voice_until;  /* next idle grunt */
+	float survival_prey_time;    /* last think with an enemy (hunt memory) */
+	float survival_stuck_since;  /* no-progress timer for the rescue lift */
+	int survival_runner;         /* L4D runner: never walks, always charges */
+	float survival_limp_until;   /* leg-shot slowdown end time */
+	float survival_climb_until;  /* active wall climb end time */
+	float survival_climb_cool;   /* next allowed climb */
+	float survival_climb_top;    /* lip height of the active climb */
+	vec3_t survival_climb_land;  /* checked lip position of the active climb */
+	edict_t *survival_prop;      /* a turret/trap that hurt the horde: claw it down */
+	float survival_prop_until;   /* the grudge expires */
+	float survival_fidget;       /* next idle look-around */
+	float survival_fidget_yaw;   /* the look target heading */
+	int survival_gait;           /* persistent gait profile (walk/run look) */
+	int survival_had_enemy;      /* alert-snarl edge detector */
+	/* Optional common-infected controller.  Disabled by om_survival_common_infected. */
+	int common_infected;
+	int common_pace;             /* sprint percent for this life; zero keeps stock movement */
+	int common_state;
+	int common_alert_phase;
+	int common_attack_count;
+	int common_attack_side;
+	edict_t *common_target;
+	float common_state_until;
+	float common_next_attack;
+	int common_strike_frame, common_strike_target; /* one-tick windup, never transfer a swing */
+	float common_call_until; /* suppress overlapping melee calls for this prey */
+	int common_heard_until; /* gunshot memory in fog, in server ticks */
+	int common_search_until; /* finish the last known approach without a live target */
+	int common_voice_frame, common_voice_variant, common_voice_last;
+	int common_answer_frame;     /* one-shot vocal response, not a gameplay call */
+	int common_timbre;           /* one-based per life, zero for the legacy bank */
+	bool common_alt_effort;
+	int common_voice_hp, common_pain_frame, common_alert_noise;
+	unsigned char common_take[CIVOX_COUNT];
+	float common_idle_stop_until;
+	vec3_t common_wander_goal;
+	float common_wander_until;
+	bool common_walking;
+	bool common_chase_ladder; /* acquired in pursuit, not on the base march */
+	int common_wander_entry; /* first approach for a distant alarm at the base */
+	int common_ladder; /* positive: WRS foot; -1: unmarked brush ladder */
+	vec3_t common_hatch_foot, common_hatch_exit;
+	float common_stagger_until;
+	int common_shove_end; /* first frame with steering after a survivor shove */
+	float common_log_until;
+	int common_following_route;
+	int common_wait_wp; /* no outgoing edge during this waypoint hold */
+	/* Reverse stack of walkable points; goal changes invalidate the stack. */
+	vec3_t common_path[128], common_goal;
+	int common_left, common_length;
+	bool common_fine; /* grid of the last complete private pursuit path */
+	bool common_front; /* still in melee reach while chasing between strings */
+	bool common_raked; /* solo follow-through tried on this approach */
+	bool common_settling; /* keep footing at a pinched step until the lane opens */
+	bool common_trailing; /* matching a wounded leader's pace this tick */
+	bool common_edge; /* narrow mantle approach or its supported exit */
+	float common_retry, common_progress_until;
+	float common_step_distance; /* distance at the last progress check on this leg */
+	vec3_t common_drop, common_drop_goal; /* short steering commitment while leaving a stack */
+	float common_drop_until;
+	bool common_drop_step; /* recheck the same shoulder exit while steering */
+	bool common_drop_sill; /* local landing beside a low entrance */
+	/* Short-lived approach around solid teammates, never shared. */
+	vec3_t pack_path[12], pack_goal;
+	int pack_left;
+	float pack_retry, pack_until;
+	vec3_t pack_gap; /* last spot vacated by the runner directly ahead */
+	float pack_gap_until;
+	bool pack_filled; /* took a wall step into the preceding runner's spot */
+	int pack_shift; /* one shoulder change per melee contact */
+	bool pack_yielded; /* one wall-side opening while the prey stays put */
+	bool pack_finish; /* first follow-up to that lateral step only */
+	bool pack_exit; /* finish the checked passing lane before turning in */
+	bool pack_near_file; /* partial approach, not a melee or passing slot */
+	bool pack_curb; /* the current flank crossed a curb */
+	float pack_spread_until; /* preserve the flank through the final approach */
 
 	/* think */
 	float idle_chat_time;
@@ -209,6 +299,8 @@ struct Bot {
 	float item_retry;
 	/* waypoints */
 	int cur_wp;
+	int avoid_wp;            /* a node the hull could not walk to; do not take it again until avoid_until */
+	float avoid_until;
 	float wp_hold_until;     /* do not drop or re-pick cur_wp before this; stops a cluster flipping the goal */
 	int last_wp;             /* refreshed every think (SPEC-AMEND-005 G5.7 "Start") */
 	int prev_wp;             /* the waypoint reached last (ladder rule) */
@@ -217,6 +309,8 @@ struct Bot {
 	float wp_deadline;
 	int walk_dir;
 	int dest_wp;
+	int refuse_dest;        /* this destination cannot be approached; skip it until refuse_until */
+	float refuse_until;
 	vec3_t dest_origin;
 	BotRouteCache route;
 	float jump_until;
@@ -251,6 +345,17 @@ extern bool g_bot_active;            /* worldspawn ran under deathmatch rules */
 extern float g_bot_wp_init_time;
 
 Bot *BotFor(const edict_t *ent);
+const char *CommonStateName(int state);
+bool CommonTargetValid(edict_t *ent, edict_t *target);
+bool CommonShove(edict_t *player);
+bool CommonVoiceEnabled();
+bool CommonHasVocals(const Bot *b);
+bool CommonReactions(const Bot *b);
+bool CommonCallActive(const Bot *b);
+const char *CommonVocalClip(Bot *b, CommonVocal kind);
+void CommonQueueAnswer(Bot *listener, const Bot *caller, int responders[2]);
+float Bot_CommonAlertDeadline();
+void Bot_CommonPlantFeet(edict_t *ent);
 void Bot_Think(Bot *b, edict_t *ent, usercmd_t *cmd);
 void Bot_RemoveClient(Bot *b, bool resetslot);
 float BotMax(void);
@@ -268,7 +373,7 @@ bool BotCarriesFlag(edict_t *ent);
 
 /* cvars */
 extern cvar_t *bot_waypoints, *bot_wp_edit, *bot_wp_info, *bot_listfile, *bot_random, *bot_fillserv,
-	*bot_configexec, *bot_chat, *bot_wppref, *bot_hunt, *bot_notarget, *bot_runtact;
+	*bot_configexec, *bot_chat, *bot_wppref, *bot_hunt, *bot_notarget, *bot_runtact, *om_survival_record_route;
 
 static inline void BotStrCpy(char *dst, const char *src, size_t cap)
 {

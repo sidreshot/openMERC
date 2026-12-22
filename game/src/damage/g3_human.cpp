@@ -373,6 +373,13 @@ public:
 			"impact/gore/headexp.wav", "Weapons/gren/throw.wav", "impact/armor/hit.wav", NULL};
 		for (int i = 0; snd[i]; i++)
 			G3_SoundIndex(snd[i]);
+		if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+			for (int i = 1; i <= 5; i++) {
+				char s[64];
+				Com_sprintf(s, sizeof s, "enemy/ra1/ger1/Wake%d.wav", i);
+				G3_SoundIndex(s);
+			}
+		}
 		const char *dd = DeathDir();
 		if (dd) {
 			struct { const char *e; int n; } gv[] = {{"Burn", 1}, {"Choke", 2}, {"Crotch", 2}, {"Hit", 3},
@@ -1738,6 +1745,13 @@ public:
 		if (stop)
 			return a;
 		SetSpeed4();
+		if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+			if (cur && cur->cls == ANIMCLS_MOVE && !AnimDone())
+				return cur;
+			a = Avail("std_wnormal_n_pk_a");
+			if (a)
+				return a;
+		}
 		int wc = WClass();
 		vec3_t f, l, u;
 		G3_EntityAxes(ent, f, l, u);
@@ -1942,6 +1956,25 @@ public:
 			return a;
 		SetSpeed4();
 		int wc = WClass();
+		if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+			if (in.meleeRange) {
+				/* the flurry: slash and the overarm claw alternate, the shove
+				 * fills in; NO swipe anims (the owner: they read as arm-waving) */
+				const G3Anim *slash = Avail("std_mslash_n_kp_n");
+				const G3Anim *claw = Avail("std_tknife_n_k_a");
+				if (slash && claw)
+					return (rand() & 1) ? slash : claw;
+				if (slash)
+					return slash;
+				if (claw)
+					return claw;
+				if ((a = Avail("std_wpush_n_n_n")))
+					return a;
+				if ((a = Avail("std_epushover_n_pk_a")))
+					return a;
+			}
+			return ChooseMove(in);
+		}
 		if (in.speed >= 10)
 			return ChooseMove(in);
 		if (Posture() == POSTURE_CROUCH) {
@@ -3068,7 +3101,8 @@ public:
 				om_bring_steps[idx] = 0;
 			}
 		}
-		if (cur && cur->cls == ANIMCLS_DEATH && AnimDone() && !deathNotified) {
+		bool physical = G_CampaignRag(ent);
+		if (!deathNotified && (physical ? frozenAt != 0 : cur && cur->cls == ANIMCLS_DEATH && AnimDone())) {
 			float pctf = ArmourPercentF();
 			int pct = (int)pctf;
 			if (pctf > 0 && !armourDropped && !G3_ClassIs(ent, "m_x_mraiderboss1") &&
@@ -3083,6 +3117,8 @@ public:
 				owner->OnDeathAnimDone();
 			deathNotified = true;
 		}
+		if (physical)
+			return; // Do not seat, turn or pause the solver's pose a second time.
 		if (AnimDone() && expr != EXPR_DEAD && (committed || now - playStart > 10.0f))
 			SetExpression(EXPR_DEAD, 999999.9f, false);
 		/* out of the walls: a little each think while falling, the rest when it has come to rest - in scripted scenes
@@ -3178,8 +3214,20 @@ public:
 	bool Fire(edict_t *target, const vec3_t targetPoint, bool paced, int targetBolt) override
 	{
 		(void)targetBolt;
-		if (!Armed())
+		bool zombie = (ent->spawnflags & SF_SURVIVAL_ZOMBIE) != 0;
+		if (!Armed() && !zombie)
 			return false;
+		if (zombie) {
+			vec3_t start, dir;
+			VectorCopy(ent->s.origin, start);
+			start[2] += 20;
+			VectorSubtract(targetPoint, start, dir);
+			if (VectorNormalize(dir) < 0.01f)
+				return false;
+			if (g3hooks.fireAttack)
+				g3hooks.fireAttack(ent, 20, start, dir, target);
+			return true;
+		}
 		float now = G3_Time();
 		if (paced) {
 			float d = Body_RefireDelay(rightType, charRef());

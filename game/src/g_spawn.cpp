@@ -233,7 +233,7 @@ static int g_inhibit;
 ED_CallSpawn
 ===============
 */
-void ED_CallSpawn(edict_t *ent)
+static void ED_SpawnEntity(edict_t *ent, bool clearMapItems)
 {
 	if (!ent->classname) {
 		gi.dprintf("ED_CallSpawn: NULL classname\n");
@@ -252,6 +252,19 @@ void ED_CallSpawn(edict_t *ent)
 	gitem_t *item = FindItemByClassname(ent->classname);
 	if (!item && !strncmp(ent->classname, "ctf", 3))
 		item = FindItemByClassname("item_ctf_flag");
+	if (clearMapItems && (item || !strcmp(ent->classname, "misc_ctf_base"))) {
+		if (item && item->kind == IK_EQUIP && item->value == IT_CTFFLAG) {
+			// GM_SurvivalLevelSetup needs the authored team and position, not a pickup.
+			ent->classname = (char *)"info_survival_anchor";
+			ent->svflags |= SVF_NOCLIENT;
+			ent->solid = SOLID_NOT;
+		} else {
+			if (item && item->kind == IK_WEAPON)
+				PlayerMarkWeapon(item->value);
+			G_FreeEdict(ent);
+		}
+		return;
+	}
 	if (item) {
 		if (SpawnItemCheck(ent, item))
 			SpawnItem(ent, item);
@@ -274,6 +287,12 @@ void ED_CallSpawn(edict_t *ent)
 	}
 	gi.dprintf("%s doesn't have a spawn function\n", ent->classname);
 	G_FreeEdict(ent);
+}
+
+// Runtime grants, scripted spawns and precaching are not BSP pickups.
+void ED_CallSpawn(edict_t *ent)
+{
+	ED_SpawnEntity(ent, false);
 }
 
 /*
@@ -721,6 +740,7 @@ void SpawnEntities(const char *mapname, const char *entities, const char *spawnp
 	ent = NULL;
 	g_inhibit = 0;
 	int T = game.skill_toughness;
+	const bool clearMapItems = GM_Mode() == GM_SURVIVAL && gi.cvar("om_survival_clear_map", "0", 0)->value;
 
 	while (1) {
 		char *com_token = COM_Parse((char **)&entities);
@@ -758,10 +778,10 @@ void SpawnEntities(const char *mapname, const char *entities, const char *spawnp
 		if (sp_on) {
 			const char *cn = ent->classname ? ent->classname : "(null)";
 			auto a = std::chrono::steady_clock::now();
-			ED_CallSpawn(ent);
+			ED_SpawnEntity(ent, clearMapItems);
 			SpawnNote(cn, SpawnMs(a));
 		} else {
-			ED_CallSpawn(ent);
+			ED_SpawnEntity(ent, clearMapItems);
 		}
 		if (ent->inuse) {
 			G_MaterialFlags(st.material ? st.material : ent->material,
@@ -784,6 +804,18 @@ void SpawnEntities(const char *mapname, const char *entities, const char *spawnp
 	sp_t0 = std::chrono::steady_clock::now(); /* the entity loop is counted per classname */
 	ItemsFinalize();
 	GameRulesLevelStart();
+	if (sp_on) {
+		int pickups = 0, flags = 0;
+		for (int n = game.maxclients + 1; n < globals.num_edicts; n++) {
+			const edict_t *e = &g_edicts[n];
+			if (!e->inuse || !e->item)
+				continue;
+			pickups++;
+			if (e->item->kind == IK_EQUIP && e->item->value == IT_CTFFLAG)
+				flags++;
+		}
+		gi.dprintf("MAP_PICKUPS mode %d count %d flags %d\n", GM_Mode(), pickups, flags);
+	}
 	SpawnMark("[phase] items finalize, game rules");
 	gix.loadingprogress(0.25f, 1);
 	gi.configstring(CS_MATERIALS, level.materialflags);
@@ -873,7 +905,8 @@ void SP_worldspawn(edict_t *ent)
 	// AMEND-005 G18.25 rule 2: the bot system's level start (with its waypoint loader entity), then the body
 	// queue, then script_runner
 	cvar_t *gr = gi.cvar("sv_globalrankings", "0", 0);
-	if (!gr->value && deathmatch->value) {
+	cvar_t *survival = gi.cvar("om_survival", "0", 0);
+	if ((!gr->value || (survival && survival->value)) && deathmatch->value) {
 		// the waypoint loader: `noclass`, never linked, think at + 10 s (G5 loads the waypoints at that time)
 		edict_t *wl = G_Spawn();
 		wl->think = Bot_WaypointLoaderThink; /* G5: loads the waypoints in this think, then frees it (AMEND-005 G5.2) */

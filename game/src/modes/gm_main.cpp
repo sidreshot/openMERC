@@ -7,6 +7,7 @@
 
 gm_client_t gm_cl[MAX_CLIENTS];
 gm_level_t gm = {-1};
+static cvar_t *om_survival;
 
 //-----------------------------------------------------------------------------------------------------------
 // mode table (SPEC-790 1 and the flag table of 3)
@@ -18,7 +19,7 @@ struct gm_modeinfo {
 	unsigned forceon;       // bits forced on
 };
 
-static const gm_modeinfo gm_modes[8] = {
+static const gm_modeinfo gm_modes[9] = {
 	{"single player", NULL, 0x0000, 0x0000},
 	{"DM", "Team DM", 0x3FFF, 0x0000},
 	{"Assassin", NULL, 0x3E7F, 0x0000},
@@ -27,14 +28,19 @@ static const gm_modeinfo gm_modes[8] = {
 	{"Realistic", "Team Real", 0x36A0, 0x0010},
 	{"Control", NULL, 0x7F7F, 0x0080},
 	{"CTB", "Team CTB", 0xFFFF, 0x0000},
+	{"Zombie Survive", NULL, 0x0000, 0x0080},
 };
 
 int GM_Mode(void) { return gm.mode; }
 
 static int gm_selectmode(void)
 {
+	if (!om_survival)
+		om_survival = gi.cvar("om_survival", "0", 0);
+	if (om_survival && om_survival->value != 0 && deathmatch && deathmatch->value > 0)
+		return GM_SURVIVAL;
 	int m = deathmatch ? (int)deathmatch->value : 0;
-	if (m < 0 || m > 7)
+	if (m < 0 || m > GM_SURVIVAL - 1)
 		m = 1; // values outside 0..7 are not supported by the original (undefined); play deathmatch
 	return m;
 }
@@ -65,7 +71,8 @@ bool GM_TeamGame(void)
 {
 	switch (gm.mode) {
 	case GM_CTF:
-	case GM_CONTROL: return true;
+	case GM_CONTROL:
+	case GM_SURVIVAL: return true;
 	case GM_DM:
 	case GM_REALISTIC:
 	case GM_CONQUER: return GM_TeamPlay();
@@ -73,11 +80,14 @@ bool GM_TeamGame(void)
 	}
 }
 bool GM_UsesTeamSpawns(void) { return GM_TeamGame(); }
-bool GM_AssignsTeams(void) { return gm.mode == GM_CTF || gm.mode == GM_CONTROL || gm.mode == GM_CONQUER; }
+bool GM_AssignsTeams(void)
+{
+	return gm.mode == GM_CTF || gm.mode == GM_CONTROL || gm.mode == GM_CONQUER || gm.mode == GM_SURVIVAL;
+}
 bool GM_ForceJoin(void) { return GM_Flag(DF_FORCE_JOIN); }
 bool GM_ModelTeamChangeKills(void)
 {
-	if (!GM_TeamPlay() || gm.mode == GM_CTF || gm.mode == GM_CONTROL)
+	if (!GM_TeamPlay() || gm.mode == GM_CTF || gm.mode == GM_CONTROL || gm.mode == GM_SURVIVAL)
 		return false;
 	return !(gm.mode == GM_CONQUER && GM_Flag(DF_NUMBERED_TEAMS));
 }
@@ -129,7 +139,7 @@ bool GM_SameTeam(edict_t *a, edict_t *b)
 {
 	if (!GM_IsClient(a) || !GM_IsClient(b))
 		return false;
-	if (gm.mode == GM_CTF || gm.mode == GM_CONTROL ||
+	if (gm.mode == GM_CTF || gm.mode == GM_CONTROL || gm.mode == GM_SURVIVAL ||
 	    (gm.mode == GM_CONQUER && GM_Flag(DF_NUMBERED_TEAMS) && GM_TeamPlay()))
 		return a->client->resp.team == b->client->resp.team;
 	if (GM_TeamPlay()) {
@@ -296,6 +306,12 @@ void GM_LevelSetup(void)
 		GM_FlagsSetup();
 		gm_set_touchdelay();
 		break;
+	case GM_SURVIVAL:
+		/* The first Survival shell reuses the CTF map's team setup but does not
+		   install flag capture or end-of-round rules. */
+		gix.SP_Register("dm_generic");
+		GM_SurvivalLevelSetup();
+		break;
 	case GM_CONTROL:
 		gix.SP_Register("dm_control");
 		GM_ControlLevelSetup();
@@ -342,6 +358,10 @@ static int gm_teamsums(int *sums, edict_t **first, int max)
 
 static bool gm_endrules(void)
 {
+	/* Survival owns its wave and defeat rules; inherited deathmatch limits must not
+	 * end a session while the player is walking the map. */
+	if (gm.mode == GM_SURVIVAL)
+		return GM_SurvivalEndRule();
 	if (gm.mode == GM_CONTROL && GM_ControlEndRule())
 		return true;
 	if (gm.mode == GM_CTF && gix.cvar_value("ctf_flag_captured") != 0) {
@@ -395,6 +415,8 @@ void GM_RunFrame(void)
 		GM_ConquerFrame();
 	else if (gm.mode == GM_CTF)
 		GM_FlagsFrame();
+	else if (gm.mode == GM_SURVIVAL)
+		GM_SurvivalFrame();
 	if (!GM_Deathmatch() || level.intermissiontime)
 		return;
 	if (gm_endrules())
@@ -474,6 +496,8 @@ float GM_MoveScale(edict_t *ent)
 	default: s = (g_movescale ? g_movescale->value : 1.0f) * (1.0f - slow); break;
 	}
 	/* a network game, everyone: 15% slower than the mode's own scale */
+	if (gm.mode == GM_SURVIVAL && ent && (ent->spawnflags & SF_SURVIVAL_ZOMBIE) && FortSlow(ent))
+		s *= 0.6f;
 	return s * 0.85f;
 }
 

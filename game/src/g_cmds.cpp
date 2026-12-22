@@ -833,7 +833,7 @@ static void Cmd_OmCorpseCam_f(edict_t *ent)
 		best = &g_edicts[wantid];
 	else if (uselast && om_lastkill > 0 && om_lastkill < globals.num_edicts && g_edicts[om_lastkill].inuse)
 		best = &g_edicts[om_lastkill];
-	if (!best && !uselast && !wantid) {
+	if (!best && !wantid) {
 		for (int i = 1; i < globals.num_edicts; i++) {
 			edict_t *e = &g_edicts[i];
 			vec3_t d;
@@ -1073,6 +1073,39 @@ static void Cmd_OmKill_f(edict_t *ent)
 	T_Damage(best, ent, ent, dir, best->s.origin, ent->s.origin, best->health + 20, 0, dflags, MOD_SUICIDE);
 }
 
+/* omzombiehurt [damage] (test aid): apply non-lethal damage to the nearest
+   Zombie Survive test enemy through the normal character damage path. */
+static void Cmd_OmZombieHurt_f(edict_t *ent)
+{
+	if (!CheatsOK(ent))
+		return;
+	edict_t *best = NULL;
+	float bd = 1e9f;
+	for (int i = 1; i < globals.num_edicts; i++) {
+		edict_t *e = &g_edicts[i];
+		if (!e->inuse || e->client || e->health <= 0 || !(e->spawnflags & SF_SURVIVAL_ZOMBIE))
+			continue;
+		vec3_t d;
+		VectorSubtract(e->s.origin, ent->s.origin, d);
+		if (VectorLength(d) < bd) {
+			bd = VectorLength(d);
+			best = e;
+		}
+	}
+	if (!best)
+		return;
+	int dmg = gi.argc() > 1 ? atoi(gi.argv(1)) : 5;
+	if (dmg < 1)
+		dmg = 1;
+	vec3_t dir;
+	VectorSubtract(best->s.origin, ent->s.origin, dir);
+	VectorNormalize(dir);
+	int before = best->health;
+	T_Damage(best, ent, ent, dir, best->s.origin, ent->s.origin, dmg, 0, 0, MOD_PISTOL1);
+	gi.dprintf("omzombiehurt: %s #%d for %d, health %d -> %d\n", best->classname,
+	           (int)(best - g_edicts), dmg, before, best->health);
+}
+
 /* omaudit (test aid): does every enemy of the level react to the player? Puts the player in front of each one in
    turn and prints one OMAUDIT line per enemy (ai/ai_audit.cpp, docs/impl/AIAUDIT.md). The level is used up afterwards */
 static void Cmd_OmAudit_f(edict_t *ent)
@@ -1095,6 +1128,27 @@ static void Cmd_KillAllMonsters_f(edict_t *ent)
 		n++;
 	}
 	gi.cprintf(ent, PRINT_HIGH, "killed %d monsters\n", n);
+}
+
+static void Cmd_OmSurvivalClearWave_f(edict_t *ent)
+{
+	if (!CheatsOK(ent))
+		return;
+	gix.cvar_set("om_survival_test_clear_zombies", "1");
+	gi.cprintf(ent, PRINT_HIGH, "Zombie Survive: wave clear queued\n");
+}
+
+static void Cmd_OmSurvivalNavStatus_f(edict_t *ent)
+{
+	if (!CheatsOK(ent))
+		return;
+	int wp_count = 0, wp_paths = 0, wp_ready = 0, blue_base = 0, red_base = 0;
+	Bot_WaypointStatus(&wp_count, &wp_paths, &wp_ready);
+	Bot_WaypointBases(&blue_base, &red_base);
+	gi.dprintf("SURVIVAL_NAV map %s nvb_nodes %d nvb_active %d bot_waypoints %d bot_paths %d bot_ready %d blue_base %d red_base %d\n",
+	           level.mapname, Nav_NodeCount(), Nav_Active(), wp_count, wp_paths, wp_ready, blue_base, red_base);
+	gi.cprintf(ent, PRINT_HIGH, "survival nav: nvb %d/%d, bot wrs %d paths %d ready %d bases %d/%d\n",
+	           Nav_NodeCount(), Nav_Active(), wp_count, wp_paths, wp_ready, blue_base, red_base);
 }
 
 static void Cmd_EntList_f(edict_t *ent)
@@ -1417,6 +1471,34 @@ void ClientCommand(edict_t *ent)
 	if (level.intermissiontime || game.cinematic)
 		return;
 
+	if (GM_Progression()) {
+		if (!Q_stricmp(cmd, "omready")) {
+			GM_WaveVote(ent);
+			return;
+		}
+		if ((!Q_stricmp(cmd, "ombuild") || !Q_stricmp(cmd, "itemuse")) && gi.argc() == 2 &&
+		    GM_FortCommand(ent, gi.argv(1)))
+			return;
+		if (!Q_stricmp(cmd, "itemnext") || !Q_stricmp(cmd, "itemprev"))
+			GM_FortCycle(ent);
+		if (!Q_stricmp(cmd, "omtool")) {
+			GM_FighterTool(ent, true);
+			return;
+		}
+		if (!Q_stricmp(cmd, "itemuse") || !Q_stricmp(cmd, "weaponselect") || !Q_stricmp(cmd, "weapnext") ||
+		    !Q_stricmp(cmd, "weapprev") || !Q_stricmp(cmd, "weaplast"))
+			GM_FighterTool(ent, false);
+	}
+	if (!Q_stricmp(cmd, "itemuse")) {
+		if (SentryCancel(ent)) return;
+		if (gi.argc() == 1 && GM_Progression() && ent->client->inv) {
+			int type = ent->client->inv->SelectedItemType();
+			if (type == IT_WIRE || type == IT_BAGS) {
+				GM_FortCommand(ent, type == IT_WIRE ? "wire" : "bags");
+				return;
+			}
+		}
+	}
 	if (!ent->client->resp.spectator && ent->client->inv && ent->client->inv->HandleCommand(cmd, 0))
 		return;
 
@@ -1434,6 +1516,10 @@ void ClientCommand(edict_t *ent)
 		Cmd_OmHurt_f(ent);
 	else if (Q_stricmp(cmd, "ominv") == 0)
 		Cmd_OmInv_f(ent);
+	else if (GM_Mode() == GM_SURVIVAL && Q_stricmp(cmd, "ombuy") == 0)
+		GM_SurvivalBuy(ent, gi.argc() == 1 ? NULL : gi.argc() == 2 ? gi.argv(1) : "");
+	else if (GM_Progression() && !Q_stricmp(cmd, "omfighter"))
+		GM_FighterCommand(ent);
 	else if (Q_stricmp(cmd, "omswap") == 0) {
 		if (CheatsOK(ent))
 			WeaponSwap_Debug(ent); /* openMERC weapon swap: why a weapon is offered or not */
@@ -1442,6 +1528,8 @@ void ClientCommand(edict_t *ent)
 		Cmd_OmNear_f(ent);
 	else if (Q_stricmp(cmd, "ombot") == 0)
 		Cmd_OmBot_f(ent);
+	else if (Q_stricmp(cmd, "om_survival_nav_status") == 0)
+		Cmd_OmSurvivalNavStatus_f(ent);
 	else if (Q_stricmp(cmd, "omaim") == 0)
 		Cmd_OmAim_f(ent);
 	else if (Q_stricmp(cmd, "gimme") == 0)
@@ -1470,8 +1558,12 @@ void ClientCommand(edict_t *ent)
 	}
 	else if (Q_stricmp(cmd, "omkill") == 0)
 		Cmd_OmKill_f(ent);
+	else if (Q_stricmp(cmd, "omzombiehurt") == 0)
+		Cmd_OmZombieHurt_f(ent);
 	else if (Q_stricmp(cmd, "killallmonsters") == 0)
 		Cmd_KillAllMonsters_f(ent);
+	else if (Q_stricmp(cmd, "om_survival_clear_wave") == 0)
+		Cmd_OmSurvivalClearWave_f(ent);
 	else if (Q_stricmp(cmd, "entlist") == 0)
 		Cmd_EntList_f(ent);
 	else if (Q_stricmp(cmd, "listpickups") == 0) {

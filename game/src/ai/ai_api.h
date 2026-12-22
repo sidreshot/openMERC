@@ -326,6 +326,28 @@ public:
 	int had_player_record = 0;           /* the previous perception summary had a player record (reaction moment) */
 	float just_noticed_time = 0;         /* openMERC: when it was set - the startle is a reaction of that moment */
 	int just_noticed = 0;                /* SPEC-722 startle: set at the first sighting, consumed by OnStartled (not saved) */
+	float survival_attack_time = -100.0f; /* Survival melee cooldown; mode-only runtime state */
+	int survival_voice_variant = 0;      /* Survival voice rotation; mode-only runtime state */
+	int survival_attack_variant = 0;     /* Survival melee animation rotation; mode-only runtime state */
+	float survival_last_route_distance = 0;
+	float survival_last_route_time = 0;
+	float survival_stuck_time = 0;
+	int survival_detour_side = 1;
+	int survival_last_nav_node = 0;
+	/* Survival: a complete hull-validated waypoint path to the base, computed
+	 * once and then followed blindly (MvM-style assault route).  A visible
+	 * survivor interrupts it; losing sight rejoins at the nearest node. */
+	static constexpr int SURVIVAL_ROUTE_MAX = 48;
+	int survival_route_nodes[SURVIVAL_ROUTE_MAX] = {};
+	int survival_route_count = 0;
+	int survival_route_index = 0;
+	int survival_route_dest = 0;
+	int survival_move_fails = 0;
+	/* Temporarily blacklisted route nodes (closed gates, blocked edges):
+	 * skipped by the next path computation until the deadline passes. */
+	static constexpr int SURVIVAL_BLOCK_MAX = 4;
+	int survival_block_nodes[SURVIVAL_BLOCK_MAX] = {};
+	float survival_block_until[SURVIVAL_BLOCK_MAX] = {};
 
 	std::vector<om_ai::Sense *> senses;
 	std::vector<om_ai::Decision *> decisions;

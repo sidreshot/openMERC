@@ -7,6 +7,7 @@
 #define OM_AI_LOCAL_H
 
 #include "ai_api.h"
+#include "../damage/g3_local.h"
 
 #include <math.h>
 #include <string.h>
@@ -20,6 +21,10 @@ struct AICvars {
 	cvar_t *ai_trace;
 	cvar_t *ai_savetest;
 	cvar_t *ai_cover; /* OpenMerc: 0 restores the straight close-in (DEVIATIONS.md) */
+	cvar_t *survival_nav_route; /* experimental: use the normal navigation route for Survival pursuers */
+	cvar_t *survival_steer; /* experimental: use short collision probes for Survival pursuers */
+	cvar_t *survival_wrs_route; /* experimental: use the multiplayer WRS route to the red base */
+	cvar_t *survival_route_debug; /* draw the active WRS route with temp-entity debug lines */
 };
 extern AICvars cv;
 void RegisterCvars(void);

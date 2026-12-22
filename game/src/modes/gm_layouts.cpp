@@ -20,7 +20,8 @@ static int gm_ping(edict_t *e) { return e->client->ping; }
 static int gm_sorted(gm_row *rows, bool spectators, int teamfilter /* -1 any, else team number */)
 {
 	int n = 0;
-	for (int i = 0; i < game.maxclients; i++) {
+	/* Layouts carry network player indices, never private horde slots. */
+	for (int i = 0; i < (int)maxclients->value; i++) {
 		edict_t *e = &g_edicts[i + 1];
 		if (!e->inuse || !e->client)
 			continue;
@@ -143,7 +144,7 @@ void GM_TeamColumnsScoreboard(edict_t *ent)
 	// slot 0 is Blue; orig_ctf_forcejoin with all scores 0 and slot 0 Red: Red first). OPEN_QUESTIONS G9 7.
 	gm_row byslot[MAX_CLIENTS];
 	int nb = 0;
-	for (int i = 0; i < game.maxclients; i++) {
+	for (int i = 0; i < (int)maxclients->value; i++) {
 		edict_t *e = &g_edicts[i + 1];
 		if (e->inuse && e->client && !e->client->resp.spectator && e->client->resp.team) {
 			byslot[nb].ent = e;

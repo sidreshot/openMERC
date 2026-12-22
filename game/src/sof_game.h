@@ -268,5 +268,8 @@ static_assert(sizeof(sizebuf_t) == 20, "SPEC-003 sizebuf is 20 bytes");
 #define MAX_MODELS 256
 #define MAX_SOUNDS 356
 #define MAX_LIGHTSTYLES 256
-#define MAX_CLIENTS 34
+/* Only network slots have a player configstring. The game module can
+ * reserve extra client-shaped edicts for Survival AI, never connections. */
+#define MAX_NET_CLIENTS 34
+#define MAX_CLIENTS 64
 #define MAX_EDICTS 1024

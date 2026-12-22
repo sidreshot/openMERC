@@ -12,7 +12,7 @@ float GM_Default_StealthValue(void) { return 0.0f; }
 // name\team\model\N (SPEC-780 5) from the client fields of the game core
 void GM_Default_SetPlayerInfo(edict_t *ent)
 {
-	if (!GM_IsClient(ent))
+	if (!GM_IsClient(ent) || GM_Slot(ent) >= (int)maxclients->value)
 		return;
 	gclient_t *cl = ent->client;
 	const char *model = cl->modelname[0] ? cl->modelname : "mullins";

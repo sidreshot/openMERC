@@ -51,6 +51,9 @@ enum {
 	ROSTER_FAMILY_CORPSE = 10
 };
 
+// Spawn flags accepted by roster class entities created by other game packages.
+#define ROSTER_SF_UNARMED 131072
+
 // SPEC-710 decision sets given at spawn (SPEC-730 table 3) = om_ai::DecisionSet values
 enum {
 	ROSTER_SET_A = 0,   // bystander: 2, 6

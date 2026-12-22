@@ -21,6 +21,7 @@ void Bot_Killed(edict_t *, edict_t *, int) {}
 void Bot_SoundNoise(edict_t *, float, int) {}
 int Bot_DropSound(edict_t *, int) { return 0; }
 void Bot_Damaged(edict_t *, edict_t *) {}
+int Bot_ProtectCommonCall(const edict_t *) { return 0; }
 void Bot_FootstepNoise(edict_t *) {}
 void Bot_PlayerNoise(edict_t *, float) {}
 void Bot_Explosive(edict_t *, int, int) {}

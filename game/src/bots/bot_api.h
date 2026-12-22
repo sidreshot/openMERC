@@ -63,6 +63,48 @@ void Bot_WorldSpawn(void);
 /* think of the waypoint loader entity spawned with the bot system's level start: the waypoints are loaded inside an
  * entity think of frame 10.0, after that frame's bot manager ran (SPEC-AMEND-005 G5.2); frees the entity */
 void Bot_WaypointLoaderThink(edict_t *self);
+void Bot_WaypointStatus(int *count, int *paths, int *ready);
+void Bot_WaypointBases(int *blue_base, int *red_base);
+int Bot_WaypointHullClear(const vec3_t from, const vec3_t to, const vec3_t mins,
+                          const vec3_t maxs, edict_t *ignore, float step_height);
+int Bot_WaypointTeamSpawn(int team, int ordinal);
+int Bot_WaypointIsSpawn(int node);
+int Bot_WaypointNodeOrigin(int node, vec3_t out);
+int Bot_WaypointSurvivalNodeOrigin(int node, const vec3_t mins, const vec3_t maxs,
+                                   edict_t *ignore, vec3_t out);
+int Bot_WaypointNextRouteNode(int current, int dest, vec3_t out, int *next);
+int Bot_WaypointNextRouteNodeHull(int current, int dest, const vec3_t from, const vec3_t mins,
+	                              const vec3_t maxs, edict_t *ignore, vec3_t out, int *next);
+int Bot_WaypointNextRouteNodeHullAvoid(int current, int dest, int avoid, const vec3_t from,
+	                                   const vec3_t mins, const vec3_t maxs, edict_t *ignore,
+	                                   vec3_t out, int *next);
+int Bot_WaypointNextRouteNodeHullAvoid2(int current, int dest, int avoid, int avoid2,
+                                   const vec3_t from, const vec3_t mins, const vec3_t maxs,
+                                   edict_t *ignore, vec3_t out, int *next);
+int Bot_WaypointNextRouteNodeHullAvoidList(int current, int dest, const int *avoid, int avoid_count,
+                                   const vec3_t from, const vec3_t mins, const vec3_t maxs,
+                                   edict_t *ignore, vec3_t out, int *next);
+/* Survival: compute a complete hull-validated node path from `from` to `dest`.
+ * Returns the node count written to `nodes` (max `max_nodes`), 0 when no such
+ * path exists.  Computed once per zombie at spawn; runtime follows it blindly.
+ * `avoid` lists nodes whose edges recently failed physically (closed gates);
+ * the BFS routes around them while they are temporarily blacklisted. */
+int Bot_WaypointSurvivalPath(const vec3_t from, int dest, const vec3_t mins,
+                             const vec3_t maxs, edict_t *ignore, int *nodes, int max_nodes,
+                             const int *avoid, int avoid_count);
+int Bot_WaypointNextTeamRoute(const vec3_t from, int team, vec3_t out, int *start, int *dest, int *next);
+/* Zombie Survive: the waypoint nearest the survivor base (routing target for
+ * wave bots; 0 when the graph has no base). */
+int Bot_WaypointSurvivalBaseNode(const vec3_t from);
+/* Zombie Survive: create one knife-only wave zombie as a bot client at
+ * `origin`/`yaw`.  Returns the client edict, NULL when no slot is free. */
+edict_t *Bot_SurvivalZombieSpawn(const vec3_t origin, float yaw);
+/* Give a just-spawned common a surveyed opening leg, not a target. */
+void Bot_SurvivalApproach(edict_t *ent, const vec3_t *points, int count);
+int Bot_WaypointSurvivalSpawn(const vec3_t from, const vec3_t mins, const vec3_t maxs,
+                              edict_t *ignore, vec3_t out, int *node);
+void Bot_WaypointDebugLine(const vec3_t from, const vec3_t to, unsigned rgba, int duration);
+
 void Bot_RunFrame(void);
 void Bot_LevelExit(void);
 int Bot_ClientCommand(edict_t *ent);
@@ -74,9 +116,11 @@ const char *Bot_Userinfo(const edict_t *ent);
 void Bot_SpawnSpot(edict_t *ent, edict_t *spot);
 void Bot_Killed(edict_t *victim, edict_t *attacker, int mod);
 void Bot_Damaged(edict_t *targ, edict_t *attacker);
+int Bot_ProtectCommonCall(const edict_t *ent);
 void Bot_SoundNoise(edict_t *ent, float volume, int lastarg);
 int Bot_DropSound(edict_t *ent, int lastarg);
 void Bot_FootstepNoise(edict_t *ent);
+void Bot_CommonInfectedNoise(edict_t *source, const vec3_t where, float radius, int kind);
 void Bot_PlayerNoise(edict_t *ent, float loudness);
 void Bot_Explosive(edict_t *ent, int kind, int add);
 void Bot_HeardChat(edict_t *speaker, const char *text);

@@ -6,6 +6,7 @@
 // Implements: SPEC-782
 
 #include "g_local.h"
+#include "modes/g_modes.h"
 #include "bots/bot_api.h" /* G5 */
 #include "ai/ai_hooks.h" /* G2 */
 #include "damage/damage_api.h" /* G3: thrown-knife marker and deflection */
@@ -82,12 +83,30 @@ static bool RealisticDamage() { return ((int)dmflags->value & 16) || deathmatch-
 
 static int AttackDamage(int a)
 {
+	/* out-of-range ids used to read past the table (the fire path's own
+	 * bound allowed 33 while the table has 31) */
+	if (a < 0 || a > 30) {
+		static int warned;
+		if (!warned) {
+			warned = 1;
+			gi.dprintf("attacks: id %d out of range\n", a);
+		}
+		a = 0;
+	}
 	if ((a == 7 || a == 8) && RealisticDamage())
 		return 110;
 	return attacks[a].dmg;
 }
 static int AttackFlags(int a)
 {
+	if (a < 0 || a > 30) {
+		static int warned;
+		if (!warned) {
+			warned = 1;
+			gi.dprintf("attacks: id %d out of range\n", a);
+		}
+		a = 0;
+	}
 	int f = attacks[a].flags;
 	if ((a == 4 || a == 7 || a == 8) && RealisticDamage())
 		f |= 0x2;
@@ -95,6 +114,14 @@ static int AttackFlags(int a)
 }
 static int AttackRange(int a)
 {
+	if (a < 0 || a > 30) {
+		static int warned;
+		if (!warned) {
+			warned = 1;
+			gi.dprintf("attacks: id %d out of range\n", a);
+		}
+		a = 0;
+	}
 	if ((a == 7 || a == 8) && DM())
 		return 4800;
 	return attacks[a].range;
@@ -293,14 +320,15 @@ void WhiteOut(const vec3_t point, float R, float cap, float fade)
 	}
 }
 
-static void Recoil(edict_t *ent, const vec3_t dir, float k)
+static void Recoil(edict_t *ent, const vec3_t dir, float k, float pitchScale = 1.f)
 {
 	gclient_t *c = ent->client;
 	if (!c)
 		return;
-	c->kick_pitch -= k;
-	if (c->kick_pitch < -20)
-		c->kick_pitch = -20;
+	// Handheld rockets: scale only the view angle, not the duration or physical push.
+	c->kick_pitch -= k * pitchScale;
+	if (c->kick_pitch < -20 * pitchScale)
+		c->kick_pitch = -20 * pitchScale;
 	float e = c->kick_endtime + k / 30;
 	if (e < level.time + k / 30)
 		e = level.time + k / 30;
@@ -523,6 +551,10 @@ static void ImpactTempEnt(int type, const trace_t &tr, const vec3_t dir, int pow
 // glass on tsr1 never breaks and leaves an invisible player clip.
 static void BulletGlassWaterPass(edict_t *ent, int a, const vec3_t start, const vec3_t dir, const vec3_t impact)
 {
+	if (a < 0 || a > 30) {
+		gi.dprintf("GlassWaterPass: attack id %d out of range\n", a);
+		return;
+	}
 	trace_t tw = gi.trace(start, NULL, NULL, impact, ent, 0x22);
 	if (tw.fraction >= 1.0f)
 		return;
@@ -565,8 +597,39 @@ static void BulletGlassWaterPass(edict_t *ent, int a, const vec3_t start, const 
 	G_AlertNoise(0.2f);
 }
 
+/* The queue has no health. Use the normal posed wound path, not T_Damage:
+ * the latter can alert AI, push the body and dispatch Die a second time. */
+static bool WoundCommonCorpse(edict_t *body, edict_t *shooter, const vec3_t start, const vec3_t dir,
+                              float range, int damage, int flags, int mod)
+{
+	G3Hit hit = {};
+	VectorCopy(dir, hit.dir);
+	if (g_attack_nodamage || damage <= 0 || !VectorNormalize(hit.dir))
+		return false;
+	if (!Dmg_ShotFill(body, start, hit.dir, range) || dmg_shot.rec[0].distance > range) {
+		Dmg_ShotClear();
+		return false;
+	}
+	hit.targ = body;
+	hit.inflictor = hit.attacker = shooter;
+	VectorCopy(start, hit.origin);
+	VectorMA(start, dmg_shot.rec[0].distance, hit.dir, hit.point);
+	hit.damage = damage;
+	hit.dflags = flags | DMGF_PROJECTILE;
+	hit.mod = mod;
+	body->g3body->Damage(hit);
+	Dmg_ShotClear();
+	G3_ResetHint();
+	return true;
+}
+
 static void FireBullet(edict_t *ent, int a, const vec3_t start_in, const vec3_t dir, float rangefactor = 3)
 {
+	/* ids past the table used to read out of bounds (crash in combat) */
+	if (a < 0 || a > 30) {
+		gi.dprintf("FireBullet: attack id %d out of range\n", a);
+		a = 1;
+	}
 	vec3_t start, end;
 	g_locatedEnt = -1;
 	VectorCopy(start_in, start);
@@ -614,7 +677,12 @@ static void FireBullet(edict_t *ent, int a, const vec3_t start_in, const vec3_t 
 
 	int hp0 = (tr.ent && tr.ent != world) ? tr.ent->health : 0;
 	int meshflag = 0;
-	if (tr.ent && tr.ent != world && tr.ent->takedamage && !g_attack_nodamage &&
+	if (G_CommonCorpseHits(tr.ent)) {
+		if (WoundCommonCorpse(tr.ent, ent, start, dir, len, dmg, flags, attacks[a].mod)) {
+			g_locatedEnt = G_EdictNum(tr.ent);
+			meshflag = 1;
+		}
+	} else if (tr.ent && tr.ent != world && tr.ent->takedamage && !g_attack_nodamage &&
 	    CharacterShotHurts(ent, tr.ent, start, tr.endpos)) {
 		/* A projectile flag forces the mesh-hit list. Keep it when that list is real, at any
 		   range: the zone is the part under the crosshair, including a limb on a body on
@@ -721,7 +789,8 @@ static void FireShotgun(edict_t *ent, const vec3_t start_in, const vec3_t dir)
 		for (int j = 0; j < 3; j++)
 			d[j] = dir[j] + right[j] * gix.flrand(-0.1f, 0.1f) + up[j] * gix.flrand(-0.05f, 0.05f);
 		VectorNormalize(d);
-		VectorMA(start, (float)gix.irand(256, 512), d, end);
+		float range = (float)gix.irand(256, 512);
+		VectorMA(start, range, d, end);
 		tr = gi.trace(start, NULL, NULL, end, ent, SHOT_MASK);
 		if (!tr.ent || tr.fraction == 1.0f)
 			continue;
@@ -739,7 +808,14 @@ static void FireShotgun(edict_t *ent, const vec3_t start_in, const vec3_t dir)
 				hits[nh] = tr.ent;
 				counts[nh++] = 0;
 			}
-			counts[k]++;
+			/* One wound per body per blast, including a possible centre hit.
+			 * A pellet touching only the broad box does not count. */
+			if (G_CommonCorpseHits(tr.ent)) {
+				if (!counts[k] && (g_locatedEnt == G_EdictNum(tr.ent) ||
+				    WoundCommonCorpse(tr.ent, ent, start, d, range, 14, attacks[11].flags, MOD_SHOTGUN)))
+					counts[k] = 1;
+			} else
+				counts[k]++;
 		} else if (tr.ent->takedamage)
 			T_Damage(tr.ent, ent, ent, d, tr.endpos, start, 12, 100, attacks[11].flags, MOD_SHOTGUN);
 		{
@@ -752,6 +828,8 @@ static void FireShotgun(edict_t *ent, const vec3_t start_in, const vec3_t dir)
 		}
 	}
 	for (int k = 0; k < nh; k++) {
+		if (G_CommonCorpseHits(hits[k]))
+			continue;
 		CorpseFreshSpread(hits[k]);
 		if (ent->client) {
 			T_Damage(hits[k], ent, ent, dir, hits[k]->s.origin, start, 14 * counts[k], 100, attacks[11].flags,
@@ -784,6 +862,9 @@ static void FireShotgun(edict_t *ent, const vec3_t start_in, const vec3_t dir)
 // SPEC-782 5
 static void KnifeSlash(edict_t *ent, const vec3_t start, const vec3_t dir, int damage)
 {
+	/* a wave zombie's slash is visible: one-hand or two-hand by its gait */
+	if (ent->client && (ent->spawnflags & SF_SURVIVAL_ZOMBIE))
+		PModel_CommonInfectedAttack(ent, (rand() & 1) != 0);
 	vec3_t end, back;
 	VectorMA(start, 48, dir, end);
 	VectorMA(start, -16, dir, back);
@@ -1243,10 +1324,18 @@ static void MeleeStrike(edict_t *ent, const vec3_t start, const vec3_t dir)
 	vec3_t a, b;
 	VectorMA(start, -16, dir, a);
 	VectorMA(start, 48, dir, b);
-	trace_t tr = gi.trace(a, NULL, NULL, b, ent, 0x60000b9);
-	if (tr.fraction == 1.0f || !tr.ent)
+	if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && g_attack_target && g_attack_target->inuse &&
+	    g_attack_target->takedamage) {
+		/* The target is already selected by SurvivalPlan. DMGF_TRACED would make G3
+		 * expect a populated shot-hit list and silently discard this direct melee hit. */
+		/* The pursuer is already inside melee range.  Do not launch the player into
+		 * nearby map geometry; this used to produce Bad InitialSnapPosition after
+		 * repeated survival hits. */
+		T_Damage(g_attack_target, ent, ent, dir, g_attack_target->s.origin, start, 30, 0, 0, MOD_DOGBITE);
 		return;
-	if (tr.ent->takedamage)
+	}
+	trace_t tr = gi.trace(a, NULL, NULL, b, ent, 0x60000b9);
+	if (tr.fraction != 1.0f && tr.ent && tr.ent->takedamage)
 		T_Damage(tr.ent, ent, ent, dir, tr.endpos, start, 30, 100, 0x100, MOD_DOGBITE);
 }
 
@@ -1339,7 +1428,8 @@ static void DekkerGun(edict_t *ent, const vec3_t start, const vec3_t dir)
 	gi.sound(ent, CHAN_WEAPON, gi.soundindex("Enemy/Dekker/Fire.wav"), 1, ATTN_NONE, 0);
 }
 
-static void RunAttack(edict_t *ent, int a, const vec3_t start_in, const vec3_t dir_in, float throwspeed)
+static void RunAttack(edict_t *ent, int a, const vec3_t start_in, const vec3_t dir_in, float throwspeed,
+                      float pitchScale = 1.f)
 {
 	gclient_t *c = ent->client;
 	vec3_t start, dir, up;
@@ -1465,7 +1555,7 @@ static void RunAttack(edict_t *ent, int a, const vec3_t start_in, const vec3_t d
 		VectorCopy(tr.endpos, st);
 		SpawnRocket(ent, st, dir, c ? 800 : 550, c ? "weapons/world/rockettrail_p" : "weapons/world/rockettrail2", 1.0f,
 		            0);
-		Recoil(ent, dir, 12);
+		Recoil(ent, dir, 12, pitchScale);
 		break;
 	}
 	case 15: {
@@ -1476,7 +1566,7 @@ static void RunAttack(edict_t *ent, int a, const vec3_t start_in, const vec3_t d
 		edict_t *r = SpawnRocket(ent, start, d, 700, "weapons/world/rockettrail_alt1", 1.0f, 0);
 		r->timestamp = level.time;
 		r->think = splitrocket_think;
-		Recoil(ent, dir, 6);
+		Recoil(ent, dir, 6, pitchScale);
 		break;
 	}
 	case 16:
@@ -1603,6 +1693,19 @@ static void G_FireAttackG3(edict_t *shooter, int attack, const vec3_t start, con
 	g_attack_target = target;
 	RunAttack(shooter, attack, start, dir, 0);
 	g_attack_target = NULL;
+}
+
+void Weapon_CommonInfectedAttack(edict_t *ent, edict_t *target)
+{
+	if (!ent || !target || !ent->client || !target->inuse || !target->takedamage)
+		return;
+	vec3_t start, dir;
+	VectorCopy(ent->s.origin, start);
+	start[2] += ent->viewheight;
+	VectorSubtract(target->s.origin, start, dir);
+	if (VectorNormalize(dir) < 0.01f)
+		return;
+	G_FireAttackG3(ent, 20, start, dir, target);
 }
 
 static void G_FireAttackFx(edict_t *owner, int attack, const vec3_t start, const vec3_t dir, float extra, bool nodamage)
@@ -1778,7 +1881,7 @@ void WeaponFire(edict_t *ent, PlayerInventory *inv, int alt)
 		}
 	}
 
-	RunAttack(ent, a, start, dir, 0);
+	RunAttack(ent, a, start, dir, 0, weapon == WP_ROCKET && GM_Progression() ? inv->WeaponKickScale() : 1.f);
 }
 
 //======================================================================
@@ -1921,6 +2024,17 @@ int WeaponUseC4(edict_t *ent, ItemSlot *slot)
 {
 	/* LM is a separate item. The same use callback throws it; a real C4 stays a C4. */
 	if (slot && slot->type == IT_LM) {
+		if (GM_Progression()) {
+			int active = 0;
+			for (int i = game.maxclients + 1; i < globals.num_edicts; ++i) {
+				edict_t *mine = &g_edicts[i];
+				if (mine->inuse && mine->classname && !strcmp(mine->classname, "tripmine") &&
+				    ++active >= 32) {
+					gi.centerprintf(ent, "LM: TEAM LIMIT 32 ACTIVE MINES");
+					return 0;
+				}
+			}
+		}
 		PModel_ThrowUsed(ent);
 		if (TripMine_Throw(ent)) {
 			G_Sound(ent, CHAN_VOICE, "Weapons/gren/throw.wav", 0.6f, ATTN_NORM);
@@ -2014,6 +2128,46 @@ int WeaponUseClaymore(edict_t *ent, ItemSlot *slot)
 	c->nextthink = level.time + 3;
 	c->flags |= FL_THROWNEQUIP;
 	gi.linkentity(c);
+	return 1;
+}
+
+/* Zombie Survive sentry (TF2-style equipment): place the auto-gun on the
+ * floor in front of the player, facing the way they look. */
+int WeaponUseTurret(edict_t *ent, ItemSlot *slot)
+{
+	(void)slot;
+	if (SentryToggle(ent))
+		return 0; /* keep the item until the placement is confirmed */
+	gi.dprintf("Zombie Survive: UseTurret called by %s\n",
+	           ent && ent->client ? ent->client->pers.netname : "?");
+	PModel_ThrowUsed(ent); /* place animation */
+	vec3_t ang = {0, ent->s.angles[YAW], 0}, fwd, at, down;
+	AngleVectors(ang, fwd, NULL, NULL);
+	VectorMA(ent->s.origin, 72, fwd, at);
+	at[2] += 40;
+	VectorCopy(at, down);
+	down[2] -= 512; /* a ledge below is a fine sentry spot */
+	vec3_t tmins = {-14, -14, 0}, tmaxs = {14, 14, 30};
+	trace_t tr = gi.trace(at, tmins, tmaxs, down, ent, MASK_SOLID);
+	if (tr.fraction >= 1.0f || tr.startsolid) {
+		gi.dprintf("Zombie Survive: sentry deploy refused (frac %.2f startsolid %d at %.0f %.0f %.0f)\n",
+		           tr.fraction, (int)tr.startsolid, at[0], at[1], at[2]);
+		return 0; /* no floor there: keep the item */
+	}
+	edict_t *t = G_Spawn();
+	t->classname = (char *)"misc_generic_gun_auto";
+	t->owner = ent; /* its kills pay the deployer */
+	VectorCopy(tr.endpos, t->s.origin);
+	VectorCopy(ang, t->s.angles);
+	extern void ED_CallSpawn(edict_t *);
+	ED_CallSpawn(t);
+	if (!t->inuse) {
+		gi.centerprintf(ent, "NO ROOM FOR THE SENTRY");
+		return 0;
+	}
+	gi.centerprintf(ent, "SENTRY DEPLOYED");
+	gi.dprintf("Zombie Survive: %s deployed a sentry (ent %d)\n",
+	           ent->client ? ent->client->pers.netname : "?", G_EdictNum(t));
 	return 1;
 }
 
@@ -2765,7 +2919,7 @@ static bool MineHits(edict_t *self, edict_t *other)
 
 /* The beam segment against the body's box. A trace that names the player while its
    end sits on the wall does not count: the box has to actually cross the segment. */
-static bool MineRayBox(const vec3_t start, const vec3_t end, edict_t *e)
+bool G_SegmentHitsBox(const vec3_t start, const vec3_t end, const edict_t *e)
 {
 	float t0 = 0.0f, t1 = 1.0f;
 	for (int i = 0; i < 3; i++) {
@@ -2802,7 +2956,7 @@ static edict_t *MineBeamBody(edict_t *self, const vec3_t lens, const vec3_t tip)
 		edict_t *e = &g_edicts[i];
 		if (!e->inuse || !MineHits(self, e))
 			continue;
-		if (MineRayBox(lens, tip, e))
+		if (G_SegmentHitsBox(lens, tip, e))
 			return e;
 	}
 	return NULL;

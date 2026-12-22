@@ -291,7 +291,7 @@ public:
 
 	// playback (common part "Playback")
 	bool HasAnim(const G3Anim *a);
-	bool SetAnim(const G3Anim *a, bool force);           // set (no restart) / force (restart)
+	bool SetAnim(const G3Anim *a, bool force, float extraOffset = 0); // optional entry offset in seconds
 	bool AnimDone(void);
 	void Pause(int kind, float time);
 	void Resume(void);

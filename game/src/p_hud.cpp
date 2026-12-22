@@ -333,6 +333,16 @@ void G_SetStats(edict_t *ent)
 	int grenades = inv ? inv->ItemCount(IT_GRENADE) : 0;
 	st[STAT_OM_GRENADES] = (short)((grenades < 0 ? 0 : grenades > 127 ? 127 : grenades) | WeaponSwap_Stat(ent));
 	st[STAT_DAMAGEDIR] = (short)c->damage_dir;
+	if (GM_Mode() == GM_SURVIVAL) {
+		int money = GM_SurvivalMoneyStat(ent);
+		st[STAT_OM_MONEY] = (short)(money > 65535 ? 65535 : money);
+		// Tools have no magazine. A tagged capacity is private to the holder;
+		// the normal clip size above returns immediately on switching back.
+		if (inv && GM_Progression() && !level.intermissiontime) {
+			int tool = GM_FighterToolStat(ent);
+			if (tool) st[STAT_CLIPSIZE] = (short)tool;
+		}
+	}
 }
 
 void G_CheckChaseStats(edict_t *ent)

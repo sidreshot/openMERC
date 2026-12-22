@@ -6,6 +6,11 @@
  * Owner: package G2.
  */
 #include "ai_local.h"
+#include "ai_decisions.h"
+#include "../modes/g_modes.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 #include "../../../engine/src/common/header/om_corpse.h"
 
 using namespace om_ai;
@@ -50,6 +55,70 @@ void OmAI::SetBBoxPreset(int i, const vec3_t mins, const vec3_t maxs)
 		return;
 	VectorCopy(mins, bbox_mins[i]);
 	VectorCopy(maxs, bbox_maxs[i]);
+}
+
+static int RagSweep(void *pass,const float *a,const float *b,float r,float *p,float *normal)
+{
+	vec3_t lo={-r,-r,-r},hi={r,r,r};
+	edict_t *body=static_cast<edict_t *>(pass);
+	trace_t t=gi.trace(a,lo,hi,b,body,MASK_SOLID);
+	if (t.startsolid || t.allsolid) {
+		// A heel can start on the floor, and a wrist can start in a jamb.
+		t=gi.trace(body->s.origin,lo,hi,b,body,MASK_SOLID);
+		if (t.startsolid || t.allsolid) {
+			VectorCopy(a,p); VectorClear(normal); return 1;
+		}
+	}
+	if (t.fraction>=1) return 0;
+	VectorCopy(t.endpos,p); VectorCopy(t.plane.normal,normal);
+	return 1;
+}
+
+static int RagUpdate(edict_t *body,int mode,const float *velocity,const float *point,const float *kick,float *chest=NULL)
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+	using Step=int (*)(void *,void *,decltype(&RagSweep),int,int,float,const ghoul::Matrix4 *,const float *,const float *,const float *,float *,float *,float *);
+	static Step step=reinterpret_cast<Step>(dlsym(RTLD_DEFAULT,"OMGhoul_Ragdoll"));
+	if (!step || !body->ghoulInst) return 0;
+	ghoul::Matrix4 root={};
+	AngleVectors(body->s.angles,root.m[0],root.m[1],root.m[2]);
+	VectorNegate(root.m[1],root.m[1]);
+	VectorCopy(body->s.origin,root.m[3]);
+	root.m[3][3]=1;
+	int debug=gix.cvar_value("om_ragdoll_debug") ? G_EdictNum(body) : 0;
+	return step(body->ghoulInst,body,RagSweep,mode,debug,level.time,&root,velocity,point,kick,body->mins,body->maxs,chest);
+#else
+	return 0;
+#endif
+}
+
+bool G_CampaignRag(edict_t *ent)
+{
+	return ent->movetype==MOVETYPE_NONE && ent->ghoulInst && RagUpdate(ent,-2,NULL,NULL,NULL);
+}
+
+static bool G_CampaignCapture(edict_t *ent)
+{
+	return GM_Mode()==GM_SP && game.maxclients==1 && RagUpdate(ent,3,NULL,NULL,NULL);
+}
+
+static bool G_CampaignFall(edict_t *ent, const float *velocity, const float *point, edict_t *attacker, int damage)
+{
+	vec3_t kick={0,0,0};
+	if (!point) point=ent->s.origin;
+	if (attacker && attacker!=ent && attacker->client) {
+		VectorSubtract(point,attacker->s.origin,kick);
+		kick[2]-=attacker->viewheight;
+		VectorNormalize(kick);
+		VectorScale(kick,damage>35 ? 120.f : 80.f,kick);
+	}
+	int mode = velocity ? (gix.cvar_value("om_ragdoll_arms") ? 7 : 6) : -1;
+	return RagUpdate(ent,mode,velocity,point,kick)!=0;
+}
+
+int G_CampaignStep(edict_t *ent, float *chest)
+{
+	return RagUpdate(ent,0,NULL,NULL,NULL,chest);
 }
 
 float OM_CorpseBolt(edict_t *ent)
@@ -122,16 +191,18 @@ int OmAI::ChangeBBox(edict_t *ent, int i, bool allow_fallback)
 		/* same preset: only the floor offset is smoothed */
 		VectorCopy(ent->mins, mins);
 		VectorCopy(ent->maxs, maxs);
-		if (floor_height < mins[2] - 15)
-			floor_height = mins[2] - 15;
-		if (floor_height > mins[2] + 15)
-			floor_height = mins[2] + 15;
+		if (!(ent->spawnflags & SF_SURVIVAL_ZOMBIE) || ent->health <= 0) {
+			if (floor_height < mins[2] - 15)
+				floor_height = mins[2] - 15;
+			if (floor_height > mins[2] + 15)
+				floor_height = mins[2] + 15;
+		}
 		bool airborne = !ent->groundentity && ent->solid != SOLID_CORPSE;
 		if (airborne || fabsf(mins[2] - floor_height) <= 1.0f)
 			return 1;
 		/* a corpse is seated from its posed bolts. Dragging the origin down to the
 		   ground bolt puts the legs through the floor. The flat-box clamp below still runs. */
-		if (ent->health > 0) {
+		if (ent->health > 0 && !(ent->spawnflags & SF_SURVIVAL_ZOMBIE)) {
 			float delta = floor_height - mins[2];
 			if (CvarValue(cv.ai_trace) >= 2)
 				Dbg("ai %d floor: bottom %.1f stored %.1f ground offset %.1f -> origin z %+.1f\n", G_EdictNum(ent),
@@ -613,7 +684,7 @@ void OmAI::Think(edict_t *ent)
 					continue;
 				s->player.ent = sc;
 				VectorCopy(sc->s.origin, s->player.pos);
-				s->player.time = now;
+				s->player.time = now + 0.01f;
 				s->player.kind = PK_SEEN;
 				break;
 			}
@@ -630,13 +701,86 @@ void OmAI::Think(edict_t *ent)
 		}
 		sense_stamp = (int)(now + 1);
 	}
+	edict_t *survival_player = SightClient();
+	if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+	    (!survival_player || !survival_player->inuse || !survival_player->client || survival_player->health <= 0)) {
+		float best = 9999999.0f;
+		survival_player = nullptr;
+		for (int i = 1; i <= game.maxclients; i++) {
+			edict_t *candidate = &g_edicts[i];
+			if (!candidate->inuse || !candidate->client || candidate->health <= 0 ||
+			    candidate->client->pers.spectator)
+				continue;
+			float distance = Dist2(ent->s.origin, candidate->s.origin);
+			if (distance < best) {
+				best = distance;
+				survival_player = candidate;
+			}
+		}
+	}
+	if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && survival_player && survival_player->inuse &&
+	    survival_player->health > 0) {
+		/* Survival zombies are deliberately authored as always-hostile. Feed the player into the same
+		   perception record used by ordinary sight, so CombatDecision can select it without replacing the
+		   roster decision system. */
+		for (Sense *s : senses) {
+			if (s->ClassCode() != 2 && s->ClassCode() != 3)
+				continue;
+			s->player.ent = survival_player;
+			VectorCopy(survival_player->s.origin, s->player.pos);
+			s->player.time = now + 0.01f;
+			s->player.kind = PK_SEEN;
+			break;
+		}
+	}
 	Summarise(ent, this);
+	if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && survival_player) {
+		/* The preview zombie is not allowed to fall back to an idle human
+		 * decision.  Replan the same melee pursuer every think until it has a
+		 * real move or attack action. */
+		target = survival_player;
+		if (current && current->Kind() != AK_MOVE && current->Kind() != AK_ATTACK) {
+			current->Interrupted(ent, this);
+			DestroyAction(current);
+			current = nullptr;
+			queue.clear();
+		}
+		if (!current)
+			for (Decision *d : decisions)
+				if (d->Kind() == DK_COMBAT) {
+					static_cast<om_ai::CombatDecision *>(d)->SurvivalPlan(ent, this, survival_player);
+					NextAction(ent);
+					break;
+				}
+	}
 	/* 9. plan */
 	if (!current) {
 		if (!queue.empty())
 			NextAction(ent);
 		else
 			Decide(ent, this);
+	}
+	if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && current && current->Kind() != AK_MOVE &&
+	    current->Kind() != AK_ATTACK) {
+		current->Interrupted(ent, this);
+		DestroyAction(current);
+		current = nullptr;
+		queue.clear();
+		for (Decision *d : decisions)
+			if (d->Kind() == DK_COMBAT) {
+				if (!target)
+					target = SightClient();
+				if (target && (ent->spawnflags & SF_SURVIVAL_ZOMBIE) && HDist(ent->s.origin, target->s.origin) > 80.0f) {
+					static_cast<om_ai::CombatDecision *>(d)->SurvivalPlan(ent, this, target);
+					if (HDist(ent->s.origin, target->s.origin) <= 80.0f)
+						gi.dprintf("Zombie Survive: melee range reached by %d\n", G_EdictNum(ent));
+				} else if (target && (ent->spawnflags & SF_SURVIVAL_ZOMBIE)) {
+					static_cast<om_ai::CombatDecision *>(d)->SurvivalPlan(ent, this, target);
+				} else
+					d->Plan(ent, this);
+				NextAction(ent);
+				break;
+			}
 	}
 	/* 10. act */
 	if (current && ent->inuse && ent->ai == this) {
@@ -653,7 +797,7 @@ void OmAI::Think(edict_t *ent)
 	 * on a prop got none from its landing (only the world and solid 4 count there) and nothing asked again, and
 	 * without ground the combat plan only stands (DEVIATIONS.md "Characters on props"). CheckGround leaves a rising
 	 * character alone */
-	if (!ent->groundentity || ent->groundentity->linkcount != ground_linkcount)
+	if ((!ent->groundentity || ent->groundentity->linkcount != ground_linkcount) && !G_CampaignRag(ent))
 		CheckGround(ent, this);
 	CategorizePosition(ent);
 	WorldEffects(ent);
@@ -661,10 +805,14 @@ void OmAI::Think(edict_t *ent)
 	if (!ent->inuse || ent->ai != this)
 		return;
 	/* 12. silent removal */
-	if ((low_priority && (ent->flags & FL_SPAWNER_MADE)) || view_mode == 3)
+	bool survival_dead = (ent->spawnflags & SF_SURVIVAL_ZOMBIE) && ent->health <= 0;
+	if (!survival_dead && ((low_priority && (ent->flags & FL_SPAWNER_MADE)) || view_mode == 3))
 		SilentRemove(ent, this);
 	/* 13. corpse removal */
-	if (ent->health <= 0 && PartsReadyToRemove(ent)) {
+	bool hold_survival_corpse = survival_dead && body &&
+	                             body->deathTime > 0.0f &&
+	                             Now() - body->deathTime < 20.0f;
+	if (ent->health <= 0 && !hold_survival_corpse && PartsReadyToRemove(ent)) {
 		FreeCharacter(ent);
 		return;
 	}
@@ -1080,6 +1228,15 @@ void OmAI::Pain(edict_t *attacker, const vec3_t point, int knockback, int damage
 	if (attacker && attacker->client && buddy && gix.SP_Print)
 		gix.SP_Print(attacker, 0x601);
 	const G3Anim *rec = body->ChoosePain(attacker, point, knockback, damage);
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+		char voice[64];
+		Com_sprintf(voice, sizeof voice, "enemy/ra1/ger1/Wake%d.wav",
+		            (G_EdictNum(ent) + survival_voice_variant++) % 5 + 1);
+		G3_Sound(ent, CHAN_VOICE, voice, 0.75f, ATTN_NORM);
+		if (CvarValue(cv.ai_trace))
+			Dbg("ai %d survival pain sound %s choice %s\n", G_EdictNum(ent), voice,
+			    rec ? rec->name : "none");
+	}
 	if (!rec)
 		return;
 	static vec3_t zero = {0, 0, 0};
@@ -1148,6 +1305,11 @@ void OmAI::Die(edict_t *inflictor, edict_t *attacker, int damage, const vec3_t p
 		}
 	}
 	/* 6. corpse */
+	if (was_dead && G_CampaignRag(ent)) {
+		if (attacker && attacker->client && point && body && !body->gibbed)
+			G_CampaignFall(ent, nullptr, point, attacker, damage);
+		return;
+	}
 	ent->solid = SOLID_CORPSE;
 	/* A train is a bounding box, so its leaf is CONTENTS_MONSTER. Without that
 	   bit the ground test walks through the car and the body falls off when it moves. */
@@ -1173,6 +1335,27 @@ void OmAI::Die(edict_t *inflictor, edict_t *attacker, int damage, const vec3_t p
 		CasualtyRules(ent, this, attacker);
 	/* 8. components */
 	bool keep = (ent->spawnflags & SF_DIE_IN_PLACE) != 0;
+	// Capture before the action switches clips. Script deaths, specials and
+	// riders on moving ground still need their authored animation and motion.
+	TypeInfo info;
+	bool rag = !was_dead && !keep && gix.cvar_value("om_ragdoll_campaign") &&
+	           attacker && attacker->client && !Cinematic() && !IsHostage() && !FindScripted(this) &&
+	           body && !body->gibbed && !g3locks.deaths && !SameTeam(ent, attacker) &&
+	           !(ent->spawnflags & (SF_SURVIVAL_ZOMBIE | SF_HOSTAGE | SF_STATIONARY)) &&
+	           !(dflags & (DMGF_FIRE | DMGF_MICROWAVE | DMGF_MICROWAVE_RAY | DMGF_DROWN | DMGF_FALL)) &&
+	           (!ent->groundentity || ent->groundentity == g_edicts) &&
+	           GetTypeInfo(type_code, &info) && !info.innocent &&
+	           (info.family == FAMILY_MALE || info.family == FAMILY_FEMALE) &&
+	           ent->classname && Q_strncasecmp(ent->classname, "m_x_", 4) && !ClassnameIs(ent, "m_irq_msaddam") &&
+	           G_CampaignCapture(ent);
+	if (!rag && !was_dead && gix.cvar_value("om_ragdoll_debug") && gix.cvar_value("om_ragdoll_campaign"))
+		gi.dprintf("RD_SP_SKIP %d type %d flags %x ground %d script %d ally %d hostage %d gib %d cinematic %d\n",
+		           G_EdictNum(ent), int(type_code), unsigned(ent->spawnflags), ent->groundentity ? G_EdictNum(ent->groundentity) : -1,
+		           int(FindScripted(this) != nullptr), int(attacker && SameTeam(ent, attacker)), int(IsHostage()),
+		           int(body && body->gibbed), int(Cinematic()));
+	vec3_t momentum;
+	if (rag)
+		VectorCopy(ent->velocity, momentum);
 	for (Sense *s : senses)
 		delete s;
 	senses.clear();
@@ -1181,6 +1364,8 @@ void OmAI::Die(edict_t *inflictor, edict_t *attacker, int damage, const vec3_t p
 	ClearActions(keep);
 	/* 9. death animation */
 	const G3Anim *rec = body ? body->ChooseDeath(attacker, inflictor, damage, dflags, nullptr) : nullptr;
+	if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && CvarValue(cv.ai_trace))
+		Dbg("ai %d survival death choice %s\n", G_EdictNum(ent), rec ? rec->name : "none");
 	/* A model that cannot play the kneel death used to be told to play it anyway.
 	   SetAnim failed, the body stayed on std_istand, and the corpse pause then
 	   froze that stand. Leave the record empty so the death action keeps asking
@@ -1199,8 +1384,20 @@ void OmAI::Die(edict_t *inflictor, edict_t *attacker, int damage, const vec3_t p
 	ent->touch = nullptr;
 	ent->deadflag = DEAD_DEAD;
 	dead = 1;
-	gi.sound(ent, CHAN_VOICE, 0, 0.6f, 1, 0);
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE)
+		G3_Sound(ent, CHAN_VOICE, "impact/gore/fall1.wav", 0.8f, ATTN_NORM);
+	else
+		gi.sound(ent, CHAN_VOICE, 0, 0.6f, 1, 0);
 	VectorCopy(ent->s.angles, death_angles);
+	if (rag && rec && rec->cls == ANIMCLS_DEATH && G_CampaignFall(ent, momentum, point, attacker, damage)) {
+		// The solver owns motion, not MOVETYPE_STEP or death root motion.
+		awake = 1;
+		ent->movetype = MOVETYPE_NONE;
+		VectorClear(ent->velocity);
+		OnDropWeaponNote();
+		gi.linkentity(ent);
+		return;
+	}
 	/* Every airborne kill, on the train and everywhere else, lands before the death pose freezes. */
 	OM_SettleDeadBody(ent);
 	gi.linkentity(ent);

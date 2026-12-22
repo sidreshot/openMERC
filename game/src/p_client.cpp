@@ -35,6 +35,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "scriptglue/g_scriptglue.h" /* G6b */
 #include "roster/roster_api.h" /* G4: player corpse character */
 
+void GM_SurvivalClientBegin(edict_t *ent);
+
 int SP_Id(const char *package, const char *entry);
 void G_AddEvent(edict_t *ent, int ev, int parm);
 
@@ -45,6 +47,13 @@ static void PlayerInfoConfigstring(edict_t *ent, bool shortform)
 {
 	gclient_t *c = ent->client;
 	int slot = G_EdictNum(ent) - 1;
+	if (slot >= (int)maxclients->value)
+		return; /* private AI has no player configstring */
+	/* wave zombies are mobs: no scoreboard row, no overhead label */
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE) {
+		gi.configstring(OM_CS_PLAYER(slot), "");
+		return;
+	}
 	char buf[256];
 	const char *team = c->teamname[0] ? c->teamname : PlayerModelName(c);
 	if (shortform) {
@@ -220,7 +229,7 @@ static void SelectSpawnPoint(edict_t *ent, vec3_t origin, vec3_t angles)
 {
 	edict_t *spot = NULL;
 	if (deathmatch->value) {
-		if (deathmatch->value == 7)
+		if (deathmatch->value == 7 || GM_Mode() == GM_SURVIVAL)
 			spot = SelectTeamSpawnPoint(ent);
 		else
 			spot = SelectFarthestDeathmatchSpawnPoint();
@@ -262,7 +271,7 @@ void InitBodyQue(void)
 
 // thinks every 0.1 s and disappears once its death animation has finished (SPEC-780 10)
 void PModel_SeatDead(edict_t *ent);
-static void body_think(edict_t *self)
+static void BodyThink(edict_t *self, bool common)
 {
 	G3Body *b = Body_Of(self);
 	/* finished used to win before Think, so a death that ended on its first frame was
@@ -271,7 +280,8 @@ static void body_think(edict_t *self)
 	if (self->ghoulInst && level.time < self->delay) {
 		if (b)
 			b->Think();
-		PModel_SeatDead(self);
+		if (!common || !b)
+			PModel_SeatDead(self);
 		self->nextthink = level.time + 0.1f;
 		return;
 	}
@@ -283,13 +293,27 @@ static void body_think(edict_t *self)
 	gi.unlinkentity(self);
 }
 
-static void CopyToBodyQue(edict_t *ent)
+static void body_think(edict_t *self) { BodyThink(self, false); }
+static void common_body_think(edict_t *self) { BodyThink(self, true); }
+
+bool G_CommonCorpseHits(const edict_t *ent)
+{
+	/* The queue reuses slots for survivors too. The handoff replaces think
+	 * every time, unlike spawnflags or a damage bit left on the old slot. */
+	return ent && ent->inuse && ent->think == common_body_think && ent->solid == SOLID_CORPSE &&
+	       ent->g3body && ent->ghoulInst && gi.cvar("om_survival_common_corpse_hits", "0", 0)->value;
+}
+
+void CopyToBodyQue(edict_t *ent)
 {
 	edict_t *body = &g_edicts[game.maxclients + level.body_que + 1];
 	level.body_que = (level.body_que + 1) % BODY_QUEUE_SIZE;
 	gi.unlinkentity(ent);
 	gi.unlinkentity(body);
 	body->s = ent->s;
+	/* A wave clear can bypass PModel_Died. Never inherit a live gaze. */
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE)
+		body->s.skinnum &= 255;
 	body->s.number = G_EdictNum(body);
 	body->s.angles[PITCH] = 0;
 	body->s.event[0] = body->s.event[1] = body->s.event[2] = 0;
@@ -310,6 +334,7 @@ static void CopyToBodyQue(edict_t *ent)
 	// SPEC-722 corpses); the player gets a new model at respawn
 	GhoulRemove(body);
 	Body_Destroy(body);
+	bool common = false;
 	GGInst *oi = GG_ObjInstOfEntity(ent);
 	if (oi) {
 		Body_CopyToCorpse(ent, body);
@@ -319,11 +344,33 @@ static void CopyToBodyQue(edict_t *ent)
 		ent->ghoulInst = NULL;
 		ent->s.renderfx &= ~RF_GHOUL;
 		Roster_SetupPlayerCorpse(body, ent); /* G4: the type-14 corpse character (SPEC-732 8), after the hand-over */
+		/* the roster copies the former owner's render flags wholesale — by
+		 * then the owner had RF_GHOUL cleared, which wiped the flag off the
+		 * corpse and made every bodyque corpse invisible */
+		body->s.renderfx |= RF_GHOUL;
+		/* The roster copies the former owner's flags, which no longer
+		 * describe the model now owned by the corpse. */
+		if ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) && body->ghoulInst &&
+		    gix.cvar_value("om_survival_common_infected") && gi.cvar("om_survival_common_corpse", "0", 0)->value) {
+			body->s.renderfx |= RF_GHOUL;
+			/* Release the live pivot once. From here G3 fits the posed mesh
+			 * to the floor; replanting the heels would feed a second lift
+			 * into the next fit, even after the death pose froze. */
+			PModel_SeatDead(body);
+			common = true;
+		}
 	}
 	Body_Destroy(ent);
-	body->think = body_think; // the corpse's lifetime stays G18's (SPEC-780 10: gone when the death animation ends)
+	body->think = common ? common_body_think : body_think;
 	body->nextthink = level.time + 0.1f;
-	body->delay = level.time + 10; // at the latest
+	/* a wave zombie's corpse stays for the whole match: the horde leaves a
+	 * field of corpses behind it (doubling waves used to recycle the 8
+	 * slots within seconds) */
+	body->delay = level.time + ((ent->spawnflags & SF_SURVIVAL_ZOMBIE) ? 9999.0f : 10.0f); // at the latest
+	if (ent->spawnflags & SF_SURVIVAL_ZOMBIE)
+		gi.dprintf("Zombie Survive: corpse slot %d until %.0f (frame %d rfx %x inst %p org %.0f %.0f %.0f)\n",
+		           G_EdictNum(body), body->delay, body->s.frame, body->s.renderfx,
+		           (void *)body->ghoulInst, body->s.origin[0], body->s.origin[1], body->s.origin[2]);
 	gi.linkentity(body);
 }
 
@@ -335,6 +382,7 @@ static void Obituary(edict_t *self, edict_t *inflictor, edict_t *attacker)
 	GM_Obituary(self, inflictor, attacker); /* G9: SPEC-780 7 obituary, death-drop and scoring hooks */
 	GM_DeathDrop(self);
 	GM_Score(self, inflictor, attacker);
+	GM_SurvivalKillCredit(attacker, self); /* horde bounties (survival only) */
 	return;
 	if (!deathmatch->value)
 		return;
@@ -424,6 +472,8 @@ static void RemoveHelpers(gclient_t *c)
 
 void player_die(edict_t *self, edict_t *inflictor, edict_t *attacker, int damage, vec3_t point)
 {
+	SentryCancel(self);
+	if (GM_Progression()) GM_FighterLeave(self, false);
 	gclient_t *c = self->client;
 	VectorClear(self->avelocity);
 	self->takedamage = DAMAGE_YES;
@@ -794,7 +844,10 @@ void PutClientInServer(edict_t *ent)
 	if (!client->resp.spectator) {
 		ent->clipmask = MASK_PLAYERSOLID;
 		ent->svflags &= ~SVF_NOCLIENT;
-		KillBox(ent);
+		/* A private horde bot is placed at a checked team position by its
+		 * spawner. Never telefrag someone at the temporary DM spawn. */
+		if (G_EdictNum(ent) <= (int)maxclients->value)
+			KillBox(ent);
 		gi.linkentity(ent);
 		if (deathmatch->value) {
 			client->spawnprotect_time = level.time + 4;
@@ -804,6 +857,7 @@ void PutClientInServer(edict_t *ent)
 			FX_Effect(gi.effectindex("environ/prespawn"), ent->s.origin, MULTICAST_PVS);
 			gi.sound(ent, CHAN_BODY, gi.soundindex("dm/prespawn.wav"), 0.6f, ATTN_NORM, 0);
 		}
+		GM_SurvivalClientBegin(ent); /* G9: spawn test zombies after the player has a world position */
 	} else {
 		client->chase_target = NULL;
 		client->resp.spectator = true;
@@ -1069,6 +1123,8 @@ qboolean ClientConnect(edict_t *ent, char *userinfo)
 // same without the `disconnected` broadcast and the bot-slot release (bot removal, G5)
 static void ClientLeave(edict_t *ent)
 {
+	SentryCancel(ent, true);
+	if (GM_Progression()) GM_FighterLeave(ent, true);
 	GM_ClientDisconnect(ent); /* G9: SPEC-780 3 first game-mode hook */
 	RemoveHelpers(ent->client);
 	GhoulRemove(ent);
@@ -1079,7 +1135,8 @@ static void ClientLeave(edict_t *ent)
 	ent->inuse = false;
 	ent->classname = (char *)"disconnected";
 	ent->client->pers.connected = false;
-	gi.configstring(OM_CS_PLAYER(G_EdictNum(ent) - 1), "");
+	if (G_EdictNum(ent) <= (int)maxclients->value)
+		gi.configstring(OM_CS_PLAYER(G_EdictNum(ent) - 1), "");
 	GM_ClientDisconnected(ent); /* G9: SPEC-780 3 game-mode disconnect hook */
 }
 
@@ -1111,8 +1168,23 @@ static edict_t *pm_passent;
 
 static trace_t PM_trace(const float *start, const float *mins, const float *maxs, const float *end)
 {
-	if (pm_passent->health > 0)
-		return gi.trace(start, mins, maxs, end, pm_passent, MASK_PLAYERSOLID);
+	if (pm_passent->health > 0) {
+		trace_t tr = gi.trace(start, mins, maxs, end, pm_passent, MASK_PLAYERSOLID);
+		/* A horde is a set of bot clients, so PMove otherwise treats every
+		 * infected body as a permanent wall.  Ignore only other survival
+		 * infected clients; world brushes, doors and survivors remain solid. */
+		/* In the horde keep the first contact. Re-tracing with the blocker
+		 * excluded instead of the mover can hit the mover's own hull. */
+		if (game.maxclients <= MAX_NET_CLIENTS && (pm_passent->spawnflags & SF_SURVIVAL_ZOMBIE)) {
+			const float *probe_start = start;
+			for (int pass = 0; pass < 8 && tr.ent &&
+			                 (tr.ent->spawnflags & SF_SURVIVAL_ZOMBIE); pass++) {
+				probe_start = tr.endpos;
+				tr = gi.trace(probe_start, mins, maxs, end, tr.ent, MASK_PLAYERSOLID);
+			}
+		}
+		return tr;
+	}
 	return gi.trace(start, mins, maxs, end, pm_passent, 0x00010003);
 }
 
@@ -1348,6 +1420,8 @@ void ClientThink(edict_t *ent, usercmd_t *ucmd)
 		}
 	}
 
+	if (GM_Progression()) GM_FighterInput(ent, ucmd);
+	SentryInput(ent, ucmd);
 	client->oldbuttons = client->buttons;
 	client->buttons = ucmd->buttons;
 	client->latched_buttons |= client->buttons & ~client->oldbuttons;
@@ -1366,9 +1440,10 @@ void ClientThink(edict_t *ent, usercmd_t *ucmd)
 
 	if (!client->resp.spectator && ent->health > 0) {
 		TargetIdentification(ent);
-		if ((client->buttons & BUTTON_USE) && !(client->oldbuttons & BUTTON_USE))
-			G_UseKey(ent);
-		else
+		if ((client->buttons & BUTTON_USE) && !(client->oldbuttons & BUTTON_USE)) {
+			if (!GM_SurvivalUseKey(ent)) /* survival shop/turret first */
+				G_UseKey(ent);
+		} else
 			G_AutoUse(ent);
 	}
 	WeaponSwap_ClientThink(ent); /* openMERC: hold use to swap the weapon in hand for one on the ground */
@@ -1433,7 +1508,12 @@ void ClientBeginServerFrame(edict_t *ent)
 	if (ent->deadflag) {
 		if (level.time > client->respawn_time) {
 			int buttonMask = deathmatch->value ? BUTTON_ATTACK : -1;
-			if ((client->latched_buttons & buttonMask) || (deathmatch->value && ((int)dmflags->value & 0x200))) {
+			/* a wave zombie never respawns: the corpse is the point.  The
+			 * attack latch (he died swinging) or dmflags 0x200 used to respawn
+			 * him in a second — the body vanished and a "new" zombie appeared
+			 * on a random match spawn, sometimes the survivors' base. */
+			if (!(ent->spawnflags & SF_SURVIVAL_ZOMBIE) &&
+			    ((client->latched_buttons & buttonMask) || (deathmatch->value && ((int)dmflags->value & 0x200)))) {
 				respawn(ent);
 				client->latched_buttons = 0;
 				// the only place the attack is disarmed: a dead human's deathmatch respawn; an attack held through

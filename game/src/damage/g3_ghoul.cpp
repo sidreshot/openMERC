@@ -5,6 +5,7 @@
 // unmanaged instances (and the unit tests) use the engine instance directly.
 // Implements: SPEC-011 (as a client), SPEC-791 §1, §5, §7 (subset), SPEC-722 (bolt-ons and skins)
 #include "g3_local.h"
+#include "../bots/bot_api.h"
 #include "../ghoulglue/gg_ghoul.h"
 #include "../scriptglue/g_scriptglue.h"
 #include "../../../engine/src/common/header/om_corpse.h"
@@ -111,6 +112,9 @@ int G3_EffectIndex(const char *name) { return gix.effectindex ? gix.effectindex(
 
 void G3_Sound(edict_t *ent, int chan, const char *name, float vol, float attn)
 {
+	/* Both queued body reactions and player hit sounds use the caller's channel. */
+	if (chan == CHAN_VOICE && ent && ent->client && Bot_ProtectCommonCall(ent))
+		return;
 	int idx = G3_SoundIndex(name);
 	if (idx && gix.sound)
 		gix.sound(ent, chan, idx, vol, attn, 0, 0);

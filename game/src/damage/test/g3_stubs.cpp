@@ -20,6 +20,7 @@ game_export_t globals;
 edict_t *g_edicts;
 edict_t *world;
 int meansOfDeath;
+bool G_CampaignRag(edict_t *) { return false; } // no server Ghoul simulation in G3 unit tests
 
 // G18's import wrapper and G7's hooks used by effects/fx_emit.cpp (compiled into the tests: G3's temp entities go
 // through it)
@@ -475,6 +476,7 @@ GGBolt *GG_NextBolt(GGBolt *) { return nullptr; }
 // G5 / G9 notifications
 int test_gmMode = -1;
 void Bot_Damaged(edict_t *, edict_t *) {}
+int Bot_ProtectCommonCall(const edict_t *) { return 0; }
 void GM_ClientDamaged(edict_t *, edict_t *) {}
 int GM_Mode(void) { return test_gmMode; }
 int GM_DMFlags(void) { return 0; }

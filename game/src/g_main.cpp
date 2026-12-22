@@ -404,6 +404,14 @@ static void InitGame(void)
 	globals.max_edicts = game.maxentities;
 
 	game.maxclients = (int)maxclients->value;
+	/* Private AI slots are allocated before the body queue and map entities.
+	 * Do not increase maxclients, CS_MAXCLIENTS or the engine's client table. */
+	cvar_t *horde = gi.cvar("om_survival_horde", "0", CVAR_LATCH);
+	if (horde->value && deathmatch->value && gix.cvar_value("om_survival") &&
+	    game.maxentities > MAX_CLIENTS + BODY_QUEUE_SIZE) {
+		game.maxclients = MAX_CLIENTS;
+		gi.dprintf("Survival horde: network %d game slots %d\n", (int)maxclients->value, game.maxclients);
+	}
 	game.clients = (gclient_t *)gi.TagMalloc(game.maxclients * sizeof(game.clients[0]), TAG_GAME);
 	globals.num_edicts = game.maxclients + 1;
 
@@ -522,7 +530,7 @@ extern "C" OM_EXPORT game_export_t *GetGameAPI(game_import_t *import)
 
 static void ClientEndServerFrames(void)
 {
-	for (int i = 0; i < maxclients->value; i++) {
+	for (int i = 0; i < game.maxclients; i++) {
 		edict_t *ent = g_edicts + 1 + i;
 		if (!ent->inuse || !ent->client)
 			continue;
@@ -640,7 +648,7 @@ static void RankPlayers(void)
 {
 	int n = 0;
 	gclient_t *order[MAX_CLIENTS];
-	for (int i = 0; i < game.maxclients && i < MAX_CLIENTS; i++) {
+	for (int i = 0; i < (int)maxclients->value && i < MAX_NET_CLIENTS; i++) {
 		if (!g_edicts[i + 1].inuse || !game.clients[i].pers.connected || game.clients[i].resp.spectator)
 			continue;
 		order[n++] = &game.clients[i];
@@ -698,7 +706,7 @@ void G_RunFrame(void)
 			om_ai::EntityGroundLost(ent); /* G2: characters re-check their ground (SPEC-760 B9.3) */
 		}
 
-		if (i > 0 && i <= maxclients->value) {
+		if (i > 0 && i <= game.maxclients) {
 			// SPEC-700 rule 7.4 / §11: while the dead-hostage limit (not -1) is reached, every player is killed at the
 			// start of its frame (mission failure)
 			if (!deathmatch->value && level.maxdeadhostages != -1 && level.deadhostages >= level.maxdeadhostages &&
