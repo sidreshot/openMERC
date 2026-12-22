@@ -445,7 +445,7 @@ GL3_SoF_RenderFrame(sofrefdef_t *fd)
 	VectorCopy(fd->viewangles, rd.viewangles);
 	memcpy(rd.blend, fd->blend, sizeof(rd.blend));
 	rd.time = fd->time;
-	rd.rdflags = fd->rdflags & (SOF_RDF_NOWORLDMODEL | SOF_RDF_IRGOGGLES); /* 0x1: no renderer effect */
+	rd.rdflags = fd->rdflags & (SOF_RDF_NOWORLDMODEL | SOF_RDF_IRGOGGLES | RDF_NIGHT_MASK | RDF_MIST_MASK);
 	rd.areabits = fd->areabits;
 	rd.lightstyles = (lightstyle_t *)fd->lightstyles;
 	rd.num_dlights = numdlights; /* I4b */

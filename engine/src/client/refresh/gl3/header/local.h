@@ -324,7 +324,8 @@ enum {
 	GL3_ATTRIB_LMTEXCOORD = 2, // for lightmap
 	GL3_ATTRIB_COLOR      = 3, // per-vertex color
 	GL3_ATTRIB_NORMAL     = 4, // vertex normal
-	GL3_ATTRIB_LIGHTFLAGS = 5  // uint, each set bit means "dyn light i affects this surface"
+	GL3_ATTRIB_LIGHTFLAGS = 5, // uint, each set bit means "dyn light i affects this surface"
+	GL3_ATTRIB_BEVEL      = 6
 };
 
 // always using RGBA now, GLES3 on RPi4 doesn't work otherwise
@@ -503,7 +504,7 @@ typedef struct
 	// NOTE: make sure siParticle is always the last shaderInfo (or adapt GL3_ShutdownShaders())
 	gl3ShaderInfo_t siParticle; // for particles. surprising, right?
 
-	GLuint vao3D, vbo3D, ebo3D; // for brushes etc, using 10 floats and one uint as vertex input (x,y,z, s,t, lms,lmt, normX,normY,normZ ; lightFlags)
+	GLuint vao3D, vbo3D, ebo3D; // gl3_3D_vtx_t: position, UVs, normal, light flags and packed bevel distances
 	GLuint vaoAlias, vboAlias, eboAlias; // for models, using 9 floats as (x,y,z, s,t, r,g,b,a)
 	GLuint vaoParticle, vboParticle; // for particles, using 9 floats (x,y,z, size,distance, r,g,b,a)
 
@@ -544,6 +545,7 @@ typedef struct gl3drawCmd_s {
 	byte		flags;    // gl3drawCmd_Flags
 	byte		styles[MAXLIGHTMAPS]; // indexes into r_newrefdef.lightstyles[]; 255 means "ignore"
 	byte		src; // OpenMerc GFX-modern: 1 the indices are into the static world buffer (GL3_World_AddPoly)
+	unsigned short micro; /* low byte: finish + axis; high byte: masonry layer + parallax */
 
 	// the following are set in GL3_BufferAndDraw3D()
 	int			idxBufOffset;
@@ -655,10 +657,14 @@ typedef struct image_s
 	float detail_scroll[2];
 	int omgloss;                        /* GFX-modern r_om_ssr: material class + 1 (0 = not worked out yet) */
 	int omglossgen;                     /* ... for this generation of the material table (gl3_material.c) */
+	byte ommasonry;                     /* optional UV relief layer, 0 if not mapped */
 	int omlamp;                         /* GFX-modern: a little lamp by its name (indicator, switch, button lit):
 	                                       0 = not worked out yet, 1 = no, 2 = yes */
 	float omglass[4];                   /* GFX-modern r_om_glass: the clear pane of a see-through texture - its mean
 	                                       colour (0..1) and alpha; alpha <= 0: no pane band (gl3_glass.c) */
+#ifndef YQ2_GL3_GLES3
+	vec3_t omreflectance;               /* mean wall colour for diffuse model lighting */
+#endif
 } gl3image_t;
 
 enum {MAX_GL3TEXTURES = 1024};
@@ -773,6 +779,7 @@ extern qboolean GL3_Relight_Fit(const char *mapname, float *point, float *surf, 
 // gl3_lamps.c: the map's lamps for the lamp glints of r_om_ssr
 extern void GL3_Lamps_Set(const byte *lights, int len);
 extern void GL3_Lamps_View(GLuint prog, const float *eye);
+extern void GL3_FilterWorldLights(msurface_t *surf);
 /* GFX-modern r_om_glass (gl3_glass.c): see-through glass with refraction */
 extern const char *gl3_glass_vs, *gl3_glass_fs;
 void GL3_Glass_PaneStats(gl3image_t *image, const byte *rgba, int w, int h);
@@ -787,6 +794,7 @@ float GL3_Post_GlassRain(const float *centre, const float *normal); /* E20: rain
    min((D - start) / range / 255, max), with its height falloff and shimmer; the dim of the volumetric fog; the far
    wall of the eye's region beyond 2000 units */
 qboolean GL3_Fog_PixOn(void);
+qboolean GL3_Fog_Radial(void);
 void GL3_Fog_ScreenCovers(qboolean on); /* models drawn now are fogged by the screen pass, not their shader */
 qboolean GL3_Fog_ScreenCovering(void);
 /* om_gfx.cfg named tunables. A missing file keeps the built-in numbers. */
@@ -795,9 +803,35 @@ void GL3_FxCfg_Ensure(void);
 void GL3_Post_RegionFog(void);
 #define OM_REGIONFOG_GLSL \
 	"uniform highp sampler2D omRFTab;\n" \
+	/* Subtract the union of dry intervals. Adjacent area bounds can overlap. */ \
+	"float omDryLength(vec3 eye, vec3 idir, float t0, float t1, int count)\n" \
+	"{\n" \
+	"	vec2 spans[4]; int n = 0;\n" \
+	"	for (int j = 0; j < 4; j++)\n" \
+	"	{\n" \
+	"		if (j >= count) break;\n" \
+	"		vec3 a = (texelFetch(omRFTab, ivec2(11 + 2*j, 0), 0).xyz - eye) * idir;\n" \
+	"		vec3 b = (texelFetch(omRFTab, ivec2(12 + 2*j, 0), 0).xyz - eye) * idir;\n" \
+	"		vec3 lo = min(a, b), hi = max(a, b);\n" \
+	"		float start = max(t0, max(max(lo.x, lo.y), lo.z));\n" \
+	"		float end = min(t1, min(min(hi.x, hi.y), hi.z));\n" \
+	"		if (end <= start) continue;\n" \
+	"		int k = n++;\n" \
+	"		while (k > 0 && spans[k-1].x > start) { spans[k] = spans[k-1]; k--; }\n" \
+	"		spans[k] = vec2(start, end);\n" \
+	"	}\n" \
+	"	float dry = 0.0;\n" \
+	"	for (int j = 0; j < n; j++)\n" \
+	"	{\n" \
+	"		dry += max(0.0, spans[j].y - max(t0, spans[j].x));\n" \
+	"		t0 = max(t0, spans[j].y);\n" \
+	"	}\n" \
+	"	return dry;\n" \
+	"}\n" \
 	"vec4 omRegionFog(vec3 p)\n" \
 	"{\n" \
 	"	vec4 hd = texelFetch(omRFTab, ivec2(0, 0), 0);\n" \
+	"	bool radial = hd.y < 0.0;\n" \
 	"	int n = int(hd.x);\n" \
 	"	if (n <= 0 && hd.z < 0.5) return vec4(0.0);\n" \
 	"	vec4 ev = texelFetch(omRFTab, ivec2(1, 0), 0);\n" \
@@ -805,6 +839,8 @@ void GL3_Post_RegionFog(void);
 	"	int vr = int(ev.w + 0.5);\n" \
 	"	vec3 dv = p - eye;\n" \
 	"	float dist = length(dv);\n" \
+	"	ivec2 weather = ivec2(texelFetch(omRFTab, ivec2(10, 0), 0).xy);\n" \
+	"	float wallDist = dist;\n" \
 	"	vec3 dir = dv / max(dist, 1e-3);\n" \
 	"	vec3 idir = 1.0 / (dir + vec3(equal(dir, vec3(0.0))) * 1e-6);\n" \
 	"	vec3 C = vec3(0.0);\n" \
@@ -841,6 +877,12 @@ void GL3_Post_RegionFog(void);
 	"			}\n" \
 	"			if (t1 <= t0) continue;\n" \
 	"			float L = t1 - t0;\n" \
+	"			if (r == weather.x && L > pr.x)\n" \
+	"			{\n" \
+	"				float dry = omDryLength(eye, idir, t0, t1, weather.y);\n" \
+	"				wallDist -= dry;\n" \
+	"				L -= dry;\n" \
+	"			}\n" \
 	"			float D = L * L;\n" \
 	"			vec3 q = eye + dir * t1;\n" \
 	"			if (pr.w > 0.5)\n" \
@@ -850,7 +892,8 @@ void GL3_Post_RegionFog(void);
 	"				int wc = wi - (wi / 4) * 4;\n" \
 	"				D += (wc == 0) ? w.x : (wc == 1) ? w.y : (wc == 2) ? w.z : w.w;\n" \
 	"			}\n" \
-	"			float al = (pr.y != 0.0) ? clamp((D - pr.x) / pr.y / 255.0, 0.0, pr.z) : 0.0;\n" \
+	"			float al = radial ? pr.z * clamp((L - pr.x) * pr.y, 0.0, 1.0) :\n" \
+	"				(pr.y != 0.0) ? clamp((D - pr.x) / pr.y / 255.0, 0.0, pr.z) : 0.0;\n" \
 	"			if (mx.w > 0.5)\n" \
 	"			{\n" \
 	"				float hh = clamp((mx.z - q.z) / max(mx.z - mn.z, 1.0), 0.0, 1.0);\n" \
@@ -860,7 +903,10 @@ void GL3_Post_RegionFog(void);
 	   -1475 -2173). A surface inside the volume fades in over the first 64 units,
 	   and only when the eye is near that same face. A far face of a large pocket
 	   (sib1, the snow caps in the sky opening) keeps the fog it travelled through. */ \
-	"			if (dist - t1 < 2.0)\n" \
+	/* A tunnel wall lies right on the box face. Do not erase the air
+	   between it and the eye based on the last sample's inset. */ \
+	"			if (pr.w < 0.0) al = pr.z * (1.0 - exp2(pr.w * L));\n" \
+	"			else if (dist - t1 < 2.0)\n" \
 	"			{\n" \
 	"				vec3 pin = min(p - mn.xyz, mx.xyz - p);\n" \
 	"				float inset = min(min(pin.x, pin.y), pin.z);\n" \
@@ -873,20 +919,30 @@ void GL3_Post_RegionFog(void);
 	"				ed = (mx.z - p.z <= inset + 0.5) ? min(ed, mx.z - eye.z) : ed;\n" \
 	"				al *= mix(smoothstep(0.0, 64.0, inset), 1.0, smoothstep(96.0, 256.0, ed));\n" \
 	"			}\n" \
-	"			al *= mix(hd.y, 1.0, al);\n" \
+	"			if (!radial) al *= mix(hd.y, 1.0, al);\n" \
 	"			C = C * (1.0 - al) + cl.rgb * al;\n" \
 	"			A = 1.0 - (1.0 - A) * (1.0 - al);\n" \
 	"		}\n" \
 	"	}\n" \
 	"	int wr = int(hd.z + 0.5);\n" \
-	"	if (wr > 0 && dist > hd.w)\n" \
+	"	if (wr != weather.x) wallDist = dist;\n" \
+	"	if (wr > 0 && wallDist > hd.w)\n" \
 	"	{\n" \
 	"		vec4 wc4 = texelFetch(omRFTab, ivec2(3, wr), 0);\n" \
+	"		if (radial) wc4.a *= smoothstep(hd.w, hd.w + 256.0, wallDist);\n" \
 	"		C = C * (1.0 - wc4.a) + wc4.rgb * wc4.a;\n" \
 	"		A = 1.0 - (1.0 - A) * (1.0 - wc4.a);\n" \
 	"	}\n" \
+	/* A saturated fog wall behind a ridge reads as a bright cutout. Roll off its radiance by world
+	   elevation, not screen Y or portal depth. Keep extinction (including the far wall) intact. */ \
+	"	if (hd.y < -1.5)\n" \
+	"	{\n" \
+	"		float sky = smoothstep(-0.32, 0.65, dir.z);\n" \
+	"		C /= 1.0 + A * mix(0.05, 0.22, sky);\n" \
+	"	}\n" \
 	/* a lamp you are standing against was fully fogged: the first couple of metres stay clear, then the
 	   region's own curve takes over */ \
+	"	if (radial) return vec4(C, A) * smoothstep(18.0, 110.0, dist);\n" \
 	"	A *= smoothstep(18.0, 110.0, dist);\n" \
 	"	return vec4(C, A);\n" \
 	"}\n"
@@ -895,8 +951,15 @@ int GL3_SoF_ModelLightMark(void);
 void GL3_SoF_ModelLightsDrawn(void *inst, int mark);
 void GL3_SoF_ModelLightsCulled(void *inst);
 void GL3_World_SmoothNormals(gl3model_t *mod); /* gl3_smooth.c */
+#define GL3_SURF_BENT_SLOPE 0x100 /* msurface_t.flags, not texinfo */
+#define GL3_SURF_BENT_CLIFF 0x200 /* steep sib1 walls, independent of the snow rim */
+int GL3_World_SlopeMask(void);
+qboolean GL3_World_DrawCliff(const msurface_t *s, gl3drawCmd_t cmd);
 qboolean GL3_Glass_Draw(msurface_t *surf, gl3image_t *image, const entity_t *model, int fogregion);
 extern float GL3_Mat_SurfClass(const msurface_t *surf); /* gl3_material.c: material class, negative */
+#define OM_MICRO_UNIT 19
+extern qboolean gl3_micro_supported;
+extern unsigned short GL3_Mat_Micro(const msurface_t *surf, const gl3image_t *image);
 extern float GL3_Mat_SurfReflect(const msurface_t *surf, const vec3_t n); /* r_om_ssr reflectivity of a face */
 // gl3_material.c: material classes and material maps of the world textures (r_om_ssr)
 extern void GL3_Mat_Init(void);

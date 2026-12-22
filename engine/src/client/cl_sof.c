@@ -140,6 +140,9 @@ static const char *sofsvc_names[SOFSVC_COUNT] = {
 /* Armed tripmine. The game sets the same bit and puts the beam length in skinnum.
    The beam itself is a client effect line (CLFX_MineLaser), not a palette RF_BEAM. */
 #define SOF_RF_MINELASER 0x00800000
+#define SOF_RF_SURVIVAL_ZONE 0x01000000
+#define SOF_RF_ARMORY 0x04000000
+#define SOF_RF_OPEN_CARGO 0x20000000 /* without RF_GHOUL: spent wooden case */
 
 /* player state flags (SPEC-202 section 4) */
 #define SOF_PS_M_TYPE 0x00000001
@@ -190,6 +193,7 @@ cvar_t *cl_protocol;
 static qboolean sof_proto;        /* the current connection speaks protocol 33 */
 static int sof_nonce;             /* sent in getchallenge and connect (SPEC-200) */
 static char sof_cs[SOF_MAX_CONFIGSTRINGS][SOF_CS_LEN];
+static struct { int frame; unsigned start; } sof_blast[MAX_EDICTS];
 static float sof_gametime;        /* game time of the last frame (SPEC-202 section 1) */
 static int sof_ps_music[UPDATE_BACKUP];   /* player-state music value per frame */
 static int sof_ps_ambient[UPDATE_BACKUP]; /* player-state ambient-set value per frame */
@@ -626,6 +630,7 @@ SoF_ParseServerData(void)
 
 	CL_ClearState();
 	memset(sof_cs, 0, sizeof(sof_cs));
+	memset(sof_blast, 0, sizeof(sof_blast));
 	sof_welcome_shown = false;
 	cls.state = ca_connected;
 
@@ -1808,6 +1813,28 @@ SoF_PlayerName(int slot)
  * server message loop (SPEC-201)
  * --------------------------------------------------------------------- */
 
+/* Keep only the last server's temporary Survival return ticket. Never put
+ * it in userinfo, a binding, the console or a saved client profile. */
+static qboolean
+SurvivalReturn(const char *s)
+{
+	static netadr_t server;
+	static char ticket[33];
+	if (strncmp(s, "@return1 ", 9))
+		return false;
+	s += 9;
+	if (CL_Demo_Playing() || strspn(s, "0123456789abcdef") != 32 || strcmp(s + 32, "\n"))
+		return true;
+	if (ticket[0] && NET_CompareAdr(server, cls.netchan.remote_address) && strncmp(ticket, s, 32))
+	{
+		MSG_WriteByte(&cls.netchan.message, clc_stringcmd);
+		MSG_WriteString(&cls.netchan.message, va("omfighter return %s", ticket));
+	}
+	server = cls.netchan.remote_address;
+	Q_strlcpy(ticket, s, sizeof(ticket));
+	return true;
+}
+
 void
 CL_SoF_ParseServerMessage(void)
 {
@@ -1904,6 +1931,8 @@ CL_SoF_ParseServerMessage(void)
 			case sofsvc_print:
 				i = MSG_ReadByte(&net_message);
 				s = MSG_ReadString(&net_message);
+				if (i == PRINT_HIGH && (SurvivalReturn(s) || HUD_ShopPrint(s)))
+					break;
 
 				/* OpenMerc: chat (level 3) is printed as is; the Quake II high-bit
 				   "green" text maps to Cyrillic glyphs in Russian fonts and to accented
@@ -2415,6 +2444,62 @@ CL_SoF_MineLaser(const entity_state_t *s1, const entity_t *ent)
 	}
 }
 
+static void
+CL_SoF_SurvivalZone(const entity_state_t *s1)
+{
+	vec3_t f, end;
+	float length = (float)s1->skinnum;
+
+	if (length < 1.0f || length > 32767.0f)
+		return;
+	AngleVectors(s1->angles, f, NULL, NULL);
+	VectorMA(s1->origin, length, f, end);
+	CLFX_SurvivalZoneBeam(s1->number, s1->origin, end, sinf(cl.time * 0.002f));
+	if (Cvar_VariableValue("cl_om_zone_debug") != 0)
+	{
+		static int logged;
+		if (!logged)
+		{
+			logged = 1;
+			Com_Printf("OMZONE beam ent %d start %.0f %.0f %.0f length %.0f\n", s1->number, s1->origin[0],
+				       s1->origin[1], s1->origin[2], length);
+		}
+	}
+}
+
+static void
+CL_SoF_DrawSurvivalZoneProjection(void)
+{
+	const char *s = CL_SoF_ConfigString(3550);
+	float x, y, z, rx, ry;
+	int n;
+	vec3_t a, b;
+	static const int corner_x[4] = { -1, 1, 1, -1 };
+	static const int corner_y[4] = { -1, -1, 1, 1 };
+
+	if (!s || !s[0])
+		return;
+	if (sscanf(s, "box %f %f %f %f %f", &x, &y, &z, &rx, &ry) == 5) {
+		for (n = 0; n < 4; n++) {
+			VectorSet(a, x + corner_x[n] * rx, y + corner_y[n] * ry, z + 4);
+			VectorSet(b, x + corner_x[(n + 1) & 3] * rx, y + corner_y[(n + 1) & 3] * ry, z + 4);
+			CLFX_SurvivalZoneBeam(900 + n, a, b, sinf(cl.time * 0.002f));
+			VectorSet(b, a[0], a[1], z + 260);
+			CLFX_SurvivalZoneBeam(904 + n, a, b, sinf(cl.time * 0.002f));
+		}
+		return;
+	}
+	if (sscanf(s, "circle %f %f %f %f", &x, &y, &z, &rx) == 4 && rx > 0) {
+		for (n = 0; n < 32; n++) {
+			float a0 = (float)(2.0 * M_PI * n / 32.0);
+			float a1 = (float)(2.0 * M_PI * (n + 1) / 32.0);
+			VectorSet(a, x + cosf(a0) * rx, y + sinf(a0) * rx, z + 4);
+			VectorSet(b, x + cosf(a1) * rx, y + sinf(a1) * rx, z + 4);
+			CLFX_SurvivalZoneBeam(900 + n, a, b, sinf(cl.time * 0.002f));
+		}
+	}
+}
+
 void
 CL_SoF_AddPacketEntities(frame_t *frame)
 {
@@ -2427,6 +2512,7 @@ CL_SoF_AddPacketEntities(frame_t *frame)
 	CL_Ghoul_SpinFrame(); /* the turning instances turn once per frame */
 	CLFX_MineLaserBegin();
 	Cvar_Set("om_beam", ""); /* filled again by each armed mine this frame */
+	CL_SoF_DrawSurvivalZoneProjection();
 
 	for (pnum = 0; pnum < frame->num_entities; pnum++)
 	{
@@ -2468,6 +2554,89 @@ CL_SoF_AddPacketEntities(frame_t *frame)
 		if (s1->renderfx & SOF_RF_MINELASER)
 		{
 			CL_SoF_MineLaser(s1, &ent);
+		}
+		else if (s1->renderfx & SOF_RF_SURVIVAL_ZONE)
+		{
+			CL_SoF_SurvivalZone(s1);
+			continue;
+		}
+		else if (s1->renderfx == SOF_RF_OPEN_CARGO && s1->modelindex == 1)
+		{
+			/* Never interpolate the first lid pose from the old Ghoul handle. */
+			ent.flags = RF_OM_ARMORY;
+			ent.frame = s1->frame;
+			ent.oldframe = cent->prev.renderfx == SOF_RF_OPEN_CARGO ? cent->prev.frame : ent.frame - 1;
+			ent.backlerp = 1.0f - cl.lerpfrac;
+			V_AddEntity(&ent);
+			continue;
+		}
+		else if (s1->renderfx == SOF_RF_ARMORY && s1->modelindex == 1)
+		{
+			ent.flags = RF_OM_ARMORY;
+			V_AddEntity(&ent);
+			continue;
+		}
+		else if (s1->renderfx == (SOF_RF_SENTRY | SOF_RF_ARMORY) && s1->modelindex == 1)
+		{
+			/* gm_fort: 209 is collision only; only the builder sees a preview. */
+			if (s1->frame < 210 || s1->frame > 237 ||
+			    (s1->frame >= 230 && s1->skinnum != cl.playernum + 1))
+				continue;
+			ent.flags = RF_OM_SENTRY | (s1->frame >= 230 ? RF_TRANSLUCENT : 0);
+			ent.frame = s1->frame;
+			ent.skinnum = s1->skinnum;
+			VectorCopy(s1->angles, ent.angles);
+			VectorCopy(s1->origin, ent.origin);
+			V_AddEntity(&ent);
+			continue;
+		}
+		else if (s1->renderfx == SOF_RF_SENTRY && s1->modelindex == 1)
+		{
+			/* gm_sentry: 0..200 rounds, 201/202 private valid/blocked ghost. */
+			if (s1->frame > 200 && s1->skinnum != cl.playernum + 1)
+				continue;
+			ent.flags = RF_OM_SENTRY | (s1->frame > 200 ? RF_TRANSLUCENT : 0);
+			ent.frame = s1->frame;
+			ent.skinnum = s1->skinnum;
+			VectorCopy(s1->angles, ent.angles);
+			if (s1->frame <= 200 && (s1->skinnum & 4096))
+			{
+				/* Patrol: ROLL stores the fixed installation yaw. Keep shot flags
+				   discrete; never blend from a preview or another entity. */
+				ent.backlerp = 1.0f - cl.lerpfrac;
+				if (cent->prev.renderfx == SOF_RF_SENTRY && cent->prev.frame <= 200 &&
+				    (cent->prev.skinnum & 4096))
+				{
+					ent.angles[PITCH] = LerpAngle(cent->prev.angles[PITCH], s1->angles[PITCH], cl.lerpfrac);
+					ent.angles[YAW] = LerpAngle(cent->prev.angles[YAW], s1->angles[YAW], cl.lerpfrac);
+				}
+				if ((s1->skinnum & 8192) && s1->number < MAX_EDICTS)
+				{
+					/* A late first draw can already have lerpfrac == 1. Start the
+					   flash on presentation, not at the start of interpolation. */
+					int id = s1->number;
+					if (sof_blast[id].frame != frame->serverframe)
+					{
+						sof_blast[id].frame = frame->serverframe;
+						sof_blast[id].start = cls.realtime;
+					}
+					unsigned age = cls.realtime - sof_blast[id].start;
+					ent.backlerp = 1 - fminf(1, age * .01f);
+					if (age < 80)
+					{
+						vec3_t forward, muzzle;
+						AngleVectors(ent.angles, forward, NULL, NULL);
+						VectorMA(ent.origin, fminf(32, (s1->skinnum & 2047) * .95f), forward, muzzle);
+						muzzle[2] += 32;
+						V_AddLight(muzzle, 175 * (1 - age / 80.f), 1, .53f, .19f);
+					}
+					if (Cvar_VariableValue("om_sentry_debug") > 1)
+						Com_Printf("SENTRY visual %d id %d lerp %.2f age %u ms\n",
+							frame->serverframe, id, cl.lerpfrac, age);
+				}
+			}
+			V_AddEntity(&ent);
+			continue;
 		}
 
 		/* I1c: angles (negated with a secondary model index, the real-time auto-rotate yaw), frame (with the

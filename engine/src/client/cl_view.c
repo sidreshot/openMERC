@@ -947,6 +947,55 @@ CL_Rain_Frame(void)
 	}
 }
 
+/* Absolute server ticks let a late joiner enter mid-fade without restarting it. */
+static int
+CL_SurvivalFog(void)
+{
+	const char *event = CL_SoF_ConfigString(3553);
+	int start, release;
+	float now = cl.refdef.time * 10.0f, t, amount;
+	if (!*event || sscanf(event, "mist %d %d", &start, &release) != 2 || start <= 0)
+		return 0;
+	t = Q_clamp(((release && now > release ? release : now) - (float)start) / 30.0f, 0.0f, 1.0f);
+	amount = t * t * (3 - 2 * t);
+	if (release > 0)
+	{
+		t = Q_clamp((now - release) / 20.0f, 0.0f, 1.0f);
+		amount *= 1 - t * t * (3 - 2 * t);
+	}
+	return (int)(255 * amount + 0.5f) << RDF_MIST_SHIFT;
+}
+
+/* Only the sky fades after a clear. Defeat clears the wave string too;
+   map changes and a backwards clock must discard the tail immediately. */
+static int
+CL_NightSky(void)
+{
+	static int server;
+	static float last, strength;
+	const char *event = CL_SoF_ConfigString(3553);
+	int phase, start;
+	float t, now = cl.refdef.time;
+
+	if (*event && sscanf(event, "night %d %d", &phase, &start) == 2 &&
+	    phase >= 2 && phase <= 5 && start > 0)
+	{
+		server = cl.servercount;
+		last = now;
+		t = Q_clamp((now - start * 0.1f) / 1.5f, 0.0f, 1.0f);
+		strength = t * t * (3 - 2 * t);
+		return (int)(255 * strength) << RDF_NIGHT_SHIFT;
+	}
+	if (!strength) return 0;
+	t = now - last;
+	if (server != cl.servercount || t < 0 || t >= 1 || !*CL_SoF_ConfigString(3551))
+	{
+		strength = 0;
+		return 0;
+	}
+	return (int)(255 * strength * (1 - t * t * (3 - 2 * t))) << RDF_NIGHT_SHIFT;
+}
+
 void
 V_RenderView(float stereo_separation)
 {
@@ -1066,6 +1115,8 @@ V_RenderView(float stereo_separation)
 		cl.refdef.lightstyles = r_lightstyles;
 
 		cl.refdef.rdflags = cl.frame.playerstate.rdflags;
+		if (CL_SoF_Active())
+			cl.refdef.rdflags |= CL_NightSky() | CL_SurvivalFog();
 
 		/* sort entities for better cache locality */
 		qsort(cl.refdef.entities, cl.refdef.num_entities,

@@ -28,6 +28,7 @@ static qboolean fx_editloaded;
 static float fx_editnext;
 static qboolean fx_inited;
 static cvar_t *fx_enable;
+static cvar_t *fx_viewflame;
 
 fx_run_t fx_running[FX_MAX_RUNNING];
 float fx_now;
@@ -151,6 +152,14 @@ CLFX_FrameParsed(void)
 		n = (cl.frame.parse_entities + i) & (MAX_PARSE_ENTITIES - 1);
 		s = &cl_parse_entities[n];
 		e = &fx_ext_ring[n];
+
+		/* gm_sentry: one casing per firing snapshot, not per rendered frame.
+		   Zero rounds is the last shot; 201/202 are placement ghosts. */
+		if (s->renderfx == SOF_RF_SENTRY && s->modelindex == 1 && s->frame <= 200 &&
+			(s->skinnum & (16384 | 2048)) == (16384 | 2048) && CLFX_Wanted())
+		{
+			FX_SentryBrass(s);
+		}
 
 		for (j = 0; j < 3; j++)
 		{
@@ -771,6 +780,30 @@ FX_FireSound(fx_run_t *r, int i, const fx_eft_sound_t *s)
 	FX_PlaySfx(r->def->sfx[i], r->p.origin, vol, atten, -1, 0, 0);
 }
 
+/* Barrel preview: attached native firesmall1 only, not corpse/weapon fire.
+   The entity key survives overlapping authored effect runs at the same source. */
+static qboolean
+FX_BarrelLightSource(const fx_run_t *r)
+{
+	return r->def && !Q_stricmp(r->def->name, "environ/firesmall1") &&
+		(r->p.mode == FXA_ENTITY || r->p.mode == FXA_BOLT) &&
+		r->p.ent > 0 && r->p.ent < 1024;
+}
+
+static qboolean
+FX_BarrelLightOn(void)
+{
+	static cvar_t *light, *fv, *preset;
+	if (!light)
+	{
+		light = Cvar_Get("r_om_barrellight", "0", 0);
+		fv = Cvar_Get("r_om_firevol", "0", 0);
+		preset = Cvar_Get("r_om_preset", "0", 0);
+	}
+	return light->value > 0 && fv->value > 0 &&
+		((int)preset->value == 0 || (int)preset->value == 2 || (int)preset->value == 3);
+}
+
 static void
 FX_FireLight(fx_run_t *r, const fx_eft_light_t *l)
 {
@@ -781,6 +814,29 @@ FX_FireLight(fx_run_t *r, const fx_eft_light_t *l)
 	float life = FX_Range(&l->life);
 
 	FX_TraceLog("  light (%d %d %d) radius %.0f life %.3f\n", red, green, blue, radius, life);
+
+	/* The stream's own light is a white puddle on the table. Keep a small
+	   glow so the column stays the picture. Off, the file radius is unchanged. */
+	if (r->def && r->def->name[0] &&
+		(Q_strcasestr(r->def->name, "fthrow") || Q_strcasestr(r->def->name, "flamegun")))
+	{
+		static cvar_t *fs;
+
+		if (!fs)
+		{
+			fs = Cvar_Get("r_om_flamestream", "0", 0);
+		}
+
+		if (fs->value != 0.0f)
+		{
+			radius = 0.0f;
+		}
+	}
+
+	/* Replace only this source's authored primitive, never all key-zero lights. */
+	if (FX_BarrelLightSource(r) && FX_BarrelLightOn())
+		return;
+
 	CL_SoF_AddLight(0, r->p.origin, red, green, blue, radius, OM_FxLightLifeMs(life), 0);
 }
 
@@ -861,6 +917,8 @@ FX_FireFeedback(fx_run_t *r, const fx_eft_feedback_t *f)
 	/* force feedback (f->ff_id): no device support */
 }
 
+static void FX_SeatBody(fx_run_t *r);
+
 static qboolean
 FX_UpdateOne(fx_run_t *r)
 {
@@ -873,6 +931,7 @@ FX_UpdateOne(fx_run_t *r)
 	if (r->refresh)
 	{
 		FX_RefreshAttachment(r);
+		FX_SeatBody(r);
 	}
 
 	for (i = 0; i < r->def->eft.count; i++)
@@ -1016,6 +1075,7 @@ static const fx_flameprof_t fx_flames[] = {
 };
 
 static cvar_t *fx_heat;
+static cvar_t *fx_bodyfire;
 
 static qboolean
 FX_HeatOn(void)
@@ -1026,6 +1086,54 @@ FX_HeatOn(void)
 	}
 
 	return fx_heat->value > 0.0f;
+}
+
+/* 0: the corpse flame stays on the edict origin, above the mesh. 1: on the body. */
+static qboolean
+FX_BodyFireOn(void)
+{
+	if (!fx_bodyfire)
+	{
+		fx_bodyfire = Cvar_Get("r_om_bodyfire", "1", 0);
+	}
+
+	return fx_bodyfire->value != 0.0f;
+}
+
+/* The death pose hangs below the edict origin, and the standing flame then
+   lifts again, so the fire sits in the air over the corpse. A floor within
+   arm's reach is the body. A fall that is still high is left alone. */
+static void
+FX_SeatBody(fx_run_t *r)
+{
+	vec3_t start, end;
+	trace_t tr;
+	int hit;
+	float drop;
+
+	if (!FX_BodyFireOn() || !r->def || !r->def->name[0] || !Q_strcasestr(r->def->name, "onfireburst"))
+	{
+		return;
+	}
+
+	VectorCopy(r->p.origin, start);
+	VectorCopy(start, end);
+	end[2] -= 72.0f;
+	FX_Trace(start, NULL, NULL, end, FXTR_WORLD, &tr, &hit);
+
+	if (tr.startsolid || tr.allsolid || (tr.fraction >= 1.0f))
+	{
+		return;
+	}
+
+	drop = start[2] - tr.endpos[2];
+
+	if ((drop < 8.0f) || (drop > 64.0f))
+	{
+		return;
+	}
+
+	r->p.origin[2] = tr.endpos[2] + 12.0f;
 }
 
 static const fx_flameprof_t *
@@ -1096,6 +1204,17 @@ FX_ClearTongues(int fx)
 
 /* lick: a tongue standing at the rim. Otherwise a fat lobe in the mouth.
    slot/nslots spaces them around the opening so they cannot pile into one nose. */
+/* The native rollback must restore the whole existing gbfire path, including
+   B3 tongues/glow, not leave the old proxy's suppression in effect. */
+static qboolean
+FX_GBFireNativeRun(const fx_run_t *r)
+{
+	static cvar_t *native;
+	if (!native)
+		native = Cvar_Get("r_om_gbfire_native", "0", 0);
+	return native->value && r && r->def && Q_strcasestr(r->def->name, "gbfire");
+}
+
 static void
 FX_SpawnTongue(fx_run_t *r, const fx_flameprof_t *pr, float agefrac, int lick, int slot, int nslots)
 {
@@ -1154,6 +1273,32 @@ FX_SpawnTongue(fx_run_t *r, const fx_flameprof_t *pr, float agefrac, int lick, i
 		ang += 0.70f; /* between the fat lobes, not on top of them */
 	}
 
+	/* The stock card is the core. These lobes have to stick out past it
+	   or the fire stays one flat oval. */
+	{
+		static cvar_t *fv;
+
+		if (!fv)
+		{
+			fv = Cvar_Get("r_om_firevol", "0", 0);
+		}
+
+		if ((fv->value != 0.0f) && !FX_GBFireNativeRun(r) && !Q_strcasestr(r->def->name, "firesmall") &&
+			!Q_strcasestr(r->def->name, "firelarge"))
+		{
+			if (lick)
+			{
+				halfh *= 1.8f;
+				halfw *= 1.2f;
+			}
+			else
+			{
+				halfh *= 1.4f;
+				halfw *= 1.7f;
+			}
+		}
+	}
+
 	drift = FX_flrand(2.0f, 6.0f);
 
 	FX_PuffInit(&pf);
@@ -1167,6 +1312,33 @@ FX_SpawnTongue(fx_run_t *r, const fx_flameprof_t *pr, float agefrac, int lick, i
 	pf.novolume = true;
 	pf.rot = FX_flrand(-0.18f, 0.18f);
 	pf.avel = FX_flrand(-0.25f, 0.25f);
+
+	/* Stacked full-white tongues clip to a white blob. The outer lobes stay
+	   dark orange; the tall ones stay the bright core. Off, the old white. */
+	{
+		static cvar_t *fv;
+
+		if (!fv)
+		{
+			fv = Cvar_Get("r_om_firevol", "0", 0);
+		}
+
+		if ((fv->value != 0.0f) && !FX_GBFireNativeRun(r))
+		{
+			if (lick)
+			{
+				pf.r = 255.0f;
+				pf.g = 140.0f;
+				pf.b = 16.0f;
+			}
+			else
+			{
+				pf.r = 150.0f;
+				pf.g = 28.0f;
+				pf.b = 4.0f;
+			}
+		}
+	}
 
 	p = FX_Puff(r->p.origin, &pf);
 
@@ -1200,6 +1372,20 @@ FX_SpawnTongue(fx_run_t *r, const fx_flameprof_t *pr, float agefrac, int lick, i
 
 	a = (int)((lick ? 140.0f : 165.0f) * (left / life));
 
+	{
+		static cvar_t *fv;
+
+		if (!fv)
+		{
+			fv = Cvar_Get("r_om_firevol", "0", 0);
+		}
+
+		if ((fv->value != 0.0f) && !FX_GBFireNativeRun(r))
+		{
+			a = (int)((lick ? 110.0f : 70.0f) * (left / life));
+		}
+	}
+
 	if (a < 45)
 	{
 		a = 45;
@@ -1216,6 +1402,44 @@ FX_FireGlow(fx_run_t *r, float radius)
 	float wob;
 	int slot = (int)(r - fx_running);
 
+	if (FX_BarrelLightSource(r))
+	{
+		static cvar_t *trace;
+		qboolean on = FX_BarrelLightOn() && !r->detached;
+		float pulse = 0.86f + 0.08f * sinf(fx_now * 7.0f) + 0.06f * sinf(fx_now * 11.0f);
+		float rad = on ? 112.0f : 0.0f;
+		int key = 0x464C8000 + r->p.ent;
+		VectorCopy(r->p.origin, org);
+		org[2] += 16.0f;
+		if (on)
+		{
+			CL_SoF_AddLight(key, org, (int)(235.0f * pulse), (int)(125.0f * pulse),
+				(int)(35.0f * pulse), rad, 250.0f, rad * 4.0f);
+			/* A persistent refresh must not postpone itself every frame.
+			   Reacquire only this exact key to release its one-shot hold. */
+			CL_AllocDlight(key);
+		}
+		else
+		{
+			int i;
+			/* Do not allocate a zero light on the untouched default path. */
+			for (i = 0; i < MAX_DLIGHTS; i++)
+				if (cl_dlights[i].key == key)
+				{
+					cl_dlights[i].radius = 0;
+					cl_dlights[i].die = 0;
+				}
+		}
+		if (!trace)
+			trace = Cvar_Get("om_barrellighttrace", "0", 0);
+		if (trace->value > 0)
+			Com_Printf("OMBARRELLIGHT t %.6f ent %d key %d on %d radius %.3f rgb %d %d %d org %.3f %.3f %.3f tail 250\n",
+				fx_now, r->p.ent, key, on, rad, (int)(235.0f * pulse), (int)(125.0f * pulse),
+				(int)(35.0f * pulse), org[0], org[1], org[2]);
+		if (on)
+			return;
+	}
+
 	VectorCopy(r->p.origin, org);
 	org[2] += 16.0f; /* above the lip; a bolt's own up is not world up */
 	wob = 0.70f + 0.30f * sinf(fx_now * 9.0f + (float)slot * 1.7f);
@@ -1228,6 +1452,8 @@ void
 FX_StandingFire(fx_run_t *r)
 {
 	const fx_flameprof_t *pr;
+	static cvar_t *skip;
+	qboolean spark_fire, volume;
 	int slot, n, room, add, k;
 
 	if (!r || !r->inuse || !r->def)
@@ -1238,7 +1464,35 @@ FX_StandingFire(fx_run_t *r)
 	slot = (int)(r - fx_running);
 	pr = FX_FlameProf(r->def->name);
 
-	if (!pr || r->detached || !FX_HeatOn())
+	if (!skip)
+	{
+		skip = Cvar_Get("r_om_firevol", "0", 0);
+	}
+	volume = skip->value && !FX_GBFireNativeRun(r);
+	spark_fire = volume && (Q_strcasestr(r->def->name, "firesmall") ||
+		Q_strcasestr(r->def->name, "firelarge"));
+	if (spark_fire)
+	{
+		/* Repeated spark bursts at one source overlap. Only the oldest live
+		   burst supplies the flame body; all the authored sparks still run. */
+		int i;
+		for (i = 0; i < FX_MAX_RUNNING; i++)
+		{
+			const fx_run_t *other = &fx_running[i];
+			vec3_t delta;
+			if (!other->inuse || other->detached || (other->def != r->def) ||
+				(other->start > r->start) || ((other->start == r->start) && (i >= slot)))
+				continue;
+			VectorSubtract(other->p.origin, r->p.origin, delta);
+			if (DotProduct(delta, delta) < 1.0f)
+			{
+				FX_ClearTongues(slot);
+				return;
+			}
+		}
+	}
+
+	if (!pr || r->detached || (!FX_HeatOn() && !spark_fire))
 	{
 		if (pr)
 		{
@@ -1248,10 +1502,17 @@ FX_StandingFire(fx_run_t *r)
 		return;
 	}
 
+	/* gbfire already has its accepted flame. Spark-only small/large sources
+	   need their tongues as well as (not instead of) the authored sparks. */
+	if (volume && !spark_fire)
+	{
+		FX_ClearTongues(slot);
+	}
+
 	n = FX_CountTongues(slot);
 	room = pr->count - n;
 
-	if (room > 0)
+	if ((room > 0) && (!volume || spark_fire))
 	{
 		int wantLick = pr->licks;
 		int wantFat = pr->count - wantLick;
@@ -1329,7 +1590,24 @@ FX_StandingFire(fx_run_t *r)
 		}
 	}
 
-	FX_FireGlow(r, pr->light);
+	{
+		static cvar_t *fv;
+		float rad = pr->light;
+
+		if (!fv)
+		{
+			fv = Cvar_Get("r_om_firevol", "0", 0);
+		}
+
+		/* The standing glow is 160 and turns the tongue into a white blob.
+		   Any pool repaints the dark ring orange, so the fan is the only light. */
+		if ((fv->value != 0.0f) && !FX_GBFireNativeRun(r))
+		{
+			rad = 0.0f;
+		}
+
+		FX_FireGlow(r, rad);
+	}
 }
 
 void
@@ -1669,9 +1947,181 @@ CLFX_ApplyCameraShake(vec3_t vieworg, vec3_t viewangles)
 	fx_shake -= fx_shake_decay * cls.rframetime;
 }
 
+/* Server-fitted shop marker. Submit directly so a new wave leaves no
+   particles behind, even at very low or very high render rates. */
+static void
+FX_SubmitShopRing(void)
+{
+	enum { SEGMENTS = 64 };
+	static sof_alphaquad_t rim[SEGMENTS]; /* scene retains pointers until draw */
+	sof_alphaquad_t q;
+	vec3_t across, along;
+	const char *s = CL_SoF_ConfigString(3550);
+	float radius;
+
+	if (!s || strncmp(s, "shop ", 5))
+		return;
+	memset(&q, 0, sizeof(q));
+	if (sscanf(s + 5, "%f %f %f %f %f %f %f", &q.origin[0], &q.origin[1], &q.origin[2],
+	           &q.normal[0], &q.normal[1], &q.normal[2], &radius) != 7 ||
+	    !(radius >= 16 && radius <= 80) || !(q.normal[2] >= 0.7f) ||
+	    !(VectorLength(q.normal) <= 1.01f) || !(VectorLength(q.origin) < 65536))
+		return;
+	VectorNormalize(q.normal);
+	VectorMA(q.origin, 0.25f, q.normal, q.origin);
+	VectorSet(across, q.normal[2], 0, -q.normal[0]);
+	VectorNormalize(across);
+	CrossProduct(q.normal, across, along);
+	q.v0c[0] = q.v0c[1] = radius * 0.145f;
+	q.f18 = 1;
+	q.flags = AQ_BILLBOARD | AQ_ORIENTED | AQ_ADDITIVE | AQ_NOVOLUME;
+	q.texname = FX_SpriteName(35);
+	q.color[0] = 40;
+	q.color[1] = 255;
+	q.color[2] = 135;
+	q.color[3] = (byte)(150 + 104 * cosf(cl.time * 0.0062831853f));
+	q.leaf = q.fogcache = -1;
+	for (int i = 0; i < SEGMENTS; i++)
+	{
+		float a = i * (6.2831853f / SEGMENTS);
+		rim[i] = q;
+		VectorMA(q.origin, radius * cosf(a), across, rim[i].origin);
+		VectorMA(rim[i].origin, radius * sinf(a), along, rim[i].origin);
+		if (!FX_SceneAddQuad(&rim[i]))
+			return;
+	}
+	if (fx_trace && fx_trace->value)
+		FX_TraceLog("SHOP_RING t %d z %.2f radius %.0f alpha %d rim %d\n", cl.time, q.origin[2], radius, q.color[3], SEGMENTS);
+}
+
+/* Two depth-tested chevrons on the flat landing behind the NYC red flag.
+ * Only the approach is marked, never individual targets. No persistent FX. */
+static void
+FX_SubmitIntercept(void)
+{
+	static sof_alphaquad_t marks[26];
+	const char *s = CL_SoF_ConfigString(3554);
+	int side;
+	if (!s || sscanf(s, "radio 1 %d", &side) != 1 || (side != -1 && side != 1))
+		return;
+	sof_alphaquad_t q = {0};
+	VectorSet(q.normal, 0, 0, 1);
+	q.v0c[0] = q.v0c[1] = 4;
+	q.f18 = 1;
+	q.flags = AQ_BILLBOARD | AQ_ORIENTED | AQ_ADDITIVE | AQ_NOVOLUME;
+	q.texname = FX_SpriteName(35);
+	q.color[0] = 255;
+	q.color[1] = 170;
+	q.color[2] = 44;
+	q.leaf = q.fogcache = -1;
+	for (int i = 0; i < 26; ++i)
+	{
+		int x = (i % 13) - 6;
+		float y = (i / 13) * 14 - 2 * abs(x);
+		q.color[3] = i < 13 ? 130 : 200;
+		VectorSet(q.origin, 128 + 1.6f * x + side * 0.6f * y,
+		          2010 + 0.8f * y - side * 1.2f * x, 132.3f);
+		marks[i] = q;
+		if (!FX_SceneAddQuad(&marks[i])) return;
+	}
+}
+
 /* ---- view weapon (SPEC-400 View weapon) --------------------------------------------- */
 
 static float fx_zoom_last = -1.0e9f; /* client game-time estimate of the last zoom sound */
+static int fx_viewjet_shot = -1, fx_viewjet_first, fx_viewjet_gun;
+static char fx_viewjet_bolt[32];
+static qboolean fx_viewjet_drawn;
+static sof_alphaquad_t fx_viewjet_quad;
+
+static qboolean
+FX_ViewJetBurst(const char *name)
+{
+	static const char prefix[] = "weapons/playermz/fthrow";
+	const char *tail;
+
+	if (Q_strncasecmp(name, prefix, sizeof(prefix) - 1))
+	{
+		return false;
+	}
+
+	tail = name + sizeof(prefix) - 1;
+	/* rand and idle are pilot light notes, not firing. */
+	return !Q_stricmp(tail, "main") || ((tail[0] >= '1') && (tail[0] <= '3') && !tail[1]);
+}
+
+qboolean
+FX_ViewJetReplaces(const fx_run_t *r)
+{
+	return fx_viewjet_drawn && r && r->inuse && r->def && (r->p.mode == FXA_VIEWBOLT) &&
+		FX_ViewJetBurst(r->def->name);
+}
+
+static void
+FX_SubmitViewJet(void)
+{
+	const sofps_t *ps = CL_SoF_CurrentPS();
+	int age = cl.time - fx_viewjet_shot, hit;
+	vec3_t muzzle, fwd, right, up, end, axis;
+	trace_t tr;
+	float reach, span, opacity, growth;
+
+	fx_viewjet_drawn = false;
+	if ((fx_viewjet_shot < 0) || (age < 0) || (age >= 350) || !ps || (ps->gun_id != fx_viewjet_gun) ||
+		ps->remote_type || (cl.frame.playerstate.pmove.pm_type == PM_DEAD) || (cl.frame.playerstate.stats[1] <= 0) ||
+		!cl_gun->value || !fx_viewflame->value ||
+		!FXG_ViewBoltFrame(fx_viewjet_bolt, muzzle, fwd, right, up))
+	{
+		return;
+	}
+
+	FX_Trace(cl.refdef.vieworg, NULL, NULL, muzzle, FXTR_WORLD, &tr, &hit);
+	if (tr.startsolid || (tr.fraction < 1.0f))
+	{
+		return; /* the depth-hacked gun can put its bolt through a wall */
+	}
+
+	reach = Cvar_VariableValue("deathmatch") ? 325.0f : 280.0f;
+	AngleVectors(cl.refdef.viewangles, fwd, NULL, NULL);
+	VectorMA(cl.refdef.vieworg, reach, fwd, end);
+	FX_Trace(cl.refdef.vieworg, NULL, NULL, end, FXTR_WORLD, &tr, &hit);
+	VectorSubtract(tr.endpos, muzzle, axis);
+	span = VectorNormalize(axis);
+	if ((span < 3.0f) || (DotProduct(axis, fwd) < 0.1f))
+	{
+		return;
+	}
+
+	VectorMA(muzzle, span, axis, end);
+	FX_Trace(muzzle, NULL, NULL, end, FXTR_WORLD, &tr, &hit);
+	if (tr.startsolid || (span * tr.fraction < 3.0f))
+	{
+		return;
+	}
+
+	/* Adjacent fire notes from the view animation arrive 200 ms apart.
+	   Cross that gap, then cool one way when no next note arrives. */
+	opacity = Q_clamp((350.0f - age) / 140.0f, 0.0f, 1.0f);
+	growth = Q_clamp((cl.time - fx_viewjet_first + 12.0f) / 85.0f, 0.0f, 1.0f);
+	memset(&fx_viewjet_quad, 0, sizeof(fx_viewjet_quad));
+	VectorCopy(muzzle, fx_viewjet_quad.origin);
+	span *= tr.fraction * growth;
+	VectorMA(muzzle, span, axis, fx_viewjet_quad.v0c);
+	fx_viewjet_quad.flags = SOF_AQ_BEAM;
+	fx_viewjet_quad.leaf = -1; /* the axis spans leaves; draw against scene depth */
+	fx_viewjet_quad.f18 = 8.0f; /* soft folds fit here; the muzzle core stays narrow */
+	fx_viewjet_quad.color[3] = (byte)(255.0f * opacity);
+	fx_viewjet_quad.engine[0] = OM_FXHEAT_MAGIC;
+	fx_viewjet_quad.engine[3] = 10; /* view-jet beam tag (DrawAlphaQuad in gl3_fx.c) */
+	fx_viewjet_drawn = FX_SceneAddQuad(&fx_viewjet_quad);
+
+	if (fx_trace && (fx_trace->value >= 3) && fx_viewjet_drawn)
+	{
+		FX_TraceLog("OMVIEWJET t %d age %d alpha %d start %.1f %.1f %.1f end %.1f %.1f %.1f span %.1f\n",
+			cl.time, age, fx_viewjet_quad.color[3], muzzle[0], muzzle[1], muzzle[2],
+			fx_viewjet_quad.v0c[0], fx_viewjet_quad.v0c[1], fx_viewjet_quad.v0c[2], span);
+	}
+}
 
 void
 CLFX_ViewWeaponNote(const char *note, qboolean shown, float fov)
@@ -1695,6 +2145,23 @@ CLFX_ViewWeaponNote(const char *note, qboolean shown, float fov)
 	if (strstr(name, "exhaust"))
 	{
 		Q_strlcpy(bolt, "exhause_l", sizeof(bolt));
+	}
+
+	if (FX_ViewJetBurst(name) && Cvar_VariableValue("r_om_viewflame"))
+	{
+		const sofps_t *ps = CL_SoF_CurrentPS();
+
+		if (ps && ps->gun_id)
+		{
+			if ((fx_viewjet_shot < 0) || (cl.time < fx_viewjet_shot) || (cl.time - fx_viewjet_shot >= 350) ||
+				(ps->gun_id != fx_viewjet_gun))
+			{
+				fx_viewjet_first = cl.time;
+			}
+			fx_viewjet_shot = cl.time;
+			fx_viewjet_gun = ps->gun_id;
+			Q_strlcpy(fx_viewjet_bolt, bolt, sizeof(fx_viewjet_bolt));
+		}
 	}
 
 	/* attached to the bolt of the view model (OpenMerc: FXA_VIEWBOLT; it used to follow the eye, and line
@@ -2227,6 +2694,7 @@ CLFX_Init(void)
 	fx_trace = Cvar_Get("om_fxtrace", "0", 0);
 	fx_interim = Cvar_Get("om_fxinterim", "1", 0);
 	fx_enable = Cvar_Get("om_fx", "1", 0);
+	fx_viewflame = Cvar_Get("r_om_viewflame", "0", CVAR_ARCHIVE);
 	fx_slotstack = Cvar_Get("om_fxslotstack", "0", 0);
 	FX_ShotInit();
 
@@ -2271,6 +2739,8 @@ CLFX_Shutdown(void)
 void
 CLFX_ClearState(void)
 {
+	fx_viewjet_shot = -1;
+	fx_viewjet_drawn = false;
 	CLFX_Init();
 	FX_ClearRunning();
 	FX_ClearParticles();
@@ -2441,8 +2911,11 @@ CLFX_Frame(void)
 	FX_BeginScene();
 	FX_SubmitDecals(NULL, 0, 0);
 	FX_SubmitDebris();
+	FX_SubmitViewJet();
 	FX_SubmitParticles();
 	FX_SubmitChains();
+	FX_SubmitShopRing();
+	FX_SubmitIntercept();
 	CL_SoF_HoldNewLights(true);
 
 	steps = FX_AdvanceClock(&fx_now, ctime, dt, FX_Step);

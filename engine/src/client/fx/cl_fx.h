@@ -36,6 +36,7 @@ void CLFX_DeltaBegin(const entity_state_t *from, entity_state_t *to);
 void CLFX_DeltaEvent(entity_state_t *to, int i, int event, int parm);
 void CLFX_DeltaSlot(entity_state_t *to, int i, int value);
 const short *CLFX_StateSlots(const entity_state_t *s); /* 12 values or NULL */
+#define SOF_RF_SENTRY 0x02000000
 void CLFX_FrameParsed(void);          /* a new valid frame: dispatch entity events */
 
 /* per rendered frame (from CL_AddTEnts): free, submit, simulate */
@@ -62,6 +63,7 @@ qboolean CLFX_EntityTint(const entity_state_t *s, float tint[4]);
 void CLFX_MineLaserReset(void);
 void CLFX_MineLaserBegin(void);
 void CLFX_MineLaser(int entnum, const vec3_t start, const vec3_t end, float s);
+void CLFX_SurvivalZoneBeam(int entnum, const vec3_t start, const vec3_t end, float s);
 void CLFX_MineLaserEnd(void);
 
 /* renders the 3D view: through the SPEC-002 RenderFrame of the OpenMerc GL3

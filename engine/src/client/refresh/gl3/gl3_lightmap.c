@@ -319,6 +319,7 @@ GL3_LM_BuildPolygonFromSurface(gl3model_t *currentmodel, msurface_t *fa)
 
 		VectorCopy(normal, vert->normal);
 		vert->lightFlags = 0;
+		memset(vert->bevel, 0, sizeof(vert->bevel));
 	}
 }
 
@@ -459,14 +460,36 @@ LMStitchFace(const msurface_t *s)
 		!(s->texinfo->flags & (SURF_SKY | SURF_WARP | SURF_TRANS33 | SURF_TRANS66 | SURF_NODRAW | SOFSURF_ALPHA));
 }
 
+/* SPEC-410 snaps non-16 grids at the vertices, not at the fragment.
+   Interpolate those endpoints just like GL3_LM_BuildPolygonFromSurface. */
+static float
+LMEdgeCoord(const msurface_t *s, const lmedge_t *edge, int axis, float f)
+{
+	const float *v = s->texinfo->vecs[axis];
+	float a = floorf((DotProduct(edge->a, v) + v[3] - s->texturemins[axis]) / s->lmstep[axis]);
+	float b = floorf((DotProduct(edge->b, v) + v[3] - s->texturemins[axis]) / s->lmstep[axis]);
+	return a + f * (b - a);
+}
+
 /* bilinear position in the face's samples: the 4 samples and weights at p */
 static void
-LMTaps(const msurface_t *s, const vec3_t p, int idx[4], float w[4])
+LMTaps(const msurface_t *s, const lmedge_t *edge, const vec3_t p, int idx[4], float w[4])
 {
 	float u = (DotProduct(p, s->texinfo->vecs[0]) + s->texinfo->vecs[0][3] - s->texturemins[0]) / s->lmstep[0];
 	float v = (DotProduct(p, s->texinfo->vecs[1]) + s->texinfo->vecs[1][3] - s->texturemins[1]) / s->lmstep[1];
 	int x0, y0, x1, y1;
 	float fx, fy;
+
+	if (edge && (s->lmstep[0] != 16 || s->lmstep[1] != 16))
+	{
+		vec3_t d, r;
+		float f;
+		VectorSubtract(edge->b, edge->a, d);
+		VectorSubtract(p, edge->a, r);
+		f = DotProduct(r, d) / DotProduct(d, d); /* edges shorter than one unit were skipped */
+		if (s->lmstep[0] != 16) u = LMEdgeCoord(s, edge, 0, f);
+		if (s->lmstep[1] != 16) v = LMEdgeCoord(s, edge, 1, f);
+	}
 
 	u = Q_clamp(u, 0.0f, (float)(s->lmsize[0] - 1));
 	v = Q_clamp(v, 0.0f, (float)(s->lmsize[1] - 1));
@@ -890,6 +913,7 @@ GL3_LM_StitchSeams(gl3model_t *m)
 {
 	cvar_t *on = ri.Cvar_Get("r_om_lmstitch", "1", CVAR_ARCHIVE);
 	cvar_t *width = ri.Cvar_Get("r_om_lmstitch_width", "3", CVAR_ARCHIVE);
+	cvar_t *snap = ri.Cvar_Get("r_om_lmstitch_snap", "1", CVAR_ARCHIVE);
 	lmedge_t *ed;
 	lmpair_t *pairs = NULL;
 	int *corrfaces = NULL;
@@ -1019,8 +1043,8 @@ GL3_LM_StitchSeams(gl3model_t *m)
 							const byte *sa = A->samples + (size_t)ka * na * 3, *sb = B->samples + (size_t)kb * nb * 3;
 
 							VectorMA(ed[i].a, x, t, p);
-							LMTaps(A, p, ia, wa);
-							LMTaps(B, p, ib, wb);
+							LMTaps(A, snap->value ? &ed[i] : NULL, p, ia, wa);
+							LMTaps(B, snap->value ? &ed[j] : NULL, p, ib, wb);
 
 							for (q = 0; q < 4; q++)
 							{

@@ -74,7 +74,7 @@ typedef struct
 	/* native grid */
 	int lofs; /* offset of the face's samples in the native arrays (-1: not baked) */
 } face_t;
-typedef struct { float o[3], color[3], intensity, fade, n[3]; int cluster; int spot; float dir[3], stopdot, focus; } light_t;
+typedef struct { float o[3], color[3], intensity, fade, n[3]; int cluster; int spot; int falloff; float dir[3], stopdot, focus; } light_t;
 
 static unsigned char *bspdata;
 static long bsplen;
@@ -353,7 +353,7 @@ typedef struct
 {
 	char cls[64], target[64], targetname[64], sunv[64], suna[64], sunc[64];
 	float origin[3], fade, cone, focus, mangle[2], angle;
-	int hasorigin, hasmangle, hasangle, model;
+	int hasorigin, hasmangle, hasangle, model, falloff;
 } ent_t;
 
 static int parse_entities(const char *txt, ent_t **out)
@@ -377,6 +377,7 @@ static int parse_entities(const char *txt, ent_t **out)
 					if (!strcmp(key, "classname")) strncpy(cur->cls, tok, 63);
 					else if (!strcmp(key, "origin")) cur->hasorigin = sscanf(tok, "%f %f %f", &cur->origin[0], &cur->origin[1], &cur->origin[2]) == 3;
 					else if (!strcmp(key, "_fade") || !strcmp(key, "_wait")) { cur->fade = (float)atof(tok); if (cur->fade <= 0) cur->fade = 1; }
+					else if (!strcmp(key, "_falloff")) cur->falloff = atoi(tok);
 					else if (!strcmp(key, "_sun_vector")) strncpy(cur->sunv, tok, 63);
 					else if (!strcmp(key, "_sun_angle")) strncpy(cur->suna, tok, 63);
 					else if (!strcmp(key, "_sun_color")) strncpy(cur->sunc, tok, 63);
@@ -678,6 +679,7 @@ static void load_bsp(const char *map, const char *paks)
 				{
 					ent_t *e = &ents[j];
 					lt.fade = e->fade;
+					lt.falloff = e->falloff;
 					/* a light with a targetname is switchable: the compiler puts it in its own style
 					   block (32+), which is kept from the original; it must not be baked into style 0 */
 					switchable = e->targetname[0] != 0;
@@ -778,7 +780,14 @@ static int direct_terms(const float *p0, const float *n, uint32_t seed, float ou
 		float dv[3] = {lt->o[0] - p[0], lt->o[1] - p[1], lt->o[2] - p[2]}, dist = sqrtf(dot3(dv, dv)), cs, fall, tgt[3];
 		float axis = 1;
 		cs = dot3(dv, n) / (dist > 1e-3f ? dist : 1e-3f);
-		fall = lt->intensity - dist * lt->fade;
+		/* _falloff 0 is linear (reach = intensity / fade). 1 is 1/d, 2 is 1/d^2: jpn2's lobby
+		   ceiling is 15000-45000 with _falloff 2, and a linear reading of that floods every sample. */
+		if (lt->falloff >= 2)
+			fall = lt->intensity / (dist * dist > 1 ? dist * dist : 1);
+		else if (lt->falloff == 1)
+			fall = lt->intensity / (dist > 1 ? dist : 1);
+		else
+			fall = lt->intensity - dist * lt->fade;
 		if (cs <= 0 || fall <= 0) continue;
 		if (lt->spot)
 		{
@@ -1235,6 +1244,112 @@ static void clamp_rgb(float *c)
 
 /* ---------------- output ---------------- */
 
+/* empty samples take a nearby lit one, a few steps in (the corners of a face sit off the polygon) */
+static void fill_dilate(float *buf, const unsigned char *valid, int w, int h)
+{
+	unsigned char *v = xmalloc((size_t)w * h);
+	int round, y, x;
+	memcpy(v, valid, (size_t)w * h);
+	for (round = 0; round < 16; round++)
+	{
+		int changed = 0;
+		for (y = 0; y < h; y++)
+			for (x = 0; x < w; x++)
+			{
+				int i = y * w + x, k, n;
+				if (v[i]) continue;
+				n = -1;
+				if (x > 0 && v[i - 1]) n = i - 1;
+				else if (x + 1 < w && v[i + 1]) n = i + 1;
+				else if (y > 0 && v[i - w]) n = i - w;
+				else if (y + 1 < h && v[i + w]) n = i + w;
+				if (n < 0) continue;
+				for (k = 0; k < 3; k++) buf[i * 3 + k] = buf[n * 3 + k];
+				v[i] = 1;
+				changed = 1;
+			}
+		if (!changed) break;
+	}
+	free(v);
+}
+
+/* one face at half its sample step (16 -> 8, 32 -> 16). NULL for a lamp face, a
+   switchable face, or a grid the atlas cannot hold. lamp_out, when set, receives the
+   point and spot direct on the same grid (the bulbs a live lamp replaces). */
+static unsigned char *bake_half_face(const face_t *f, int face, const float *BN, const double *w2, int *w, int *h,
+                                     unsigned char **lamp_out)
+{
+	float lss, lst, *accu, *laccu;
+	unsigned char *vv, *rgb, *lamp;
+	int x, y, a, b, k2, n;
+	const int ss = 2;
+	if (lamp_out) *lamp_out = NULL;
+	if (f->nstyles != 1) return NULL;
+	if (texinfos[f->texinfo].flags & SURF_LIGHT) return NULL;
+	if (f->scs < 1 || f->sct < 1 || f->ext[0] < 0 || f->ext[1] < 0) return NULL;
+	lss = 8.0f * f->scs;
+	lst = 8.0f * f->sct;
+	*w = (int)(f->ext[0] / lss) + 1;
+	*h = (int)(f->ext[1] / lst) + 1;
+	if (*w < 1 || *h < 1 || *w >= 1024 || *h > 512) return NULL;
+	n = *w * *h;
+	accu = xmalloc(sizeof(float) * (size_t)n * 3);
+	laccu = xmalloc(sizeof(float) * (size_t)n * 3);
+	vv = xmalloc((size_t)n);
+	for (y = 0; y < *h; y++)
+		for (x = 0; x < *w; x++)
+		{
+			float sum[3] = {0, 0, 0}, bulb[3] = {0, 0, 0}, p[3], bn[3];
+			int nv = 0, i = y * *w + x;
+			for (a = 0; a < ss; a++)
+				for (b = 0; b < ss; b++)
+				{
+					float t[ND][3], td[ND][3];
+					float s0 = f->mins[0] + lss * (x + ((b + 0.5f) / ss - 0.5f));
+					float tt0 = f->mins[1] + lst * (y + ((a + 0.5f) / ss - 0.5f));
+					uint32_t seed = hash32((uint32_t)(face * 9176 + i * 13 + a * ss + b));
+					face_point(f, s0, tt0, p);
+					if (!direct_terms(p, f->normal, seed, t, 1, td)) continue;
+					sample_native(BN, f, p, bn);
+					for (k2 = 0; k2 < 3; k2++)
+					{
+						sum[k2] += (float)(w2[0] * t[0][k2] + w2[1] * t[1][k2] + w2[2] * t[2][k2] + w2[3] * t[3][k2] +
+						                   w2[4] * t[4][k2] + w2[TB] * bn[k2]);
+						bulb[k2] += (float)(w2[0] * t[0][k2] + w2[4] * t[4][k2]);
+					}
+					nv++;
+				}
+			vv[i] = nv > 0;
+			if (nv)
+			{
+				for (k2 = 0; k2 < 3; k2++)
+				{
+					accu[i * 3 + k2] = sum[k2] / nv;
+					laccu[i * 3 + k2] = bulb[k2] / nv;
+				}
+				clamp_rgb(accu + i * 3);
+				clamp_rgb(laccu + i * 3);
+			}
+			else for (k2 = 0; k2 < 3; k2++) accu[i * 3 + k2] = laccu[i * 3 + k2] = 0;
+		}
+	fill_dilate(accu, vv, *w, *h);
+	fill_dilate(laccu, vv, *w, *h);
+	free(vv);
+	rgb = xmalloc((size_t)n * 3);
+	lamp = xmalloc((size_t)n * 3);
+	for (x = 0; x < n * 3; x++)
+	{
+		float v = accu[x] + 0.5f, u = laccu[x] + 0.5f;
+		rgb[x] = (unsigned char)(v < 0 ? 0 : (v > 255 ? 255 : v));
+		lamp[x] = (unsigned char)(u < 0 ? 0 : (u > 255 ? 255 : u));
+	}
+	free(accu);
+	free(laccu);
+	if (lamp_out) *lamp_out = lamp;
+	else free(lamp);
+	return rgb;
+}
+
 static void write_header(FILE *f, int n) { fwrite("OMLM", 1, 4, f); fwrite(&n, 4, 1, f); }
 
 static void write_face(FILE *f, int fi, int w, int h, float lss, float lst, const float *rgb)
@@ -1514,8 +1629,10 @@ int main(int argc, char **argv)
 		   (switchable lights), lamp faces and brush-model faces keep their original lightmaps */
 		if (opt_ls < 0)
 		{
-			int lo, ll, s, nemis = 0;
+			int lo, ll, s, nemis = 0, fi, nfine = 0;
 			unsigned char *dlx;
+			unsigned char **hrgb, **hlamp;
+			int *hw, *hh;
 			lo = lump(7, &ll);
 			dlx = xmalloc(ll);
 			memset(dlx, 128, ll); /* no direction where nothing was baked */
@@ -1538,11 +1655,32 @@ int main(int argc, char **argv)
 				}
 			}
 
+			/* half the luxel step, kept after the native lump. A face the atlas cannot hold stays on the native grid. */
+			hrgb = xmalloc(sizeof(unsigned char *) * nbfaces);
+			hlamp = xmalloc(sizeof(unsigned char *) * nbfaces);
+			hw = xmalloc(sizeof(int) * nbfaces);
+			hh = xmalloc(sizeof(int) * nbfaces);
+			memset(hrgb, 0, sizeof(unsigned char *) * nbfaces);
+			memset(hlamp, 0, sizeof(unsigned char *) * nbfaces);
+			t0 = omp_get_wtime();
+#pragma omp parallel for schedule(dynamic, 2) reduction(+ : nfine)
+			for (fi = 0; fi < nbfaces; fi++)
+			{
+				int w, h;
+				unsigned char *rgb = bake_half_face(&faces[bfaces[fi]], bfaces[fi], BN, w2, &w, &h, &hlamp[fi]);
+				hrgb[fi] = rgb;
+				if (!rgb) continue;
+				hw[fi] = w;
+				hh[fi] = h;
+				nfine++;
+			}
+			printf("half step: %d faces  [%.2f s]\n", nfine, omp_get_wtime() - t0);
+
 			if (outfile)
 			{
 				/* the cache file, renamed into place only when complete */
 				char tmp[1100];
-				int ver = 2;
+				int ver = 4;
 				uint32_t h[2] = {(uint32_t)oldhash, (uint32_t)(oldhash >> 32)};
 				FILE *of;
 
@@ -1555,11 +1693,28 @@ int main(int argc, char **argv)
 				fwrite(h, 4, 2, of);
 				fwrite(bspdata + lo, 1, ll, of);
 				fwrite(dlx, 1, ll, of); /* light directions, same layout */
+				fwrite(&nfine, 4, 1, of);
+				for (fi = 0; fi < nbfaces; fi++)
+				{
+					int face;
+					if (!hrgb[fi]) continue;
+					face = bfaces[fi];
+					fwrite(&face, 4, 1, of);
+					fwrite(&hw[fi], 4, 1, of);
+					fwrite(&hh[fi], 4, 1, of);
+					fwrite(hrgb[fi], 1, (size_t)hw[fi] * hh[fi] * 3, of);
+					fwrite(hlamp[fi], 1, (size_t)hw[fi] * hh[fi] * 3, of); /* point+spot direct, same grid */
+				}
 				if (fclose(of) != 0) { fprintf(stderr, "cannot write %s\n", tmp); remove(tmp); return 1; }
 				remove(outfile);
 				if (rename(tmp, outfile) != 0) { fprintf(stderr, "cannot rename %s\n", tmp); remove(tmp); return 1; }
-				printf("wrote %s (%d bytes of lighting, %d lamp faces kept original)\n", outfile, ll, nemis);
+				printf("wrote %s (%d bytes of lighting, %d lamp faces kept original, %d faces at half step)\n", outfile, ll, nemis, nfine);
 			}
+			for (fi = 0; fi < nbfaces; fi++) { free(hrgb[fi]); free(hlamp[fi]); }
+			free(hrgb);
+			free(hlamp);
+			free(hw);
+			free(hh);
 
 			if (opt_outbsp)
 			{

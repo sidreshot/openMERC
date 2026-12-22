@@ -33,6 +33,8 @@
 
 #include "header/local.h"
 
+void GL3_DynLamps_Load(const char *ents, int entlen, const byte *lights, int lightlen);
+
 enum { MAX_MOD_KNOWN = 512 };
 
 YQ2_ALIGNAS_TYPE(int) static byte mod_novis[MAX_MAP_LEAFS / 8];
@@ -562,6 +564,10 @@ Mod_LoadFaces(gl3model_t *loadmodel, byte *mod_base, lump_t *l)
 		}
 	}
 
+	/* half-step lightmaps from a version-3 re-bake, before the seam stitch reads the samples */
+	extern void GL3_Relight_FineFaces(gl3model_t *mod);
+	GL3_Relight_FineFaces(loadmodel);
+
 	/* OpenMerc GFX-modern r_om_lmstitch: the borders of coplanar faces' lightmaps made to agree first */
 	GL3_LM_StitchSeams(loadmodel);
 
@@ -868,6 +874,9 @@ Mod_LoadBrushModel(gl3model_t *mod, void *buffer, int modfilelen)
 		GL3_LShadow_LoadMap(mod, (const char *)(mod_base + h46->lumps[LUMP_ENTITIES].fileofs),
 			h46->lumps[LUMP_ENTITIES].filelen, mod_base + h46->lumps[LUMP_LIGHTS].fileofs,
 			h46->lumps[LUMP_LIGHTS].filelen);
+		GL3_DynLamps_Load((const char *)(mod_base + h46->lumps[LUMP_ENTITIES].fileofs),
+			h46->lumps[LUMP_ENTITIES].filelen, mod_base + h46->lumps[LUMP_LIGHTS].fileofs,
+			h46->lumps[LUMP_LIGHTS].filelen);
 		/* GFX-modern r_om_rain: maps whose entities speak of rain */
 		GL3_Weather_MapLoad((const char *)(mod_base + h46->lumps[LUMP_ENTITIES].fileofs), h46->lumps[LUMP_ENTITIES].filelen);
 		GL3_Mirror_MapLoad();
@@ -879,12 +888,14 @@ Mod_LoadBrushModel(gl3model_t *mod, void *buffer, int modfilelen)
 	else
 	{
 		GL3_Fog_FreeRegions();
+		GL3_DynLamps_Load(NULL, 0, NULL, 0);
 	}
 }
 
 static void
 Mod_Free(gl3model_t *mod)
 {
+	free(mod->cliffShift);
 	Hunk_Free(mod->extradata);
 	memset(mod, 0, sizeof(*mod));
 }

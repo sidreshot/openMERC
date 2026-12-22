@@ -39,6 +39,7 @@ typedef struct gl3_3D_vtx_s {
 	float lmTexCoord[2]; // lightmap texture coordinate (sometimes unused)
 	vec3_t normal;
 	GLuint lightFlags; // bit i set means: dynlight i affects surface
+	byte bevel[4]; // packed distances to convex sides, zero for absent edges
 } gl3_3D_vtx_t;
 
 // used for vertex array elements when drawing models
@@ -135,6 +136,7 @@ typedef struct model_s
 
 	int numvertexes;
 	mvertex_t *vertexes;
+	vec3_t *cliffShift; /* render-only offsets by shared BSP vertex, world only */
 
 	int numedges;
 	medge_t *edges;

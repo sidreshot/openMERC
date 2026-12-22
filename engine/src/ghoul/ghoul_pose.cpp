@@ -184,6 +184,11 @@ bool Inst::EvalPose(float t, Pose &p) const
 	}
 	if (!PoseAtFraction(Fraction(t), p))
 		return false;
+	if (rag && rag->frame < p.file->frames) {
+		p.fp = FramePair();
+		p.fp.a = p.fp.b = p.dominant = rag->frame;
+		return true;
+	}
 	lastEvalT = t;
 	if (xfStart == -2.0f)
 		xfStart = t;
@@ -213,6 +218,12 @@ bool Inst::BoltModel(const Pose &p, int bolt, Matrix4 &out) const
 	if (node < 0)
 		return false;
 	p.file->NodeMatrixPose(p.file->nodes[node], p.fp, out);
+	if (rag) {
+		RagPose::Skin skin(*rag);
+		int link = skin.Part(p.file->nodes[node].nameUpper);
+		for (int k=0;k<4;k++) skin.Transform(link,Vec3(out.m[k]),k!=3).Store(out.m[k]);
+		out.flags = 0;
+	}
 	p.file->usedNodes[node] = 1;
 	return true;
 }
@@ -392,12 +403,15 @@ void Inst::CollectEvents(float t, std::vector<QueuedEvent> &q, const Matrix4 *ro
 		float span = r - std::floor(r0);
 		if (span > 2.0f)
 			span = 2.0f;
-		float lo = Frac(r0) * D * 1000.0f;
+		// Only the new gunsmith speed ties insert/sound notes to animation
+		// phase. Preserve SPEC-012's unscaled key times at all stock speeds.
+		const float keyDuration = speed == 13 ? D / SpeedMultiplier(speed) : D;
+		float lo = Frac(r0) * keyDuration * 1000.0f;
 		int eos = obj->FindNote("EOS");
 		const GhbSequence &s = *p.seq;
 		for (;;)
 		{
-			float hi = span * D * 1000.0f;
+			float hi = span * keyDuration * 1000.0f;
 			for (uint32_t k : s.keysByTime)
 			{
 				const GhbEvent &ev = s.events[k];

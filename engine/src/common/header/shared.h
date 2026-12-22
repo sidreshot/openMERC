@@ -798,12 +798,20 @@ typedef struct
 #define RF_SHELL_DOUBLE 0x00010000          /* 65536 */
 #define RF_SHELL_HALF_DAM 0x00020000
 #define RF_USE_DISGUISE 0x00040000
+#define RF_OM_SENTRY 0x00080000 /* renderer-local, not the SoF packet bit */
+#define RF_OM_ARMORY 0x00100000
+#define RF_OM_BRASS 0x00200000 /* local FX only */
 
 /* player_state_t->refdef flags */
 #define RDF_UNDERWATER 1            /* warp the screen as apropriate */
 #define RDF_NOWORLDMODEL 2          /* used for player configuration screen */
 #define RDF_IRGOGGLES 4
 #define RDF_UVGOGGLES 8
+/* Local view -> renderer only. Never stored in the network playerstate. */
+#define RDF_MIST_SHIFT 8
+#define RDF_MIST_MASK (255 << RDF_MIST_SHIFT)
+#define RDF_NIGHT_SHIFT 16
+#define RDF_NIGHT_MASK (255 << RDF_NIGHT_SHIFT)
 
 /* muzzle flashes / player effects */
 #define MZ_BLASTER 0

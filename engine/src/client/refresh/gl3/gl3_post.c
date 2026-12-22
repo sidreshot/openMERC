@@ -45,6 +45,13 @@
 
 gl3post_t gl3post;
 
+static cvar_t *r_om_ssgi, *r_om_ssgi_fog, *giPreset;
+static cvar_t *r_om_softtone, *r_om_shadow_chroma;
+#ifndef YQ2_GL3_GLES3
+static cvar_t *r_om_air_auto, *r_om_air_natural, *r_om_air_env;
+static float airSkyLuma = -1;
+static qboolean SkyPaintedSun(vec3_t dir, vec3_t color);
+#endif
 static cvar_t *r_om_bloom, *r_om_bloom_threshold, *r_om_bloom_intensity, *r_om_bloom_radius;
 static cvar_t *r_om_bloom_surfscale, *r_om_bloom_ghoulmin, *r_om_bloom_fullbright, *r_om_bloom_fx;
 static cvar_t *r_om_bloom_fromscene, *r_om_softparticles, *r_om_softparticles_dist;
@@ -62,6 +69,7 @@ static void BeamShutdown(void);
 static qboolean SSAOWanted(void);
 static void SSAOShutdown(void);
 static qboolean ssaomark; /* r_om_ssao runs this view: the weapon is marked in the stencil */
+static qboolean ssaodone; /* applied once, before smoke; the later call is a no-op */
 static qboolean SSRWanted(void);
 static void SSRShutdown(void);
 static void FxaaShutdown(void);
@@ -112,6 +120,7 @@ static struct
 	GLint lum_tex, lum_rect, exp_lum, exp_prev, exp_params, exp_rect, exp_neutral;
 
 	qboolean bound, bloomthis, depthcopied;
+	qboolean radialComposited; /* only subtract fog that was actually drawn */
 	qboolean tinthandled; /* r_om_hitfx: the composite drew the game's screen tint this frame */
 	qboolean nvhandled;   /* r_om_nightvision: the composite drew the night vision this frame */
 	float nvon;           /* the time night vision came on (0 = off) */
@@ -962,7 +971,7 @@ static const char *post_comp_fs =
 	"uniform int hdr;\n"     /* r_om_hdr: exposure and the filmic curve */
 	"uniform float saturation;\n"
 	"uniform vec4 grade;\n"  /* -, shadow gamma, brightness, r_om_overbright (linear) */
-	"uniform vec4 omTune;\n" /* x gamma, y film shoulder. File defaults 2.2 and 0.6. */
+	"uniform vec4 omTune;\n" /* x gamma, y film shoulder, z soft tone strength, w shadow desaturation */
 	/* r_om_look (gl3_look.c): the picture graded in float instead of SoF's 8-bit colour table */
 	"uniform int look;\n"
 	"uniform vec4 look0;\n"  /* exposure (EV), contrast, camera saturation, camera share (r_om_camera) */
@@ -1004,6 +1013,17 @@ static const char *post_comp_fs =
 	"vec3 LensScene(vec2 tuv)\n"
 	"{\n"
 	"	vec3 c = texture(scene, tuv).rgb;\n"
+	/* Keep fine relief under the softer curve. Limit the gain at silhouettes;
+	   sample before bloom, never sharpen the blurred frame or an adjacent view. */
+	"	if (look != 0 && omTune.z > 0.0) {\n"
+	"		vec2 px = 1.0 / vec2(textureSize(scene, 0));\n"
+	"		vec2 lo = max(rect.xy + 0.5*px, tuv - px);\n"
+	"		vec2 hi = min(rect.xy + rect.zw - 0.5*px, tuv + px);\n"
+	"		vec3 sum = texture(scene, vec2(lo.x, tuv.y)).rgb + texture(scene, vec2(hi.x, tuv.y)).rgb\n"
+	"		         + texture(scene, vec2(tuv.x, lo.y)).rgb + texture(scene, vec2(tuv.x, hi.y)).rgb;\n"
+	"		float y = Luma(c), detail = y - 0.25*Luma(sum);\n"
+	"		c *= 1.0 + 0.22*omTune.z * detail / (0.10 + abs(y) + 4.0*abs(detail));\n"
+	"	}\n"
 	"	if (lens.x <= 0.0) return c;\n"
 	"	vec2 dv = (vuv - 0.5) * vec2(lens.w, 1.0);\n"
 	"	vec2 o = (vuv - 0.5) * dot(dv, dv) * lens.x * 0.012 * rect.zw;\n"
@@ -1181,6 +1201,13 @@ static const char *post_comp_fs =
 	/* the scene is display-encoded: to linear, exposure (auto, grade, menu brightness) */
 	"	float gam = max(omTune.x, 0.001);\n"
 	"	vec3 l = pow(max(c, vec3(0.0)), vec3(gam)) * autoexp * exp2(look0.x) * grade.w;\n"
+	/* Compress strong lights before the camera clips them. Scale all channels
+	   together, preserving their ratios and unit slope at the knee. */
+	"	if (omTune.z > 0.0) {\n"
+	"		float peak = max(max(l.r, l.g), l.b);\n"
+	"		float excess = max(peak - 0.32, 0.0);\n"
+	"		l *= (0.32 + excess / (1.0 + 0.42*omTune.z*excess)) / max(peak, 0.32);\n"
+	"	}\n"
 	/* the plain picture: the shoulder curve */
 	"	vec3 p = Shoulder(max(mix(vec3(Luma(l)), l, look2.x), vec3(0.0)));\n"
 	/* the camera: white balance, saturation, contrast around mid grey, the filmic curve */
@@ -1193,6 +1220,9 @@ static const char *post_comp_fs =
 	"	cw = mix(Shoulder(w), cw, smoothstep(0.008, 0.12, Luma(w)));\n"
 	"	l = (look0.w > 0.0) ? mix(p, cw, look0.w) : p;\n"
 	"	vec3 d = pow(l, vec3(1.0 / gam));\n"
+	/* Lift low tones, not black. Leave headroom for saturated colours. */
+	"	if (omTune.z > 0.0)\n"
+	"		d *= 1.0 + 0.30*omTune.z * (1.0 - smoothstep(0.05, 0.55, Luma(d))) * (1.0 - max(max(d.r,d.g),d.b));\n"
 	/* the menu's gamma, contrast and brightness as SoF's colour table had them (SPEC-413 В§9), in float: v^(1-g), an S
 	   curve of power k around the middle, an offset */
 	"	d = pow(max(d, vec3(0.0)), vec3(look2.a));\n"
@@ -1201,12 +1231,24 @@ static const char *post_comp_fs =
 	   into grey; SoF's table added it to the texture and the light separately) */
 	"	d = 0.5 + 0.5 * sign(d - 0.5) * e;\n"
 	"	d = clamp(d + look4.w * (1.0 - d) * smoothstep(0.0, 0.2, d) * 2.0, 0.0, 1.0);\n"
+#ifndef YQ2_GL3_GLES3
+	/* A bright single-channel signal can have low luma. Protect it by peak instead. */
+	"	if (omTune.w > 0.0) {\n"
+	"		float peak = max(max(d.r, d.g), d.b);\n"
+	"		float shade = 1.0 - smoothstep(0.12, 0.62, peak);\n"
+	"		d = mix(d, vec3(Luma(d)), 0.45 * omTune.w * look0.w * shade);\n"
+	"	}\n"
+#endif
 	"	if (look3.w > 0.0) d = mix(d, Lut(d, look4.y), look3.w);\n"
 	"	vec2 v = (vuv - 0.5) * vec2(look4.x, 1.0);\n"
 	"	d *= 1.0 - look3.x * smoothstep(0.25, 0.95, length(v));\n"
 	/* film grain, stronger in the dark, and a dither against banding in the deep shadows */
 	"	float g = Hash(gl_FragCoord.xy + fract(look3.z * 7.13) * 512.0) - 0.5;\n"
-	"	d += g * (look3.y * (1.0 - 0.6 * Luma(d)) + 1.0 / 255.0);\n"
+	"	if (omTune.z > 0.0) {\n"
+	/* Spatial, one-level dither instead of reinforcing the animated grain. */
+	"		float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;\n"
+	"		d += g * look3.y * (1.0 - 0.6 * Luma(d)) + noise / 255.0;\n"
+	"	} else d += g * (look3.y * (1.0 - 0.6 * Luma(d)) + 1.0 / 255.0);\n"
 	"	return clamp(d, 0.0, 1.0);\n"
 	"}\n"
 	"void main()\n"
@@ -1931,7 +1973,14 @@ GL3_Post_Init(void)
 #ifdef YQ2_GL3_GLES3
 	ri.Cvar_Get("r_om_preset", "1", CVAR_ARCHIVE);
 #else
-	ri.Cvar_Get("r_om_preset", "0", CVAR_ARCHIVE);
+	giPreset = ri.Cvar_Get("r_om_preset", "0", CVAR_ARCHIVE);
+	r_om_air_auto = ri.Cvar_Get("r_om_air_auto", "-1", CVAR_ARCHIVE);
+	r_om_air_natural = ri.Cvar_Get("r_om_air_natural", "-1", CVAR_ARCHIVE);
+	r_om_air_env = ri.Cvar_Get("r_om_air_env", "-1", CVAR_ARCHIVE);
+	r_om_softtone = ri.Cvar_Get("r_om_softtone", "-1", CVAR_ARCHIVE);
+	r_om_shadow_chroma = ri.Cvar_Get("r_om_shadow_chroma", "-1", CVAR_ARCHIVE);
+	r_om_ssgi = ri.Cvar_Get("r_om_ssgi", "0", CVAR_ARCHIVE);
+	r_om_ssgi_fog = ri.Cvar_Get("r_om_ssgi_fog", "1", CVAR_ARCHIVE);
 #endif
 	r_om_postaa = ri.Cvar_Get("r_om_postaa", "2", CVAR_ARCHIVE); /* the post antialiasing r_om_fxaa runs: 1 FXAA, 2 SMAA 1x (r_om_aa is the anti-aircraft weather) */
 	r_om_gputime = ri.Cvar_Get("r_om_gputime", "0", 0);
@@ -2032,6 +2081,7 @@ GL3_Post_BeginView(int x, int y, int w, int h)
 
 	gl3post.active = gl3post.bloom = gl3post.soft = gl3post.volfog = false;
 	P.bound = P.depthcopied = P.depthfinal = P.watercopied = false;
+	P.radialComposited = false;
 	P.tinthandled = false;
 	P.nvhandled = false;
 
@@ -2046,6 +2096,7 @@ GL3_Post_BeginView(int x, int y, int w, int h)
 
 	gl3_drawsamples = windowsamples; /* the window, unless the post path binds its own framebuffer below */
 	ssaomark = false;
+	ssaodone = false;
 	BeamsBeginView();
 
 	if (P.failed || !r_om_bloom || (r_newrefdef.rdflags & RDF_NOWORLDMODEL) || !gl3_worldmodel)
@@ -2060,7 +2111,7 @@ GL3_Post_BeginView(int x, int y, int w, int h)
 	ssao = SSAOWanted() && !nv;
 
 	if (!bloom && !soft && !volfog && !beams && !ssao && !HDRWanted() && !(SSRWanted() && !nv) &&
-		!r_om_post_debug->value)
+		!(r_newrefdef.rdflags & RDF_MIST_MASK) && !r_om_post_debug->value)
 	{
 		return false;
 	}
@@ -4524,7 +4575,15 @@ GL3_Post_EndView(void)
 		glUniform4f(P.comp_grade, 0.0f, Q_max(0.3f, Q_min(r_om_hdr_shadows->value, 2.0f)),
 			Q_max(0.1f, r_om_hdr_brightness->value), ob);
 		GL3_FxCfg_Ensure();
-		glUniform4f(P.comp_tune, OM_FxCfg_Live("hdr_gamma"), OM_FxCfg_Live("hdr_shoulder"), 0.0f, 0.0f);
+		float tone = 0.0f, chroma = 0.0f;
+		if (giPreset && (giPreset->value == 0 || giPreset->value == 3))
+		{
+			if (r_om_softtone->value >= 1 || (r_om_softtone->value < 0 && giPreset->value == 3))
+				tone = r_om_softtone->value >= 2 ? 1.65f : 1.0f;
+			chroma = r_om_shadow_chroma->value < 0 ? (giPreset->value == 3 ? 1.0f : 0.0f) :
+				Q_clamp(r_om_shadow_chroma->value, 0.0f, 1.0f);
+		}
+		glUniform4f(P.comp_tune, OM_FxCfg_Live("hdr_gamma"), OM_FxCfg_Live("hdr_shoulder"), tone, chroma);
 	}
 	if (hdr)
 	{
@@ -4670,6 +4729,9 @@ PostNoiseShutdown(void)
 
 static cvar_t *r_om_volfog, *r_om_volfog_quality, *r_om_volfog_intensity, *r_om_volfog_overlaydim;
 static cvar_t *r_om_volfog_shafts, *r_om_volfog_noise, *r_om_volfog_half;
+#ifndef YQ2_GL3_GLES3
+static cvar_t *r_om_local_air;
+#endif
 
 static struct
 {
@@ -4680,6 +4742,9 @@ static struct
 	GLuint halftex, halffbo;   /* the fog at half size (r_om_volfog_half) */
 	int hw, hh;
 	qboolean marched; /* GL3_Post_VolFogMarch filled halftex this view */
+#ifndef YQ2_GL3_GLES3
+	int airFirst, airCount;
+#endif
 	float vr[VOLFOG_MAXREGIONS * 32];
 } V;
 
@@ -4786,6 +4851,76 @@ static const char *volfog_fs =
 	"		vec3 tf = max(ta, tb);\n"
 	"		float t0 = max(max(tn.x, tn.y), max(tn.z, 0.0));\n"
 	"		float t1 = min(min(tf.x, tf.y), min(tf.z, tmax));\n"
+#ifndef YQ2_GL3_GLES3
+	/* Negative height flags belong to the local air boxes, never BSP fog. */
+	"		if (a1.w < 0.0) {\n"
+	"			if (t1 <= t0) continue;\n"
+	"			float ds = (t1-t0)/float(steps), sum = 0.0;\n"
+	"			for (int s=0; s<steps; ++s) {\n"
+	"				vec3 p = ro + rd*(t0+(float(s)+jit)*ds);\n"
+	"				vec3 q = (p-a0.xyz)/(a1.xyz-a0.xyz);\n"
+	"				vec3 drift = vec3(-4.0,2.0,0.7)*eye.w;\n"
+	"				float d;\n"
+	"				if (a1.w == -1.0) {\n"
+	"					vec2 edge = smoothstep(vec2(0.0),vec2(0.19),min(q.xy,1.0-q.xy));\n"
+	"					float n = vnoise((p+drift)*vec3(0.017,0.012,0.035));\n"
+	"					d = edge.x*edge.y*(1.0-q.z)*(1.0-q.z)*smoothstep(0.18,0.78,n);\n"
+	/* Sheltered tunnel: clear foreground, no moving banks at the feet. */
+	"				} else if (a1.w == -8.0) {\n"
+	"					vec2 edge = smoothstep(vec2(0.0),vec2(0.24),min(q.xy,1.0-q.xy));\n"
+	"					d = edge.x*edge.y*(1.0-q.z)*smoothstep(96.0,320.0,t0+(float(s)+jit)*ds);\n"
+	"				} else if (a1.w == -2.0) {\n"
+	"					float h = 1.0-q.z;\n"
+	"					vec2 axis = vec2(a1.x-8.0-48.0*h,(a0.y+a1.y)*0.5);\n"
+	"					d = (1.0-smoothstep(0.1,1.0,length(p.xy-axis)/(10.0+56.0*h)))*q.z;\n"
+	"					d *= 0.5+vnoise((p+drift)*0.052);\n"
+	"				} else if (a1.w == -5.0) {\n"
+	"					float radius = mix(1.0,0.16,q.z);\n"
+	"					vec2 apex = (vr[i*8+3].xy-a0.xy)/(a1.xy-a0.xy);\n"
+	"					vec2 axis = mix(vec2(0.5),apex,q.z);\n"
+	"					d = (1.0-smoothstep(0.1,1.0,length(q.xy-axis)*2.0/radius))*q.z;\n"
+	"					d *= 0.5+vnoise((p+drift)*0.052);\n"
+	/* Distance to the whole diffuser, not a spot at its centre. Expand the
+	   soft edge with distance and lose brightness before reaching the floor. */
+	"				} else if (a1.w == -7.0) {\n"
+	"					vec4 lamp = vr[i*8+3];\n"
+	"					vec2 centre = mix((a0.xy+a1.xy)*0.5,lamp.xy,q.z);\n"
+	"					vec2 gap = max(abs(p.xy-centre)-lamp.zw,vec2(0.0));\n"
+	"					float blur = 7.0+(1.0-q.z)*(a1.x-a0.x)*0.42;\n"
+	"					vec2 edge = smoothstep(vec2(0.0),vec2(0.23),min(q.xy,1.0-q.xy));\n"
+	"					d = edge.x*edge.y*(1.0-smoothstep(0.0,blur,length(gap)))*q.z*q.z*q.z;\n"
+	"					d *= 0.80+0.4*vnoise((p+drift)*0.052);\n"
+	"				} else if (a1.w == -6.0) {\n"
+	"					vec3 face = vr[i*8+3].xyz;\n"
+	"					vec2 seed = mix(a1.xy,a0.xy,step(vec2(0.0),face.xy));\n"
+	"					float run = dot(p.xy-seed,face.xy);\n"
+	"					float span = dot(a1.xy-a0.xy,abs(face.xy));\n"
+	"					vec2 pane = vec2(face.x==0.0?p.x-a0.x:p.y-a0.y,p.z-a1.z+face.z+0.70*run);\n"
+	"					vec2 border = min(pane,vec2(face.x==0.0?a1.x-a0.x:a1.y-a0.y,face.z)-pane);\n"
+	"					vec2 bar = abs(fract(pane/32.0)-0.5);\n"
+	"					d = smoothstep(0.0,12.0,min(border.x,border.y))*smoothstep(0.0,0.70,1.0-run/span);\n"
+	"					d *= (1.0-0.65*smoothstep(0.26,0.5,max(bar.x,bar.y)))*(0.55+vnoise((p+drift)*0.029));\n"
+	"				} else {\n"
+	/* Back-project to the panes. Fade the mullions and the shaft before the trailers. */
+	"					bool side = a1.w == -4.0;\n"
+	"					float run = side ? p.y-a0.y : a1.x-p.x;\n"
+	"					vec2 pane = vec2(side ? p.x-a0.x : p.y-a0.y,p.z-a1.z+64.0+0.70*run);\n"
+	"					vec2 border = min(pane,vec2(256.0,64.0)-pane);\n"
+	"					vec2 bar = abs(fract(pane/32.0)-0.5);\n"
+	"					d = smoothstep(0.0,12.0,min(border.x,border.y))*smoothstep(0.0,0.70,side ? 1.0-q.y : q.x);\n"
+	"					d *= 1.0-0.65*smoothstep(0.26,0.5,max(bar.x,bar.y));\n"
+	"					d *= 0.55+vnoise((p+drift)*0.029);\n"
+	"				}\n"
+	"				sum += d;\n"
+	"			}\n"
+	"			float phase = a1.w <= -3.0 ? max(0.0,(a1.w == -4.0 ? -rd.y : rd.x)*0.82+rd.z*0.57) : 0.0;\n"
+	"			if (a1.w == -5.0 || a1.w == -7.0 || a1.w == -8.0) phase = 0.0;\n"
+	"			if (a1.w == -6.0) phase = max(0.0,-dot(rd.xy,vr[i*8+3].xy)*0.82+rd.z*0.57);\n"
+	"			float al = a2.w*(1.0+0.63*phase*phase)*(1.0-exp(-a0.w*ds*sum));\n"
+	"			acc += T*al*a2.rgb; T *= 1.0-al;\n"
+	"			continue;\n"
+	"		}\n"
+#endif
 	"		for (int k = 0; k < 5; k++)\n"
 	"		{\n"
 	"			vec4 pl = vr[i * 8 + 3 + k];\n"
@@ -4849,15 +4984,68 @@ VolFogCvars(void)
 		r_om_volfog_shafts = ri.Cvar_Get("r_om_volfog_shafts", "1", CVAR_ARCHIVE);
 		r_om_volfog_noise = ri.Cvar_Get("r_om_volfog_noise", "0.25", CVAR_ARCHIVE);
 		r_om_volfog_half = ri.Cvar_Get("r_om_volfog_half", "1", CVAR_ARCHIVE);
+#ifndef YQ2_GL3_GLES3
+		r_om_local_air = ri.Cvar_Get("r_om_local_air", "0", CVAR_ARCHIVE);
+#endif
 	}
 }
+
+#ifndef YQ2_GL3_GLES3
+#include "gl3_air.h"
+
+/* This map has no region fog. Use the existing depth-limited march, not
+   a second atmosphere over the radial or authored region passes. */
+static qboolean
+LocalAirWanted(void)
+{
+	return r_om_local_air->value > 0 && (giPreset->value == 0 || giPreset->value == 3) &&
+		gl3_worldmodel && !Q_stricmp(gl3_worldmodel->name, "maps/dm/nycctf1.bsp");
+}
+
+static int
+LocalAirBoxes(void)
+{
+	/* min, extinction; max, shape; tint, maximum opacity. The two h_light5
+	   downlights at the shutters and three banks of w_win2 warehouse panes. */
+	static const float boxes[][12] = {
+		{ 512, 1536, 0, .006f, 896, 2032, 64, -1, .48f, .52f, .58f, .35f },
+		{ 752, 1528, 0, .011f, 896, 1672, 192, -2, 1, .76f, .42f, .42f },
+		{ 752, 1784, 0, .011f, 896, 1928, 192, -2, 1, .76f, .42f, .42f },
+		{ 864, -576, 80, .008f, 1072, -320, 296, -3, 1, .83f, .57f, .33f },
+		{ 864, -192, 80, .008f, 1072, 64, 296, -3, 1, .83f, .57f, .33f },
+		{ 640, -768, 64, .007f, 896, -528, 296, -4, 1, .83f, .57f, .30f }
+	};
+	int n = 0;
+	for (int i = 0; i < (int)(sizeof(boxes) / sizeof(boxes[0])); ++i)
+	{
+		const float *b = boxes[i];
+		vec3_t mins = { b[0], b[1], b[2] }, maxs = { b[4], b[5], b[6] };
+		vec3_t mid, delta;
+		VectorAdd(mins, maxs, mid);
+		VectorMA(r_newrefdef.vieworg, -0.5f, mid, delta);
+		float fade = Q_clamp((1100.0f - VectorLength(delta)) / 300.0f, 0.0f, 1.0f);
+		if (fade <= 0 || R_CullBox(mins, maxs, frustum))
+			continue;
+		float *dst = V.vr + n++ * 32;
+		memcpy(dst, b, sizeof(boxes[0]));
+		dst[11] *= fade * Q_min(1.0f, r_om_local_air->value) * Q_min(1.0f, r_om_volfog_intensity->value / 0.4f);
+	}
+	return n;
+}
+#endif
 
 static qboolean
 VolFogWanted(void)
 {
 	VolFogCvars();
-	return (r_om_volfog->value != 0) && (r_om_volfog_intensity->value > 0) && (GL3_Fog_NumRegions() > 0) &&
-		((int)gl_fogmode->value != 2) && ((int)gl_fogmode->value != 3);
+	if (!r_om_volfog->value || r_om_volfog_intensity->value <= 0 ||
+		(int)gl_fogmode->value == 2 || (int)gl_fogmode->value == 3)
+		return false;
+#ifndef YQ2_GL3_GLES3
+	if (LocalAirWanted() || AutoAirWanted())
+		return true;
+#endif
+	return GL3_Fog_NumRegions() > 0;
 }
 
 float
@@ -5027,11 +5215,27 @@ VolFogBegin(void)
 	float fw, fh;
 
 	if (!P.bound || !gl3post.volfog || !P.depthcopied)
-	{
 		return false;
+	if (GL3_Fog_Radial())
+	{
+#ifndef YQ2_GL3_GLES3
+		if (!AutoAirWanted())
+			return false;
+		n = 0; /* Only local air marches; keep the radial screen pass. */
+#else
+		return false;
+#endif
 	}
-
-	n = GL3_Fog_VolumeRegions(V.vr, VOLFOG_MAXREGIONS);
+	else
+		n = GL3_Fog_VolumeRegions(V.vr, VOLFOG_MAXREGIONS);
+#ifndef YQ2_GL3_GLES3
+	V.airFirst = n;
+	if (!GL3_Fog_NumRegions() && LocalAirWanted() && !GL3_Fog_Radial())
+		V.airCount = LocalAirBoxes();
+	else if (AutoAirWanted())
+		V.airCount = AutoAirBoxes(n);
+	n += V.airCount;
+#endif
 
 	if ((n <= 0) || !VolFogProgram())
 	{
@@ -5086,6 +5290,9 @@ GL3_Post_VolFogMarch(void)
 	qboolean cull;
 
 	V.marched = false;
+#ifndef YQ2_GL3_GLES3
+	V.airCount = 0;
+#endif
 	cull = glIsEnabled(GL_CULL_FACE);
 
 	if (!VolFogBegin())
@@ -5165,6 +5372,9 @@ GL3_Post_VolFog(void)
 static void
 VolFogShutdown(void)
 {
+#ifndef YQ2_GL3_GLES3
+	airBuilt = -1;
+#endif
 	if (V.prog)
 	{
 		if (gl3state.currentShaderProgram == V.prog)
@@ -5383,6 +5593,9 @@ static const char *mote_vs =
 	"	float ang = 6.2831853 * h2 + eye.w * 0.05 * (h3 - 0.5);\n"
 	"	float rr = sqrt(h3) * R * 0.85;\n"
 	"	vec3 p = b0.xyz + ax * (hn * b0.w) + (sx * cos(ang) + sy * sin(ang)) * rr;\n"
+#ifndef YQ2_GL3_GLES3
+	"	if (b3.z > 0.0) p.xy += (vec2(hash(s+7.3),hash(s+23.7))*2.0-1.0)*b3.zw;\n"
+#endif
 	"	p += vec3(sin(eye.w * 0.37 + h4 * 40.0), sin(eye.w * 0.29 + h2 * 40.0), sin(eye.w * 0.33 + h1 * 40.0)) * 1.5;\n"
 	"	float a = (1.0 - smoothstep(0.45, 1.0, rr / max(R, 0.5))) * smoothstep(0.0, 0.12, fall) * pow(1.0 - fall, 1.3);\n"
 	"	a *= 0.55 + 0.45 * sin(eye.w * (1.5 + 2.0 * h4) + h1 * 60.0);\n"   /* a glint as it turns */
@@ -6907,6 +7120,58 @@ BeamSelect(beam_t *bl, int *nb)
 	*nb = Q_min(n, BEAM_DRAW);
 }
 
+#ifndef YQ2_GL3_GLES3
+/* The shutter lights are BSP fixtures, not Ghoul cones. Use the same
+   depth-tested mote shader, seeded by the fixture, not its draw order. */
+static void
+LocalAirDust(void)
+{
+	BeamCvars();
+	if (r_om_beams_motes->value <= 0)
+		return;
+	for (int i = 0; i < V.airCount; ++i)
+	{
+		const float *b = V.vr + 32 * (V.airFirst+i);
+		qboolean diffuse = b[7] == -7;
+		if ((b[7] != -2 && b[7] != -5 && !diffuse) || !MoteProgram())
+			continue;
+		float y = (b[1] + b[5]) * 0.5f;
+		float pxu = P.vh / (2.0f * tanf(r_newrefdef.fov_y * (float)M_PI / 360.0f));
+		GL3_UseProgram(B.mprog);
+		glUniformMatrix4fv(B.m_pv, 1, GL_FALSE, &gl3state.uni3DData.transProjViewMat4.Elements[0][0]);
+		glUniform4f(B.m_eye, r_newrefdef.vieworg[0], r_newrefdef.vieworg[1], r_newrefdef.vieworg[2], r_newrefdef.time);
+		glUniform4f(B.m_prm, 1.6f * b[11], pxu, 0, 0);
+		if (b[7] == -5 || diffuse)
+		{
+			float radius = (b[4]-b[0])*0.5f;
+			vec3_t axis = {(b[0]+b[4])*0.5f-b[12], y-b[13], b[2]-b[6]};
+			float len = VectorNormalize(axis);
+			glUniform4f(B.m_b0, b[12], b[13], b[6], len);
+			glUniform4f(B.m_b1, axis[0], axis[1], axis[2], diffuse ? 5 : radius*.16f);
+			glUniform4f(B.m_b2, b[8], b[9], b[10], radius*(diffuse ? .68f : .9f));
+		}
+		else
+		{
+			glUniform4f(B.m_b0, b[4]-10, y, b[6], 190);
+			glUniform4f(B.m_b1, -0.243f, 0, -0.970f, 8);
+			glUniform4f(B.m_b2, b[8], b[9], b[10], 57);
+		}
+		glUniform4f(B.m_b3, 0, 1, diffuse ? b[14] : 0, diffuse ? b[15] : 0);
+		glUniform1f(B.m_layer, y / 256.0f);
+		glEnable(GL_DEPTH_TEST);
+		glDepthMask(GL_FALSE);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_ONE, GL_ONE);
+		glEnable(GL_PROGRAM_POINT_SIZE);
+		GL3_BindVAO(P.vao);
+		float fraction = b[7] == -2 ? 1.0f : b[16];
+		glDrawArrays(GL_POINTS, 0, (int)(BEAM_MOTES * Q_min(4.0f, r_om_beams_motes->value) * fraction));
+		glDisable(GL_PROGRAM_POINT_SIZE);
+		VolFogEnd();
+	}
+}
+#endif
+
 /* before the end of the view: the volumetric beams of the cones captured this view */
 void
 GL3_Post_Beams(void)
@@ -6920,6 +7185,10 @@ GL3_Post_Beams(void)
 
 	B.npools = 0;
 
+#ifndef YQ2_GL3_GLES3
+	if (P.bound && V.airCount && V.prog)
+		LocalAirDust();
+#endif
 	if (!P.bound || !B.ncap)
 	{
 		return;
@@ -7374,6 +7643,7 @@ BeamShutdown(void)
 
 static cvar_t *r_om_ssao, *r_om_ssao_radius, *r_om_ssao_debug, *r_om_ssao_full, *r_om_ssao_quality;
 static cvar_t *r_om_ssao_temporal, *r_om_ssao_bounce;
+static cvar_t *r_om_ssao_skip_sky;
 
 static struct
 {
@@ -7393,6 +7663,10 @@ static struct
 	GLint ap_col, ap_bounce;
 	GLint bl_tex, bl_rect, bl_step;
 	GLint ap_ao, ap_depth, ap_emis, ap_rect, ap_proj, ap_size, ap_params;
+	GLuint gisource, giprog, gitex[3], gifbo[3], gistencil;
+	qboolean gifailed, givalid, gifog;
+	int giframe;
+	float gitime;
 } S;
 
 static const char *ssao_common =
@@ -7562,7 +7836,6 @@ static const char *ssao_ao_fs =
 	/* the pattern moves every frame: the temporal pass averages the rotations */
 	"	float n1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + frame * 0.618034);\n"
 	"	float n2 = fract(n1 * 7.13 + 0.371);\n"
-	"	float frange = params.x * 0.615, ffrom = params.x - frange;\n"
 	"	float vis = 0.0;\n"
 	"	int DIRS = quality.x;\n"
 	"	int STEPS = quality.y;\n"
@@ -7587,10 +7860,12 @@ static const char *ssao_ao_fs =
 	"			vec3 a = Pos(clamp(ta, lo, hi)) - P;\n"
 	"			vec3 b = Pos(clamp(tb, lo, hi)) - P;\n"
 	"			float la = length(a), lb = length(b);\n"
-	/* samples beyond the view edge take the edge pixel: an occluder keeps its shade until it has left the view
-	   (ignoring them made the occlusion fade out towards the edges while turning) */
-	"			float wa = clamp((ffrom - la) / frange + 1.0, 0.0, 1.0);\n"
-	"			float wb = clamp((ffrom - lb) / frange + 1.0, 0.0, 1.0);\n"
+	/* full strength only up close, then the square of the remaining radius. The old curve stayed at 1 out to
+	   about 40% of the radius, so a jamb 20 units away painted a shadow across the gate plate */
+	"			float wa = clamp(1.0 - la / params.x, 0.0, 1.0);\n"
+	"			float wb = clamp(1.0 - lb / params.x, 0.0, 1.0);\n"
+	"			wa *= wa;\n"
+	"			wb *= wb;\n"
 	"			hc0 = max(hc0, mix(low0, dot(a, V) / max(la, 1e-4), wa));\n"
 	"			hc1 = max(hc1, mix(low1, dot(b, V) / max(lb, 1e-4), wb));\n"
 	"		}\n"
@@ -7618,14 +7893,130 @@ static const char *ssao_blur_fs =
 	"	{\n"
 	"		if (i == 0) continue;\n"
 	"		vec2 s = texture(tex, vuv + step * float(i)).rg;\n"
-	"		float w = exp(-float(i * i) / 12.0) * exp(-abs(s.g - c.g) * 30.0 / max(c.g, 1.0));\n"
+	"		float w = exp(-float(i * i) / 12.0) * exp(-abs(s.g - c.g) * 80.0 / max(c.g, 1.0));\n"
 	"		sum += s.r * w;\n"
 	"		ws += w;\n"
 	"	}\n"
 	"	outColor = vec4(sum / ws, c.g, 0.0, 1.0);\n"
 	"}\n";
 
+static const char *ssgi_source_fs =
+	OM_REGIONFOG_GLSL
+	"uniform bool removeFog;\n"
+	"uniform mat3 rays;\n"
+	"uniform sampler2D col;\n"
+	"uniform sampler2D lintex;\n"
+	"in vec2 vuv;\n"
+	"out vec4 outColor;\n"
+	"void main()\n"
+	"{\n"
+	"	float d = texture(lintex, vuv).r;\n"
+	"	vec3 c = texture(col, vuv).rgb;\n"
+	/* RegionFog has already composited surface * transmission + fog.rgb.
+	   Bounce only the visible surface term, never the air between it and the eye. */
+	"	if (removeFog) {\n"
+	"		vec3 eye = texelFetch(omRFTab, ivec2(1, 0), 0).xyz;\n"
+	"		vec4 fog = omRegionFog(eye + (rays * vec3(vuv * 2.0 - 1.0, 1.0)) * d);\n"
+	"		if (fog.a >= 0.002) c = max(c - fog.rgb, vec3(0.0));\n"
+	"	}\n"
+	"	outColor = vec4(c, d);\n"
+	"}\n";
+
+/* One diffuse bounce, sampled before AO or GI is applied. Check the segment in
+   screen space: a nearer surface blocks the ray; a gap at the sender is a
+   silhouette, not a patch facing the receiver. History stores view depth. */
+static const char *ssgi_fs =
+	"uniform sampler2D scene, hist;\n"
+	"uniform sampler2D col;\n"
+	"uniform bool removeFog;\n"
+	"uniform vec4 proj2;\n"
+	"uniform mat4 reproj;\n"
+	"uniform vec3 params;\n"
+	"in vec2 vuv;\n"
+	"out vec4 outColor;\n"
+	"vec3 pos(vec2 t, float d)\n"
+	"{\n"
+	"	return vec3((t * 2.0 - 1.0) * proj2.xy, -1.0) * d;\n"
+	"}\n"
+	"vec3 tangent(vec3 P, vec2 stepUV)\n"
+	"{\n"
+	"	vec2 a = vuv + stepUV, b = vuv - stepUV;\n"
+	"	vec3 u = pos(a, texture(scene, a).a) - P;\n"
+	"	vec3 v = P - pos(b, texture(scene, b).a);\n"
+	"	return abs(u.z) < abs(v.z) ? u : v;\n"
+	"}\n"
+	"void main()\n"
+	"{\n"
+	"	vec4 receiver = texture(scene, vuv);\n"
+	"	float d = receiver.a;\n"
+	"	outColor = vec4(0.0);\n"
+	"	if (d < 1.0 || d >= params.z) return;\n"
+	"	vec3 P = pos(vuv, d);\n"
+	"	vec2 px = proj2.zw;\n"
+	"	vec3 n = cross(tangent(P, vec2(px.x, 0.0)), tangent(P, vec2(0.0, px.y)));\n"
+	"	n *= inversesqrt(max(dot(n, n), 1e-10));\n"
+	"	float radius = min(0.4 / px.y, 60.0 / (d * proj2.x * px.x));\n"
+	"	float angle = params.x + 6.283185 * fract(dot(gl_FragCoord.xy, vec2(0.25, 0.5)));\n"
+	"	vec2 dir = vec2(cos(angle), sin(angle));\n"
+	"	vec3 light = vec3(0.0);\n"
+	"	for (int i = 0; i < 16; i++)\n"
+	"	{\n"
+	"		dir = mat2(-0.73737, 0.67549, -0.67549, -0.73737) * dir;\n"
+	"		vec2 delta = round(dir * (2.0 + radius * (float(i) + 0.5) / 16.0)) * px;\n"
+	"		vec2 q = vuv + delta;\n"
+	"		if (any(lessThan(q, px)) || any(greaterThan(q, 1.0 - px))) continue;\n"
+	"		vec4 s = texture(scene, q);\n"
+	"		if (s.a < 1.0 || s.a >= params.z) continue;\n"
+	"		vec3 L = pos(q, s.a) - P;\n"
+	"		float len = max(length(L), 0.01);\n"
+	"		float cosine = (dot(n, L) - 0.25 - d * 0.002) / len;\n"
+	"		if (cosine <= 0.0 || len > 128.0) continue;\n"
+	"		float mid = texture(scene, vuv + 0.5 * delta).a;\n"
+	"		float nearQ = texture(scene, vuv + 0.8 * delta).a;\n"
+	"		float bias = 0.65 + 0.006 * d;\n"
+	"		if (mid + bias < 2.0 * d * s.a / (d + s.a) ||\n"
+	"		    nearQ + bias < d * s.a / (0.2 * s.a + 0.8 * d) || abs(nearQ - s.a) > 0.48 * len + bias) continue;\n"
+	"		float falloff = 1.0 - smoothstep(0.0, 128.0, len);\n"
+	"		light += s.rgb * (cosine * falloff);\n"
+	"	}\n"
+	"	light *= 0.25;\n"
+	/* The apply pass multiplies the already fogged scene. Limit the gain
+	   to the fraction of each channel that still comes from the receiver. */
+	"	if (removeFog) {\n"
+	"		vec3 total = texture(col, vuv).rgb;\n"
+	"		light *= min(vec3(1.0), receiver.rgb / max(total, vec3(1e-5)));\n"
+	"	}\n"
+	"	vec4 pc = reproj * vec4(P, 1.0);\n"
+	"	if (params.y > 0.0 && pc.w > 0.0)\n"
+	"	{\n"
+	"		vec2 t = pc.xy / pc.w * 0.5 + 0.5;\n"
+	"		if (all(greaterThan(t, px)) && all(lessThan(t, 1.0 - px)))\n"
+	"		{\n"
+	"			vec4 h = texture(hist, t);\n"
+	"			if (abs(h.a - pc.w) < 0.015 * pc.w + 0.5)\n"
+	"				light = mix(light, clamp(h.rgb, light - 0.09, light + 0.09), params.y);\n"
+	"		}\n"
+	"	}\n"
+	"	outColor = vec4(light, d);\n"
+	"}\n";
+
 static const char *ssao_apply_fs =
+	"uniform sampler2D gi;\n"
+	"vec3 indirect(vec2 t, float d)\n"
+	"{\n"
+	"	vec2 sz = vec2(textureSize(gi, 0));\n"
+	"	vec3 sum = vec3(0.0);\n"
+	"	float weight = 0.0;\n"
+	"	for (int i = 0; i < 4; i++)\n"
+	"	{\n"
+	"		vec2 offset = vec2(i & 1, i >> 1) - 0.5;\n"
+	"		vec4 s = texture(gi, t + offset * 1.6 / sz);\n"
+	"		float w = max(0.0, 1.0 - abs(s.a - d) / (0.035 * d + 0.5));\n"
+	"		sum += s.rgb * w;\n"
+	"		weight += w;\n"
+	"	}\n"
+	"	return sum / max(weight, 0.8);\n"
+	"}\n"
 	"uniform sampler2D aotex;\n"
 	"uniform sampler2D emis;\n"
 	"uniform sampler2D col;\n"  /* the scene colour (a smaller copy) */
@@ -7643,7 +8034,7 @@ static const char *ssao_apply_fs =
 	"	vec2 s00 = texture(aotex, b).rg, s10 = texture(aotex, b + vec2(size.z, 0.0)).rg;\n"
 	"	vec2 s01 = texture(aotex, b + vec2(0.0, size.w)).rg, s11 = texture(aotex, b + size.zw).rg;\n"
 	"	vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);\n"
-	"	float k = 25.0 / max(d, 1.0);\n"
+	"	float k = 80.0 / max(d, 1.0);\n"
 	"	w *= vec4(exp(-abs(s00.g - d) * k), exp(-abs(s10.g - d) * k), exp(-abs(s01.g - d) * k), exp(-abs(s11.g - d) * k));\n"
 	"	w += 1e-4;\n"
 	"	float ao = dot(w, vec4(s00.r, s10.r, s01.r, s11.r)) / dot(w, vec4(1.0));\n"
@@ -7656,6 +8047,13 @@ static const char *ssao_apply_fs =
 	"	vec3 al = clamp(c / max(max(c.r, max(c.g, c.b)), 0.2) * 0.65, 0.0, 0.9) * bounce;\n"
 	"	vec3 a = 2.0404 * al - 0.3324, bb = -4.7951 * al + 0.6417, cc = 2.7552 * al + 0.6903;\n"
 	"	vec3 mb = max(vec3(ao), ((ao * a + bb) * ao + cc) * ao);\n"
+	"	if (params.z > 0.0) {\n"
+	/* Limit the lift of already lit surfaces; leave emitters alone. */
+	"		vec3 giLight = indirect(vuv, d);\n"
+	"		float room = 1.0 - smoothstep(0.32, 0.85, max(c.r, max(c.g, c.b)));\n"
+	"		room *= 1.0 - clamp(max(e.r, max(e.g, e.b)) * 4.0, 0.0, 1.0);\n"
+	"		mb += room * params.z * (giLight / (giLight + 0.13));\n"
+	"	}\n"
 	/* the fog overlay lies over what the occlusion darkens: fade it by the fog of the pixel */
 	"	mb = mix(mb, vec3(1.0), omViewFog(vuv, d));\n"
 	"	outColor = vec4(mb, 1.0);\n"
@@ -7706,6 +8104,7 @@ SSAOWanted(void)
 		r_om_ssao_quality = ri.Cvar_Get("r_om_ssao_quality", "1", CVAR_ARCHIVE); /* the temporal pass evens 2x4 out: 3 looked the same, 0.5 ms more */
 		r_om_ssao_temporal = ri.Cvar_Get("r_om_ssao_temporal", "0.85", CVAR_ARCHIVE);
 		r_om_ssao_bounce = ri.Cvar_Get("r_om_ssao_bounce", "0.6", CVAR_ARCHIVE);
+		r_om_ssao_skip_sky = ri.Cvar_Get("r_om_ssao_skip_sky", "1", CVAR_ARCHIVE);
 	}
 
 	return !S.failed && (r_om_ssao->value > 0);
@@ -7795,6 +8194,13 @@ SSAOPrograms(void)
 static void
 SSAODeleteTargets(void)
 {
+	if (S.gifbo[0]) glDeleteFramebuffers(3, S.gifbo);
+	if (S.gitex[0]) glDeleteTextures(3, S.gitex);
+	if (S.gistencil) glDeleteRenderbuffers(1, &S.gistencil);
+	memset(S.gifbo, 0, sizeof(S.gifbo));
+	memset(S.gitex, 0, sizeof(S.gitex));
+	S.gistencil = 0;
+	S.givalid = false;
 	if (S.aofbo[0]) glDeleteFramebuffers(2, S.aofbo);
 	if (S.aotex[0]) glDeleteTextures(2, S.aotex);
 	if (S.applyfbo) glDeleteFramebuffers(1, &S.applyfbo);
@@ -7947,15 +8353,116 @@ GL3_Post_MarkWeapon(qboolean begin)
 	}
 }
 
+/* Independent of the GTAO resolution. Target 0 is the masked scene, 1 and
+   2 alternate so a draw never reads its own output. */
+static qboolean
+SSGIPrepare(void)
+{
+	int w = Q_max(1, P.vw / 2), h = Q_max(1, P.vh / 2);
+
+	if (!r_om_ssgi || S.gifailed || r_om_ssgi->value <= 0 || r_om_ssao_debug->value || !r_om_ssao_skip_sky->value ||
+		(giPreset->value != 0 && giPreset->value != 3))
+	{
+		S.givalid = false;
+		return false;
+	}
+	if (S.gitex[0]) return true;
+
+	if (!S.gisource) S.gisource = LinkPost(ssgi_source_fs);
+	if (!S.giprog) S.giprog = LinkPost(ssgi_fs);
+	if (S.gisource && S.giprog)
+	{
+		S.gistencil = NewRenderbuffer(GL_DEPTH24_STENCIL8, w, h, 0);
+		glGenFramebuffers(3, S.gifbo);
+		for (int i = 0; i < 3; i++)
+		{
+			S.gitex[i] = NewTexture(GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, w, h, i ? GL_LINEAR : GL_NEAREST);
+			glBindFramebuffer(GL_FRAMEBUFFER, S.gifbo[i]);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, S.gitex[i], 0);
+			if (!i) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, S.gistencil);
+			if (!Complete("ssgi")) break;
+			if (i == 2) return true;
+		}
+	}
+	S.gifailed = true;
+	R_Printf(PRINT_ALL, "r_om_ssgi: unavailable, keeping GTAO only\n");
+	return false;
+}
+
+static void
+SSGIDraw(const hmm_mat4 *reproj)
+{
+	static const float zero[4] = {0, 0, 0, 0};
+	int w = Q_max(1, P.vw / 2), h = Q_max(1, P.vh / 2);
+	GLuint p = S.gisource;
+	float dt = r_newrefdef.time - S.gitime;
+	qboolean fog = r_om_ssgi_fog->value > 0 && P.radialComposited;
+	qboolean valid = S.givalid && S.gifog == fog && gl3_framecount == S.giframe + 1 && dt >= 0 && dt < 0.15f;
+
+	/* Resolve stencil before scaling it: sky portals can have real depth.
+	   A zero depth in the source excludes both senders and receivers. */
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, P.depthfbo);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, S.gifbo[0]);
+	glBlitFramebuffer(P.vx, P.vy, P.vx + P.vw, P.vy + P.vh, 0, 0, w, h, GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+	glViewport(0, 0, w, h);
+	glClearBufferfv(GL_COLOR, 0, zero);
+	glEnable(GL_STENCIL_TEST);
+	glStencilFunc(GL_EQUAL, 0, 0x81);
+	glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+	GL3_UseProgram(p);
+	glUniform1i(GL3_UniformLoc(p, "col"), 0);
+	glUniform1i(GL3_UniformLoc(p, "lintex"), 1);
+	glUniform1i(GL3_UniformLoc(p, "removeFog"), fog);
+	glUniform1i(GL3_UniformLoc(p, "omRFTab"), fog ? 17 : 0);
+	if (fog)
+	{
+		vec3_t rays[3];
+		AngleVectors(r_newrefdef.viewangles, rays[2], rays[0], rays[1]);
+		VectorScale(rays[0], 1.0f / gl3state.projMat3D.Elements[0][0], rays[0]);
+		VectorScale(rays[1], 1.0f / gl3state.projMat3D.Elements[1][1], rays[1]);
+		glUniformMatrix3fv(GL3_UniformLoc(p, "rays"), 1, GL_FALSE, rays[0]);
+	}
+	BindTex(GL_TEXTURE1, S.lintex);
+	BindTex(GL_TEXTURE0, S.coltex);
+	DrawQuad();
+	glDisable(GL_STENCIL_TEST);
+
+	p = S.giprog;
+	glBindFramebuffer(GL_FRAMEBUFFER, S.gifbo[1 + S.histcur]);
+	GL3_UseProgram(p);
+	glUniform1i(GL3_UniformLoc(p, "scene"), 0);
+	glUniform1i(GL3_UniformLoc(p, "hist"), 1);
+	glUniform1i(GL3_UniformLoc(p, "removeFog"), fog);
+	glUniform1i(GL3_UniformLoc(p, "col"), fog ? 2 : 0);
+	if (fog) BindTex(GL_TEXTURE2, S.coltex);
+	glUniformMatrix4fv(GL3_UniformLoc(p, "reproj"), 1, GL_FALSE, &reproj->Elements[0][0]);
+	glUniform4f(GL3_UniformLoc(p, "proj2"), 1.0f / gl3state.projMat3D.Elements[0][0],
+			1.0f / gl3state.projMat3D.Elements[1][1], 1.0f / w, 1.0f / h);
+	glUniform3f(GL3_UniformLoc(p, "params"), S.frame * 2.39996f,
+			valid ? Q_min(0.88f, expf(-dt * 13.0f)) : 0.0f, r_farclipdist->value * 0.98f);
+	BindTex(GL_TEXTURE1, S.gitex[2 - S.histcur]);
+	BindTex(GL_TEXTURE0, S.gitex[0]);
+	DrawQuad();
+	S.giframe = gl3_framecount;
+	S.gifog = fog;
+	S.gitime = r_newrefdef.time;
+	S.givalid = true;
+	GL3_Post_ProfMark("ssgi");
+}
+
 void
 GL3_Post_SSAO(void)
 {
+	qboolean gi;
+	hmm_mat4 reproj;
 	static const GLenum one[1] = {GL_COLOR_ATTACHMENT0};
 	float fw = (float)P.w, fh = (float)P.h, C, D, rect[4];
 	qboolean nv = (r_fullbright->value != 0) || (r_newrefdef.rdflags & SOF_RDF_IRGOGGLES);
 	int dbg;
 
-	if (!P.bound || nv || !ssaomark || !SSAOWanted())
+	/* the sorted pass applies this before smoke. gl3_main.c calls it again afterwards and must not
+	   multiply a second time (that file is not writable here) */
+	if (ssaodone || !P.bound || nv || !ssaomark || !SSAOWanted())
 	{
 		return;
 	}
@@ -7977,12 +8484,13 @@ GL3_Post_SSAO(void)
 	GL3_Draw3DBatchesNow();
 	GL3_FX_Flush();
 	dbg = (int)r_om_ssao_debug->value;
+	gi = SSGIPrepare();
 
 	/* the finished depth (and, with MSAA, the emissive target) as textures */
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, P.fbo);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, P.depthfbo);
 	glBlitFramebuffer(P.vx, P.vy, P.vx + P.vw, P.vy + P.vh, P.vx, P.vy, P.vx + P.vw, P.vy + P.vh,
-		GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+		GL_DEPTH_BUFFER_BIT | (gi ? GL_STENCIL_BUFFER_BIT : 0), GL_NEAREST);
 	P.depthfinal = true;
 	GL3_Post_ProfMark("ao_depth");
 
@@ -8044,7 +8552,6 @@ GL3_Post_SSAO(void)
 
 	/* temporal accumulation into the next history texture: this view space -> last frame's clip space */
 	{
-		hmm_mat4 reproj;
 		int next = S.histcur ^ 1;
 
 		reproj = HMM_MultiplyMat4(S.prevpv, ViewInverse());
@@ -8098,6 +8605,7 @@ GL3_Post_SSAO(void)
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, S.colfbo);
 	glBlitFramebuffer(P.vx, P.vy, P.vx + P.vw, P.vy + P.vh, 0, 0, S.w, S.h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 	GL3_Post_ProfMark("ao_colour");
+	if (gi) SSGIDraw(&reproj);
 
 	/* multiply the scene (not the weapon) */
 	if (P.samples)
@@ -8119,7 +8627,14 @@ GL3_Post_SSAO(void)
 	glUniform4fv(S.ap_rect, 1, rect);
 	glUniform4f(S.ap_proj, C, D, gl3depthmin, gl3depthmax);
 	glUniform4f(S.ap_size, (float)S.w, (float)S.h, 1.0f / S.w, 1.0f / S.h);
-	glUniform4f(S.ap_params, Q_min(r_om_ssao->value, 4.0f), (float)dbg, 0, 0);
+	glUniform4f(S.ap_params, Q_min(r_om_ssao->value, 4.0f), (float)dbg,
+			gi ? Q_min(r_om_ssgi->value, 1.5f) : 0.0f, 0);
+	if (gi)
+	{
+		glUniform1i(GL3_UniformLoc(S.progapply, "gi"), 4);
+		BindTex(GL_TEXTURE4, S.gitex[1 + S.histcur]);
+	}
+	else glUniform1i(GL3_UniformLoc(S.progapply, "gi"), 0);
 	glUniform1i(S.ap_col, 3);
 	glUniform1f(S.ap_bounce, Q_max(0.0f, Q_min(r_om_ssao_bounce->value, 1.5f)));
 	BindTex(GL_TEXTURE3, S.coltex);
@@ -8128,7 +8643,9 @@ GL3_Post_SSAO(void)
 	BindTex(GL_TEXTURE0, S.aotex[0]);
 
 	glEnable(GL_STENCIL_TEST);
-	glStencilFunc(GL_EQUAL, 0, 0x80);
+	/* GL3_SkyOcclude leaves the portal depth in place, not the far plane.
+	   Exclude its visible samples (bit 0) as well as the weapon (bit 7). */
+	glStencilFunc(GL_EQUAL, 0, r_om_ssao_skip_sky->value ? 0x81 : 0x80);
 	glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
 	glStencilMask(0);
 
@@ -8155,12 +8672,17 @@ GL3_Post_SSAO(void)
 	GL3_SelectTMU(GL_TEXTURE0);
 	glDepthMask(GL_TRUE);
 	glEnable(GL_DEPTH_TEST);
+	/* copied before smoke and the weapon. SSR, beams and the composite copy the finished depth themselves */
+	ssaodone = true;
+	P.depthfinal = false;
 }
 
 static void
 SSAOShutdown(void)
 {
 	SSAODeleteTargets();
+	if (S.gisource) glDeleteProgram(S.gisource);
+	if (S.giprog) glDeleteProgram(S.giprog);
 
 	if (S.proglin) glDeleteProgram(S.proglin);
 	if (S.progtemp) glDeleteProgram(S.progtemp);
@@ -13498,6 +14020,11 @@ SkyPaintedSun(vec3_t dir, vec3_t color)
 	double hist = 0;
 	int nh = 0;
 
+#ifndef YQ2_GL3_GLES3
+	/* The world pointer can be reused across maps. Only rescan for the
+	 * new air mode if the current map has no measurement yet. */
+	if (airNatural && airSkyLuma < 0) model = NULL;
+#endif
 	if (model == (const void *)gl3_worldmodel)
 	{
 		if (found)
@@ -13578,6 +14105,8 @@ SkyPaintedSun(vec3_t dir, vec3_t color)
 		}
 	}
 
+	/* A bright moon or a lit skyline alone doesn't turn night into day. */
+	airSkyLuma = nh ? (float)(hist / nh) * gl3_skyscale : 0;
 	/* a sun: near white and well above the sky around it */
 	if ((nh > 0) && (best >= 215.0f) && (best >= hist / nh + 70.0f))
 	{
@@ -14207,6 +14736,11 @@ GL3_WaterRefl_Skip(float dist)
 void
 GL3_Post_MapLoad(void)
 {
+#ifndef YQ2_GL3_GLES3
+	airBuilt = -1;
+	airSkyLuma = -1;
+#endif
+	S.givalid = false;
 	/* the reflection probes belong to the old map. gl3_worldmodel is always mod_known[0], so GL3_Probes_Frame never
 	   saw a new map by its pointer: a probe still being captured kept the old map's PVS cluster, and
 	   GL3_MarkLeaves read the new map's vis table with it (a crash in the first frames of the next map) */
@@ -14227,6 +14761,7 @@ GL3_Post_MapLoad(void)
  * ------------------------------------------------------------------ */
 static const char *rf_fs =
 	OM_REGIONFOG_GLSL
+	"uniform vec2 mist;\n"      /* survival density; include region table */
 	"uniform sampler2D depthtex;\n"
 	"uniform vec4 proj;\n"      /* projection C, D; depth range min, max */
 	"uniform vec3 fwd;\n"
@@ -14244,7 +14779,16 @@ static const char *rf_fs =
 	"	float ez = proj.y / ((z - proj.z) / (proj.w - proj.z) * 2.0 - 1.0 + proj.x);\n"
 	"	vec2 n = vuv * 2.0 - 1.0;\n"
 	"	vec3 p = eyep + (fwd + n.x * tanxy.x * rgt + n.y * tanxy.y * upv) * ez;\n"
-	"	vec4 F = omRegionFog(p);\n"
+	"	vec4 F = mist.y > 0.5 ? omRegionFog(p) : vec4(0.0);\n"
+	"	if (mist.x > 0.0) {\n"
+	"		vec3 ray = p - eyep;\n"
+	"		float dist = length(ray);\n"
+	"		float h = ray.z / max(dist, 1.0);\n"
+	"		float edge = mix(1600.0, 512.0, mist.x);\n"
+	"		float a = mist.x * smoothstep(110.0, edge, dist);\n"
+	"		vec3 air = mix(vec3(0.20,0.26,0.31), vec3(0.49,0.59,0.67), smoothstep(-0.38,0.55,h));\n"
+	"		F = mix(F, vec4(air, 1.0), a);\n"
+	"	}\n"
 	"	if (F.a < 0.002)\n"
 	"		discard;\n"
 	"	outColor = F;\n"             /* premultiplied: scene x (1 - a) + colour x a */
@@ -14257,6 +14801,10 @@ static qboolean rffailed;
 qboolean
 GL3_Post_VolFogOwns(void)
 {
+#ifndef YQ2_GL3_GLES3
+	if (V.marched && V.airCount && GL3_Fog_Radial())
+		return false;
+#endif
 	return V.marched;
 }
 
@@ -14267,14 +14815,10 @@ GL3_Post_RegionFog(void)
 	float fw = (float)P.w, fh = (float)P.h;
 	vec3_t vf, vr, vu;
 
-	/* the march already holds this frame's fog. Painting the region colour here too
-	   made every distance the same grey. Weapon and translucent effects still fog themselves. */
-	if (GL3_Post_VolFogOwns())
-	{
-		return;
-	}
-
-	if (!P.bound || !GL3_Fog_PixOn() || rffailed)
+	/* The march may already own map fog. The event still needs world depth. */
+	const float mist = ((r_newrefdef.rdflags & RDF_MIST_MASK) >> RDF_MIST_SHIFT) / 255.0f;
+	const qboolean region = !GL3_Post_VolFogOwns() && GL3_Fog_PixOn();
+	if (!P.bound || (!region && mist <= 0) || rffailed)
 	{
 		return;
 	}
@@ -14329,8 +14873,10 @@ GL3_Post_RegionFog(void)
 	glUniform2f(GL3_UniformLoc(rfprog, "tanxy"), 1.0f / gl3state.projMat3D.Elements[0][0],
 		1.0f / gl3state.projMat3D.Elements[1][1]);
 	glUniform3fv(GL3_UniformLoc(rfprog, "eyep"), 1, r_newrefdef.vieworg);
+	glUniform2f(GL3_UniformLoc(rfprog, "mist"), mist, region ? 1.0f : 0.0f);
 	GL3_BindVAO(P.vao);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
+	P.radialComposited = region && GL3_Fog_Radial();
 
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 	glDisable(GL_BLEND);

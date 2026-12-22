@@ -19,6 +19,11 @@ static int fx_debris_ring = 128;
 static void *fx_debris_handles[FX_NUM_DEBRIS_MODELS];
 static qboolean fx_debris_tried[FX_NUM_DEBRIS_MODELS];
 
+/* Keep automatic fire out of the shared impact/blood debris budget. */
+#define MAX_BRASS 48
+static fx_debris_t brass[MAX_BRASS];
+static int brass_steps[MAX_BRASS], brass_next, brass_active;
+
 /* collision classes (box, elasticity), SPEC-400 Debris item 4 */
 static const struct
 {
@@ -46,6 +51,8 @@ FX_ClearDebris(void)
 	}
 
 	memset(fx_debris, 0, sizeof(fx_debris));
+	memset(brass, 0, sizeof(brass));
+	brass_next = brass_active = 0;
 	fx_debris_next = 0;
 	fx_debris_ring = n < 1 ? 1 : (n > FX_MAX_DEBRIS ? FX_MAX_DEBRIS : n);
 	memset(fx_debris_handles, 0, sizeof(fx_debris_handles));
@@ -96,6 +103,46 @@ FX_PreloadDebris(void)
 	FX_DebrisModel(7);
 	FX_DebrisModel(10);
 	FX_DebrisModel(18);
+}
+
+void
+FX_SentryBrass(const entity_state_t *s)
+{
+	vec3_t angles = {s->angles[PITCH], s->angles[YAW], 0}; /* ROLL is the mount */
+	vec3_t forward, right, up;
+	unsigned seed = cl.frame.serverframe * 2654435761u + s->number * 374761393u;
+	fx_debris_t *d = &brass[brass_next];
+
+	if (FX_Frozen())
+	{
+		return;
+	}
+	if (!d->alive)
+	{
+		brass_active++;
+	}
+	memset(d, 0, sizeof(*d));
+	brass_steps[brass_next] = 0;
+	brass_next = (brass_next + 1) % MAX_BRASS;
+	d->alive = d->settle = true;
+	d->spawn = cl.time * .001f;
+	d->gravity = -600;
+	d->cclass = 1;
+	AngleVectors(angles, forward, right, up);
+	VectorMA(s->origin, 5, forward, d->pos);
+	d->pos[2] += 32;
+	VectorMA(d->pos, 5, right, d->pos);
+	VectorMA(d->pos, 2, up, d->pos);
+	/* Mix adjacent shot frames without consuming the shared FX random stream. */
+	seed = (seed ^ (seed >> 16)) * 2246822519u;
+	seed ^= seed >> 13;
+	VectorScale(right, 58 + (seed & 31), d->vel);
+	VectorMA(d->vel, 78 + ((seed >> 5) & 31), up, d->vel);
+	VectorMA(d->vel, -12.f - ((seed >> 10) & 31), forward, d->vel);
+	VectorCopy(angles, d->angles);
+	VectorSet(d->avel, 950 + ((seed >> 15) & 511), (float)(seed >> 24) * 8 - 1020, 420);
+	if (Cvar_VariableValue("om_sentry_debug") > 1)
+		Com_Printf("BRASS eject gun %d ammo %d frame %d\n", s->number, s->frame, cl.frame.serverframe);
 }
 
 fx_debris_t *
@@ -244,7 +291,7 @@ FX_PaperStep(fx_debris_t *d)
 }
 
 static void
-FX_RunOneDebris(fx_debris_t *d, float dt)
+FX_RunOneDebris(fx_debris_t *d, float dt, qboolean casing)
 {
 	vec3_t end, mins, maxs, n;
 	trace_t tr;
@@ -278,14 +325,17 @@ FX_RunOneDebris(fx_debris_t *d, float dt)
 
 		VectorCopy(tr.plane.normal, n);
 		FX_Bounce(d->vel, n, e);
+		/* A slow side impact can zero all three components above the floor. */
+		if (casing && n[2] < .5f && !d->vel[0] && !d->vel[1] && !d->vel[2])
+			d->vel[2] = d->gravity * dt;
 		(void)vn;
 		(void)i;
 	}
 
 	VectorMA(d->angles, dt, d->avel, d->angles);
-	VectorScale(d->avel, 0.9f, d->avel);
-
 	speed = VectorLength(d->vel);
+	/* Keep the case spinning in flight despite the smaller fixed step. */
+	VectorScale(d->avel, (casing && speed > 80) ? .985f : .9f, d->avel);
 
 	if (d->settle && (speed < 80))
 	{
@@ -324,8 +374,54 @@ FX_RunDebris(float dt)
 	{
 		if (fx_debris[i].alive)
 		{
-			FX_RunOneDebris(&fx_debris[i], dt);
+			FX_RunOneDebris(&fx_debris[i], dt, false);
 		}
+	}
+}
+
+/* Step to client time rather than advancing a full physics tick on every draw. */
+static void
+FX_SubmitBrass(void)
+{
+	int i, debug = Cvar_VariableValue("om_sentry_debug") > 1;
+	for (i = 0; i < MAX_BRASS; i++)
+	{
+		fx_debris_t *d = &brass[i];
+		if (!d->alive)
+			continue;
+		float age = cl.time * .001f - d->spawn;
+		while (age < 2.2f && brass_steps[i] < (int)(age * 120) && !d->rest && d->alive && !FX_Frozen())
+		{
+			float vz = d->vel[2];
+			FX_RunOneDebris(d, 1.f / 120, true);
+			brass_steps[i]++;
+			if (vz < -100 && d->vel[2] > 0)
+			{
+				VectorScale(d->vel, .65f, d->vel);
+				FX_PlaySound(97 + (i & 1), d->pos, .24f, 2, -1, 0, 0);
+				if (debug)
+					Com_Printf("BRASS bounce %d age %.3f\n", i, age);
+			}
+		}
+		if (!d->alive || age >= 2.2f || age < -.1f)
+		{
+			memset(d, 0, sizeof(*d));
+			brass_active--;
+			if (debug)
+				Com_Printf("BRASS retire active %d age %.3f\n", brass_active, age);
+			continue;
+		}
+		entity_t ent = {0};
+		ent.flags = RF_OM_BRASS;
+		ent.alpha = fminf(1, (2.2f - age) * 2.5f);
+		VectorCopy(d->pos, ent.origin);
+		ent.origin[2] += .48f * ent.alpha;
+		VectorCopy(ent.origin, ent.oldorigin);
+		VectorCopy(d->angles, ent.angles);
+		V_AddEntity(&ent);
+		if (debug && !i)
+			Com_Printf("BRASS age %.3f pos %.2f %.2f %.2f scale %.2f rest %d\n",
+				age, d->pos[0], d->pos[1], d->pos[2], ent.alpha, d->rest);
 	}
 }
 
@@ -359,6 +455,8 @@ FX_SubmitDebris(void)
 		added++;
 		FXG_AddDebrisEntity(d);
 	}
+	if (brass_active)
+		FX_SubmitBrass();
 }
 
 /* om_fxtrace 2 (once a second): every live debris piece */

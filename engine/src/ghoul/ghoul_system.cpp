@@ -18,6 +18,9 @@ const float kSpeedMultipliers[13] = {0.5f, 0.625f, 0.75f, 0.875f, 1.0f, 1.125f, 
 
 float SpeedMultiplier(int index)
 {
+	// openMERC: reserved 4-bit speed for the Survival gunsmith's reload only.
+	if (index == 13)
+		return 0.8f;
 	// SPEC-011: the index is not range-checked by the original; out-of-range indexes are clamped here
 	if (index < 0)
 		index = 0;

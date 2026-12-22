@@ -79,6 +79,73 @@ static int numscrolling;
 
 static gl3image_t *sof_notexture;
 
+/* OpenMerc: r_mipbias shifts which mip a surface uses. 0 is the old look.
+   Negative keeps a sharper mip further away. Clamped to [-2, 2]. */
+static cvar_t *r_mipbias;
+static PFNGLBINDTEXTUREPROC mip_real_bind;
+
+float GL3_MipBias(void);
+
+static void APIENTRY
+MipBias_Bind(GLenum target, GLuint texture)
+{
+	mip_real_bind(target, texture);
+
+	/* Ghoul skins bind through glad directly, not GL3_Bind, and that file is
+	   not writable from here. The shift has to ride on every 2D bind or a
+	   crate stays soft while the ground gets sharper. */
+	if (target == GL_TEXTURE_2D)
+	{
+#ifndef YQ2_GL3_GLES
+		glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, GL3_MipBias());
+#endif
+	}
+}
+
+static void
+MipBias_Ensure(void)
+{
+	if (!r_mipbias)
+	{
+		r_mipbias = ri.Cvar_Get("r_mipbias", "-2", CVAR_ARCHIVE);
+	}
+
+	if (!mip_real_bind && glad_glBindTexture && (glad_glBindTexture != MipBias_Bind))
+	{
+		mip_real_bind = glad_glBindTexture;
+		glad_glBindTexture = MipBias_Bind;
+	}
+}
+
+float
+GL3_MipBias(void)
+{
+	float b;
+
+	MipBias_Ensure();
+	b = r_mipbias->value;
+
+	if (b < -2.0f)
+	{
+		b = -2.0f;
+	}
+
+	if (b > 2.0f)
+	{
+		b = 2.0f;
+	}
+
+	return b;
+}
+
+void
+GL3_ApplyMipBias(void)
+{
+#ifndef YQ2_GL3_GLES
+	glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, GL3_MipBias());
+#endif
+}
+
 /* extra mip levels to drop for the images loaded now (sky: gl_skymip or rotation, SPEC-410) */
 int gl3_sof_extramip;
 
@@ -205,6 +272,8 @@ SetImageFilter(gl3image_t *glt)
 
 				glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, a);
 			}
+
+			GL3_ApplyMipBias();
 			break;
 	}
 }
@@ -275,6 +344,7 @@ GL3_TextureMode(char *string)
 		{
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_filter_min);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter_max);
+			GL3_ApplyMipBias();
 		}
 		else /* texture has no mipmaps */
 		{
@@ -310,6 +380,14 @@ GL3_Bind(GLuint texnum)
 	if (gl_nobind->value && draw_chars) /* performance evaluation option */
 	{
 		texnum = draw_chars->texnum;
+	}
+
+	MipBias_Ensure();
+
+	if (r_mipbias->modified && gl_texturemode && gl_texturemode->string[0])
+	{
+		r_mipbias->modified = false;
+		GL3_TextureMode(gl_texturemode->string);
 	}
 
 	if (gl3state.currenttexture == texnum)
@@ -472,6 +550,30 @@ AllocImageSlot(void)
 	return image;
 }
 
+#ifndef YQ2_GL3_GLES3
+/* A diffuse return covers a patch, not the texel at the ray hit. Sample once
+   at upload, before the pixels are released, including replacement walls. */
+static void
+WallReflectance(gl3image_t *image, const byte *rgba, int w, int h)
+{
+	int dx = Q_max(1, w / 16), dy = Q_max(1, h / 16), count = 0;
+	vec3_t sum = {0};
+
+	for (int y = dy / 2; y < h; y += dy)
+	{
+		for (int x = dx / 2; x < w; x += dx)
+		{
+			const byte *p = rgba + 4 * ((size_t)y * w + x);
+			for (int k = 0; k < 3; k++)
+				sum[k] += p[k];
+			count++;
+		}
+	}
+	if (count)
+		VectorScale(sum, 1.0f / (255.0f * count), image->omreflectance);
+}
+#endif
+
 /*
  * This is also used as an entry point for the generated r_notexture
  */
@@ -594,6 +696,9 @@ GL3_LoadPic(char *name, byte *pic, int width, int realwidth,
 			if (image->type == it_wall) /* r_om_ssr material map, replacement wall textures too */
 			{
 				GL3_Mat_Make(texNum, image->name, pic, width, height);
+#ifndef YQ2_GL3_GLES3
+				WallReflectance(image, pic, width, height);
+#endif
 			}
 		}
 
@@ -2004,6 +2109,9 @@ LoadSoFImage(const char *name, int softype, qboolean substitute)
 		{
 			t1 = ImgClock();
 			GL3_Mat_Make(image->texnum, image->name, m + ofs0, w0, h0);
+#ifndef YQ2_GL3_GLES3
+			WallReflectance(image, m + ofs0, w0, h0);
+#endif
 			imgt[4] += ImgClock() - t1;
 		}
 	}

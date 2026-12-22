@@ -42,12 +42,15 @@ static qboolean fxstate_valid;
 static GLint u_texmode, u_alphatest, u_fogmode, u_fogstart, u_fogend, u_fogcolor, u_fogplane;
 static GLint u_emis, u_fxlight, u_softp, u_softv, u_depth, u_fxmat; /* GFX-modern (gl3_post.c); u_fxlight is B2 */
 static GLint u_fxheat = -1; /* B3 r_om_fxheat */
+static GLint u_fxeye; /* E2 view jet */
+enum { VIEWJET_TAG = 10, VIEWJET_SMOKE_TAG = 11, VIEWJET_SHADE = 16, VIEWJET_SMOKE_SHADE = 17 };
 static GLint u_relief; /* GFX-modern r_om_holes */
 static GLint u_liq, u_liqeye, u_liqrefl, u_liqrip; /* GFX-modern r_om_water (gl3_liquid.c) */
 static GLint u_pf0, u_pf1, u_pf2, u_pfpl; /* GFX-modern r_om_ppfog (gl3_fog.c) */
 static GLint u_fogtab; /* r_om_ppfog region table (GL_TEXTURE4) */
 
 static GLuint u_program; /* program the uniform locations belong to */
+static cvar_t *r_om_fx_visiblequota; /* opt-in SPEC-412 visible-chain accounting */
 
 static void
 QueryUniforms(void)
@@ -73,6 +76,7 @@ QueryUniforms(void)
 	u_softp = glGetUniformLocation(prog, "omSoftP");
 	u_softv = glGetUniformLocation(prog, "omSoftV");
 	u_fxheat = glGetUniformLocation(prog, "omFxHeat"); /* B3 */
+	u_fxeye = glGetUniformLocation(prog, "omFxEye");
 	u_depth = glGetUniformLocation(prog, "omDepth");
 	u_pf0 = glGetUniformLocation(prog, "omPF0");
 	u_pf1 = glGetUniformLocation(prog, "omPF1");
@@ -89,6 +93,7 @@ QueryUniforms(void)
 void
 GL3_FX_Init(void)
 {
+	r_om_fx_visiblequota = ri.Cvar_Get("r_om_fx_visiblequota", "0", CVAR_ARCHIVE);
 	glGenVertexArrays(1, &vaofx);
 	GL3_BindVAO(vaofx);
 	glGenBuffers(1, &vbofx);
@@ -251,6 +256,8 @@ uploaded:
 	}
 
 	glUniform1i(u_texmode, st->texnum ? st->texmode : 2);
+	if (st->texmode == 3 && st->texnum)
+		glUniform3fv(u_fxeye, 1, r_newrefdef.vieworg);
 	glUniform1i(u_alphatest, st->alphatest ? 1 : 0);
 	glUniform1i(u_fogmode, st->fogmode);
 
@@ -269,6 +276,11 @@ uploaded:
 		int soft = (st->soft && GL3_Post_DepthReady()) ? st->soft : 0;
 
 		GL3_Post_FxEmis(st->blend, emis);
+
+		if ((st->heatmode == 5) || (st->heatmode == 7) || (st->heatmode == 8))
+		{
+			emis[0] = emis[1] = emis[2] = emis[3] = 0.0f;
+		}
 		glUniform4fv(u_emis, 1, emis);
 		/* B2: blend 2 is a light; 3, 4 and 5 multiply or darken the light already stored. Sent every batch. */
 		GL3_FxLight_Feed(fxlight, st->blend == 2, (st->blend == 3) || (st->blend == 4) || (st->blend == 5));
@@ -297,7 +309,23 @@ uploaded:
 		{
 			float heat[4];
 
-			GL3_FxHeat_Feed(heat, st->heatmode);
+			if ((st->heatmode == VIEWJET_SHADE) || (st->heatmode == VIEWJET_SMOKE_SHADE))
+			{
+				heat[0] = (float)st->heatmode;
+				heat[2] = heat[3] = 0.0f;
+				glUniform3fv(u_fxeye, 1, r_newrefdef.vieworg);
+			}
+			else if ((st->heatmode == 15) || (st->heatmode == 18) || (st->heatmode == 19))
+			{
+				/* Cheap level-fire cards do not require B3's scene copy (Low/GLES). */
+				heat[0] = (float)st->heatmode;
+				heat[2] = heat[3] = 0.0f;
+			}
+			else
+			{
+				GL3_FxHeat_Feed(heat, st->heatmode);
+			}
+			heat[1] = r_newrefdef.time;
 
 			if (u_fxheat != -1)
 			{
@@ -460,7 +488,7 @@ GL3_SoF_ClearLightCache(void)
 	AmbCacheClear(); /* r_om_ambcube probes: gl3_worldmodel is always mod_known[0], its pointer never told maps apart */
 }
 
-/* first surface with a lightmap hit by the ray; static light into color */
+/* First surface index hit by the ray (-1 on miss); static light into color. */
 static int
 LightTrace(mnode_t *node, const vec3_t start, const vec3_t end, vec3_t color)
 {
@@ -536,11 +564,12 @@ LightTrace(mnode_t *node, const vec3_t start, const vec3_t end, vec3_t color)
 		if (!surf->samples)
 		{
 			color[0] = color[1] = color[2] = 0;
-			return 1;
+			return (int)(surf - gl3_worldmodel->surfaces);
 		}
 
-		ds = (ds / 16) / (surf->lmstep[0] / 16);
-		dt = (dt / 16) / (surf->lmstep[1] / 16);
+		/* step is 16 or 32 on the map, 8 where the re-bake halved the grid */
+		ds /= surf->lmstep[0];
+		dt /= surf->lmstep[1];
 
 		if ((ds >= surf->lmsize[0]) || (dt >= surf->lmsize[1]))
 		{
@@ -554,11 +583,29 @@ LightTrace(mnode_t *node, const vec3_t start, const vec3_t end, vec3_t color)
 		{
 			const float *rgb = r_newrefdef.lightstyles ?
 				r_newrefdef.lightstyles[surf->styles[maps]].rgb : vec3_origin;
+			float keep[3];
 			int j;
+
+			VectorCopy(rgb, keep);
+
+			/* the view weapon is sampled at the eye. A lamp layer that is off for the
+			   world must stay on here, or the probes 16 units apart stripe the gun */
+			{
+				extern int GL3_Relight_LampStyle(void);
+				int st = GL3_Relight_LampStyle();
+				vec3_t eye;
+
+				VectorSubtract(mid, r_newrefdef.vieworg, eye);
+
+				if ((st >= 0) && (surf->styles[maps] == st) && (DotProduct(eye, eye) < (32.0f * 32.0f)))
+				{
+					VectorSet(keep, 1, 1, 1);
+				}
+			}
 
 			for (j = 0; j < 3; j++)
 			{
-				color[j] += lightmap[j] / 255.0f * rgb[j] * gl3_modulate_latched;
+				color[j] += lightmap[j] / 255.0f * keep[j] * gl3_modulate_latched;
 			}
 
 			lightmap += 3 * surf->lmsize[0] * surf->lmsize[1];
@@ -572,7 +619,7 @@ LightTrace(mnode_t *node, const vec3_t start, const vec3_t end, vec3_t color)
 			}
 		}
 
-		return 1;
+		return (int)(surf - gl3_worldmodel->surfaces);
 	}
 
 	return LightTrace(node->children[!side], mid, end, color);
@@ -745,6 +792,13 @@ GL3_SoF_LightPoint(const vec3_t p, vec3_t color, int dir)
 		}
 	}
 
+	/* r_om_dynlamps: the bulb the world is using, on this sample too */
+	{
+		extern void GL3_DynLamps_OnSample(const vec3_t p, vec3_t color);
+
+		GL3_DynLamps_OnSample(p, color);
+	}
+
 	for (i = 0; i < 3; i++)
 	{
 		color[i] *= gl3_modulate_latched;
@@ -774,6 +828,9 @@ typedef struct
 	int x, y, z;
 	int state; /* 0 empty, 1 probed, 2 in solid */
 	float rgb[6][3];
+#ifndef YQ2_GL3_GLES3
+	vec3_t bounce[6];
+#endif
 } ambprobe_t;
 
 static ambprobe_t ambcache[AMBCACHE_SIZE];
@@ -786,6 +843,9 @@ AmbCacheClear(void)
 	ambcacheworld = NULL;
 }
 static cvar_t *r_om_ambcube, *r_om_ambcube_debug;
+#ifndef YQ2_GL3_GLES3
+static cvar_t *r_om_model_bounce, *ambPreset;
+#endif
 
 static const float ambdirs[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
 
@@ -818,8 +878,29 @@ AmbProbe(int x, int y, int z)
 
 	for (d = 0; d < 6; d++)
 	{
+		int face;
 		VectorMA(p, 1024, ambdirs[d], end);
-		hit[d] = (LightTrace(gl3_worldmodel->nodes, p, end, c) >= 0);
+		face = LightTrace(gl3_worldmodel->nodes, p, end, c);
+		hit[d] = face >= 0;
+#ifndef YQ2_GL3_GLES3
+		/* Cache the local return separately: a sky miss must not inherit it,
+		   and changing strength must not invalidate the light probes. */
+		VectorClear(a->bounce[d]);
+		if (hit[d])
+		{
+			const msurface_t *surf = gl3_worldmodel->surfaces + face;
+			const gl3image_t *image = surf->texinfo->image;
+			const cplane_t *plane = surf->plane;
+			float cosine = fabsf(plane->normal[d / 2]);
+			if (image && image != gl3_notexture && cosine > 0.001f)
+			{
+				float dist = (DotProduct(p, plane->normal) - plane->dist) / cosine;
+				float weight = cosine / (1.0f + dist * dist / (96.0f * 96.0f));
+				for (k = 0; k < 3; k++)
+					a->bounce[d][k] = weight * c[k] * image->omreflectance[k];
+			}
+		}
+#endif
 
 		if (hit[d])
 		{
@@ -851,16 +932,23 @@ AmbProbe(int x, int y, int z)
 }
 
 /* the factors for the six axes at p (18 floats, mean brightness 1); false when off or nothing usable */
-qboolean
-GL3_SoF_AmbientCube(const vec3_t p, float *out)
+static qboolean
+AmbientCube(const vec3_t p, float *out, qboolean model)
 {
 	float s, w, wsum = 0, lum = 0, f[3];
 	int cx, cy, cz, i, d, k;
+#ifndef YQ2_GL3_GLES3
+	float strength = 0, bounce[6][3] = {{0}};
+#endif
 
 	if (!r_om_ambcube)
 	{
 		r_om_ambcube = ri.Cvar_Get("r_om_ambcube", "0.7", CVAR_ARCHIVE);
 		r_om_ambcube_debug = ri.Cvar_Get("r_om_ambcube_debug", "0", 0);
+#ifndef YQ2_GL3_GLES3
+		r_om_model_bounce = ri.Cvar_Get("r_om_model_bounce", "-1", CVAR_ARCHIVE);
+		ambPreset = ri.Cvar_Get("r_om_preset", "0", 0);
+#endif
 	}
 
 	/* test aid: +x red, +y green, +z blue, the negative axes dark (2: print the factors of every model instead) */
@@ -880,6 +968,11 @@ GL3_SoF_AmbientCube(const vec3_t p, float *out)
 		return false;
 	}
 
+#ifndef YQ2_GL3_GLES3
+	if (model && (ambPreset->value == 0 || ambPreset->value == 3))
+		strength = r_om_model_bounce->value < 0 ? (ambPreset->value == 3 ? 1.0f : 0.0f) :
+			Q_clamp(r_om_model_bounce->value, 0.0f, 1.0f);
+#endif
 	if (ambcacheworld != gl3_worldmodel)
 	{
 		ambcacheworld = gl3_worldmodel;
@@ -916,6 +1009,10 @@ GL3_SoF_AmbientCube(const vec3_t p, float *out)
 			{
 				out[d * 3 + k] += w * a->rgb[d][k];
 			}
+#ifndef YQ2_GL3_GLES3
+			if (strength > 0)
+				VectorMA(bounce[d], w, a->bounce[d], bounce[d]);
+#endif
 		}
 	}
 
@@ -944,6 +1041,25 @@ GL3_SoF_AmbientCube(const vec3_t p, float *out)
 		out[i] = Q_clamp(out[i], 0.25f, 2.0f);
 	}
 
+#ifndef YQ2_GL3_GLES3
+	if (strength > 0)
+	{
+		/* Broad diffuse lobe: the facing patch and four grazing patches,
+		   never the opposite wall. Limit the gain in very dark rooms. */
+		vec3_t sum = {0};
+		float scale = 1.65f * strength * s / (wsum * (lum + 0.12f));
+		for (d = 0; d < 6; d++)
+			VectorAdd(sum, bounce[d], sum);
+		for (d = 0; d < 6; d++)
+		{
+			for (k = 0; k < 3; k++)
+			{
+				float fill = 0.5f * bounce[d][k] + 0.1f * (sum[k] - bounce[d ^ 1][k]);
+				out[3*d+k] = Q_min(2.0f, out[3*d+k] + scale * fill);
+			}
+		}
+	}
+#endif
 	if (r_om_ambcube_debug->value == 2)
 	{
 		R_Printf(PRINT_ALL, "OMAMB %.0f %.0f %.0f lum %.3f wsum %.3f  +x %.2f -x %.2f +y %.2f -y %.2f +z %.2f -z %.2f\n",
@@ -951,6 +1067,12 @@ GL3_SoF_AmbientCube(const vec3_t p, float *out)
 	}
 
 	return true;
+}
+
+qboolean
+GL3_SoF_AmbientCube(const vec3_t p, float *out)
+{
+	return AmbientCube(p, out, true);
 }
 
 /* ------------------------------------------------------------------
@@ -1140,12 +1262,14 @@ CubeAlong(const float *cube, const vec3_t n, int k)
 /* the volume fan of billboard q: v[0] the centre, v[1..4] the corners, v[5] the first corner again; false: drawn as
    before (r_om_fxvolume 0 or not such a quad) */
 static qboolean
-FxVolumeVerts(const sofalphaquad_t *q, int blend, qboolean lit, const float unlit[4], gl3fxvtx_t v[6])
+FxVolumeVerts(const sofalphaquad_t *q, int blend, qboolean lit, const float unlit[4], gl3fxvtx_t v[18])
 {
-	gl3fxvtx_t c[4];
-	vec3_t light, toeye, dldir[8], dlcol[8];
+	vec3_t light, toeye, dldir[8], dlcol[8], A, B;
 	float cube[18], ob;
+	float radA, radB, cardC, cardS;
 	qboolean hascube;
+	qboolean hot;
+	qboolean step;
 	int i, k, ndl = 0;
 
 	if (!r_om_fxvolume)
@@ -1154,10 +1278,24 @@ FxVolumeVerts(const sofalphaquad_t *q, int blend, qboolean lit, const float unli
 	}
 
 	/* SOF_AQ_VOLUME: a material puff or the armour smoke, a ball even when the global
-	   volume switch is off. SOF_AQ_NOVOLUME: that same armour smoke stays the original
-	   flat card when the look is off (it is unlit, so the global path would ball it). */
-	if ((q->flags & SOF_AQ_NOVOLUME) || !(q->flags & SOF_AQ_BILLBOARD) || (q->flags & SOF_AQ_ORIENTED) ||
-		(blend != 1))
+	   volume switch is off. An additive volume is the flamethrower stream: the same
+	   circle, in the card's own colour, not the smoke light. SOF_AQ_NOVOLUME: that
+	   same armour smoke stays the original flat card when the look is off. */
+	hot = (q->flags & SOF_AQ_VOLUME) && (blend == 2);
+	/* Level fire is not additive, so the blend test above misses it and the
+	   smoke disk draws instead. Any hot card keeps its tongue. */
+	if ((q->flags & SOF_AQ_VOLUME) && (q->engine[0] == OM_FXHEAT_MAGIC) &&
+		(q->engine[1] == OM_FXHEAT_HOT) && (q->engine[3] != 7) && (q->engine[3] != 9))
+	{
+		return false;
+	}
+
+	/* A step reuses the flat chip helper, so the dust carries NOVOLUME and
+	   draws as a square. smkwht is that step, and only that step. */
+	step = (q->flags & SOF_AQ_VOLUME) && q->texname && Q_strcasestr(q->texname, "smkwht");
+
+	if (((q->flags & SOF_AQ_NOVOLUME) && !step) || !(q->flags & SOF_AQ_BILLBOARD) || (q->flags & SOF_AQ_ORIENTED) ||
+		((blend != 1) && !hot))
 	{
 		return false;
 	}
@@ -1167,9 +1305,24 @@ FxVolumeVerts(const sofalphaquad_t *q, int blend, qboolean lit, const float unli
 		return false;
 	}
 
-	BillboardVerts(q, unlit, c);
+	/* Same plane as a card: camera axes, the card's angle, the two radii.
+	   A circle, not the four corners, so the sprite is not cut into wedges. */
+	VectorCopy(vup, A);
+	VectorCopy(vright, B);
+	radA = q->v0c[0];
+	radB = q->v0c[1];
+	/* A flame card is a tall tongue. The fan used that whole box, so the
+	   fire became a sun. The ball is the hot core, not the card. */
+	if (hot && (q->engine[3] != 7) && (q->engine[3] != 9))
+	{
+		radA *= 0.38f;
+		radB *= 0.38f;
+	}
+	cardC = q->f18;
+	cardS = q->f1c;
+
 	GL3_SoF_LightPoint(q->origin, light, 255);
-	hascube = GL3_SoF_AmbientCube(q->origin, cube);
+	hascube = AmbientCube(q->origin, cube, false);
 	ob = gl3state.uni3DData.overbrightbits;
 	VectorSubtract(r_newrefdef.vieworg, q->origin, toeye);
 	VectorNormalize(toeye);
@@ -1193,11 +1346,13 @@ FxVolumeVerts(const sofalphaquad_t *q, int blend, qboolean lit, const float unli
 		}
 	}
 
-	/* the five points: centre, then the corners */
-	for (i = 0; i < 5; i++)
+	/* centre, 16 rim points. The first rim point is repeated afterwards. */
+	for (i = 0; i < 17; i++)
 	{
 		gl3fxvtx_t *o = &v[i];
 		vec3_t n;
+
+		o->aux[0] = o->aux[1] = 0;
 
 		if (i == 0)
 		{
@@ -1207,10 +1362,31 @@ FxVolumeVerts(const sofalphaquad_t *q, int blend, qboolean lit, const float unli
 		}
 		else
 		{
+			float ang = (float)(i - 1) * (6.2831853f / 16.0f);
+			float u = cosf(ang) * radA;
+			float w = sinf(ang) * radB;
+			float ka = u * cardC + w * cardS;
+			float kb = w * cardC - u * cardS;
 			vec3_t out;
+			int j;
 
-			*o = c[i - 1];
-			VectorSubtract(o->pos, q->origin, out);
+			for (j = 0; j < 3; j++)
+			{
+				out[j] = ka * A[j] + kb * B[j];
+				o->pos[j] = q->origin[j] + out[j];
+			}
+
+			/* Smoke stays one texel. A flame fan needs a real shape, and its
+			   shader does not read the sprite, so the white centre cannot spread. */
+			if (q->engine[3] == 9)
+			{
+				o->st[0] = 0.5f + 0.5f * cosf(ang);
+				o->st[1] = 0.5f + 0.5f * sinf(ang);
+			}
+			else
+			{
+				o->st[0] = o->st[1] = 0.5f;
+			}
 			VectorNormalize(out);
 			/* a sphere's normal at its rim seen from the eye, a little short of edge-on (smoke is soft) */
 			for (k = 0; k < 3; k++)
@@ -1219,6 +1395,47 @@ FxVolumeVerts(const sofalphaquad_t *q, int blend, qboolean lit, const float unli
 			}
 
 			VectorNormalize(n);
+		}
+
+		if (hot)
+		{
+			/* Yellow core, dark red rim. The rim alpha is 0, so the edge fades
+			   instead of cutting a coin of the card's own white. The stream's
+			   copy of that was too dim and the jet vanished, so its core stays bright. */
+			if ((q->engine[3] == 7) || (q->engine[3] == 9))
+			{
+				if (i == 0)
+				{
+					o->rgba[0] = 1.0f;
+					o->rgba[1] = 0.55f;
+					o->rgba[2] = 0.08f;
+					o->rgba[3] = 0.95f;
+				}
+				else
+				{
+					o->rgba[0] = 0.25f;
+					o->rgba[1] = 0.04f;
+					o->rgba[2] = 0.0f;
+					o->rgba[3] = 0.15f;
+				}
+				continue;
+			}
+
+			if (i == 0)
+			{
+				o->rgba[0] = unlit[0] * 0.55f;
+				o->rgba[1] = unlit[1] * 0.28f;
+				o->rgba[2] = unlit[2] * 0.05f;
+				o->rgba[3] = unlit[3] * 0.45f;
+			}
+			else
+			{
+				o->rgba[0] = unlit[0] * 0.28f;
+				o->rgba[1] = unlit[1] * 0.04f;
+				o->rgba[2] = 0.0f;
+				o->rgba[3] = 0.0f;
+			}
+			continue;
 		}
 
 		for (k = 0; k < 3; k++)
@@ -1237,10 +1454,10 @@ FxVolumeVerts(const sofalphaquad_t *q, int blend, qboolean lit, const float unli
 			o->rgba[k] = unlit[k] * Q_clamp(gl3_colortable[idx] / 255.0f * ob, 0.06f, 1.6f);
 		}
 
-		o->rgba[3] = unlit[3];
+		o->rgba[3] = (i == 0) ? unlit[3] : 0.0f;
 	}
 
-	v[5] = v[1];
+	v[17] = v[1];
 	return true;
 }
 
@@ -1743,23 +1960,495 @@ DrawHeatHaze(const sofalphaquad_t *q, const gl3fxstate_t *base)
 	GL3_FX_Add(v, 4, GL_TRIANGLE_FAN);
 }
 
+/* om_fxtrace4: actual draw pass, paired with OMFIRESOURCE by quad address.
+   No draw/state change; the final add is the original call. */
+static void
+FireTraceDraw(const sofalphaquad_t *q, const gl3fxstate_t *st, const gl3fxvtx_t *v, int n, GLenum mode)
+{
+	static cvar_t *trace;
+	if (!trace)
+		trace = ri.Cvar_Get("om_fxtrace", "0", 0);
+	if (trace->value >= 4)
+	{
+		static int frame = -1;
+		static float next;
+		static qboolean sample;
+		if (frame != gl3_framecount)
+		{
+			frame = gl3_framecount;
+			sample = (trace->value >= 5) || (r_newrefdef.time >= next);
+			if (sample)
+				next = r_newrefdef.time + 0.1f;
+		}
+		if (sample)
+			Com_Printf("OMFIREPASS frame %d t %.6f q %p tex %s tag %d heat %.1f blend %d n %d mode %u org %.4f %.4f %.4f a %.4f qa %d detail %d auxY %.4f\n",
+				gl3_framecount, r_newrefdef.time, (const void *)q, q->texname ? q->texname : "-",
+				q->engine[3], (double)st->heatmode, st->blend, n, (unsigned int)mode,
+                q->origin[0], q->origin[1], q->origin[2], n > 0 ? v[0].rgba[3] : 0.0, q->color[3],
+				(n > 0 && (st->heatmode == 18 || st->heatmode == 19) && v[0].aux[1] > 1.5f),
+				(n > 0 && (st->heatmode == 18 || st->heatmode == 19)) ? v[0].aux[1] : 0.0);
+	}
+	GL3_FX_Add(v, n, mode);
+}
+
 static void
 HeatDraw(const sofalphaquad_t *q, gl3fxstate_t *st, gl3fxvtx_t *v, int n, int kind, GLenum mode)
 {
 	int i;
+	qboolean detail = false;
 
-	if (GL3_FxHeat_Active() && (kind >= 1))
+	if ((q->engine[0] == OM_FXHEAT_MAGIC) && ((q->engine[3] == 12) || (q->engine[3] == 13)))
+	{
+		/* Dev-only layer isolation, no simulation changes: bit1 hides tongues,
+		   bit2 hides this profile's authored sparks. Off renders both. */
+		/* Independent preview switch. The existing passes/geometry stay;
+		   aux.y carries only an optional density-detail bit. */
+		static cvar_t *layers, *leveldetail;
+		if (!leveldetail)
+			leveldetail = ri.Cvar_Get("r_om_leveldetail", "0", 0);
+#ifndef YQ2_GL3_GLES3
+		if (leveldetail->value > 0)
+		{
+			static cvar_t *preset;
+			int quality;
+			if (!preset)
+				preset = ri.Cvar_Get("r_om_preset", "0", 0);
+			quality = (int)preset->value;
+			detail = quality == 0 || quality == 2 || quality == 3;
+		}
+#endif
+		if (!layers)
+			layers = ri.Cvar_Get("r_om_firelayers", "0", 0);
+		if ((int)layers->value & ((q->engine[3] == 12) ? 1 : 2))
+			return;
+	}
+
+	if ((q->engine[0] == OM_FXHEAT_MAGIC) && (q->engine[3] == 13) && (n == 4))
+	{
+		gl3fxstate_t fire = *st;
+		vec3_t side = { vright[0], vright[1], 0.0f };
+		float size = Q_max(q->v0c[0], q->v0c[1]);
+		float overhead = Q_clamp((fabsf(vforward[2]) - 0.65f) / 0.25f, 0.0f, 1.0f);
+		overhead = overhead * overhead * (3.0f - 2.0f * overhead);
+		VectorNormalize(side);
+		for (i = 0; i < 4; i++)
+		{
+			vec3_t d;
+			VectorSubtract(v[i].pos, q->origin, d);
+			/* Reorient the density, not the authored card/trajectory. Small
+			   sparks retain their sprite footprint; large cards carry folds. */
+			v[i].st[0] = 0.5f + DotProduct(d, side) / (2.0f * Q_max(q->v0c[1], 0.1f));
+			v[i].st[1] = 0.5f + d[2] / (2.0f * Q_max(q->v0c[0], 0.1f));
+			/* World Z collapses across an eye-facing card seen from above.
+			   Tilt only the density basis toward camera up, keeping its full
+			   soft footprint at the pole and the front/side look unchanged. */
+			v[i].st[1] += overhead * (DotProduct(d, vup) - d[2]) /
+				(2.0f * Q_max(q->v0c[0], 0.1f));
+			v[i].aux[0] = q->engine[2] * 0.618034f;
+			v[i].aux[1] = Q_clamp((size - 2.5f) / 5.5f, 0.0f, 1.0f) + (detail ? 2.0f : 0.0f);
+			v[i].rgba[3] = q->color[3] / 255.0f;
+		}
+		/* Additive spark disks fed the same pile into radiance and bloom,
+		   hiding all tongues in white. Bounded alpha keeps a yellow core.
+		   This local state cannot change another chain or the cvar-off path. */
+		fire.blend = 1;
+		fire.alphatest = false;
+		fire.heatmode = 19;
+		fire.soft = st->soft ? 1 : 0;
+		SetPointFog(&fire, QuadFog(q), q->origin, 1);
+		if (GL3_FxHeat_Active() && (kind == 2) && !(q->flags & SOF_AQ_BATCHED))
+			DrawHeatHaze(q, &fire);
+		GL3_FX_SetState(&fire);
+		FireTraceDraw(q, &fire, v, n, mode);
+		return;
+	}
+
+	if ((q->engine[0] == OM_FXHEAT_MAGIC) && (q->engine[3] == 12) && (n == 4))
+	{
+		vec3_t side = { vright[0], vright[1], 0.0f };
+		VectorNormalize(side);
+		for (i = 0; i < 4; i++)
+		{
+			float x = (i == 1 || i == 2) ? 1.0f : -1.0f;
+			float y = (i >= 2) ? 1.0f : -1.0f;
+			VectorMA(q->origin, x * q->v0c[1], side, v[i].pos);
+			v[i].pos[2] += y * q->v0c[0];
+			v[i].st[0] = 0.5f + 0.5f * x;
+			v[i].st[1] = 0.5f + 0.5f * y;
+			v[i].aux[0] = q->normal[0];
+			v[i].aux[1] = detail ? 2.0f : 0.0f;
+		}
+		st->heatmode = 18;
+		st->alphatest = false;
+		GL3_FX_SetState(st);
+		FireTraceDraw(q, st, v, n, mode);
+		return;
+	}
+
+	/* A volume is a soft ball. Boiling its UVs draws stripes across a puff
+	   this large. Fire has no volume flag, so it still boils. */
+	if ((q->flags & SOF_AQ_VOLUME) && (kind != 2))
+	{
+		for (i = 0; i < n; i++)
+		{
+			v[i].aux[0] = v[i].aux[1] = 0;
+		}
+
+		/* The sprite texel is a small pale mark. A flagged flame is the vertex colour. */
+		float along = 1.0f;
+		int sideon = 0;
+
+		if ((q->engine[2] == 1) || (q->engine[2] == 2))
+		{
+			along = fabsf(DotProduct(q->normal, vforward));
+			sideon = along < 0.50f;
+		}
+
+		/* Living cards, not a fixed spindle. The shader is the bright core and dark edge. */
+
+
+		if ((q->engine[3] == 9) && (q->engine[2] == 0) && (n >= 3) && !sideon)
+		{
+			static const float zoff[2] = { 0.0f, 8.0f };
+			static const float zrad[2] = { 36.0f, 22.0f };
+			int d;
+
+			st->heatmode = 15;
+
+			for (d = 0; d < 2; d++)
+			{
+				gl3fxvtx_t qv[4];
+				int i;
+
+				for (i = 0; i < 4; i++)
+				{
+					float su = (i == 1 || i == 2) ? 1.0f : -1.0f;
+					float sv = (i >= 2) ? 1.0f : -1.0f;
+					int a;
+
+					for (a = 0; a < 3; a++)
+					{
+						qv[i].pos[a] = v[0].pos[a] + vright[a] * su * zrad[d] * 0.62f + vup[a] * sv * zrad[d] * 1.25f - vforward[a] * 12.0f + vright[a] * sinf(r_newrefdef.time * 5.0f) * 3.0f;
+					}
+
+					qv[i].pos[2] += zoff[d] + 6.0f * sinf(r_newrefdef.time * 6.0f);
+					qv[i].st[0] = (su + 1.0f) * 0.5f;
+					qv[i].st[1] = (sv + 1.0f) * 0.5f;
+					qv[i].rgba[0] = 1.0f;
+					qv[i].rgba[1] = (d == 0) ? 0.28f : (d == 1) ? 0.55f : 0.82f;
+					qv[i].rgba[2] = 0.05f;
+					qv[i].rgba[3] = 1.0f;
+				}
+
+				GL3_FX_SetState(st);
+				FireTraceDraw(q, st, qv, 4, GL_TRIANGLE_FAN);
+			}
+
+			return;
+			gl3fxvtx_t rim[18];
+			gl3fxstate_t rst = *st;
+			int k;
+
+			memcpy(rim, v, sizeof(rim));
+			rim[0].rgba[0] = rim[0].rgba[1] = rim[0].rgba[2] = 0.0f;
+			rim[0].rgba[3] = 0.0f;
+
+			for (k = 1; k < n && k < 18; k++)
+			{
+				int a;
+
+				for (a = 0; a < 3; a++)
+				{
+					rim[k].pos[a] = v[0].pos[a] + (v[k].pos[a] - v[0].pos[a]) * 1.30f;
+				}
+
+				rim[k].rgba[0] = 0.10f;
+				rim[k].rgba[1] = 0.015f;
+				rim[k].rgba[2] = 0.0f;
+				rim[k].rgba[3] = 0.40f;
+			}
+
+			st->heatmode = 12;
+
+			/* Standing flame. Closed at both ends so it is not a flat card. */
+			{
+				gl3fxvtx_t tri[6];
+				vec3_t up = { 0.0f, 0.0f, 1.0f };
+				vec3_t side;
+				static const float along[6] = { -11.0f, -5.0f, 1.0f, 7.0f, 12.0f, 16.0f };
+				static const float rads[6] = { 4.2f, 7.0f, 7.6f, 5.2f, 2.4f, 0.05f };
+				static const float alongv[6] = { 0.02f, 0.22f, 0.42f, 0.62f, 0.82f, 0.98f };
+				int ring, a;
+
+				CrossProduct(vforward, up, side);
+				VectorNormalize(side);
+
+				for (ring = 0; ring < 5; ring++)
+				{
+					for (a = 0; a < 16; a++)
+					{
+						float ang0 = (float)a * ((float)M_PI / 8.0f);
+						float ang1 = (float)(a + 1) * ((float)M_PI / 8.0f);
+						int t;
+
+						for (t = 0; t < 6; t++)
+						{
+							int ringi = (t == 2 || t == 3 || t == 5) ? ring + 1 : ring;
+							float ang = (t == 1 || t == 4 || t == 5) ? ang1 : ang0;
+							float cc = cosf(ang);
+							float ss = sinf(ang);
+							float ww = along[ringi];
+							float rr = rads[ringi] * (1.0f + 0.16f * sinf(ang * 2.0f + (float)ringi));
+
+							rr *= 0.70f + 0.30f * sinf(r_newrefdef.time * 9.0f + ang * 3.0f + ww * 0.3f);
+							tri[t] = v[0];
+							tri[t].pos[0] = v[0].pos[0] + up[0] * ww + (side[0] * cc + vforward[0] * ss) * rr;
+							tri[t].pos[1] = v[0].pos[1] + up[1] * ww + (side[1] * cc + vforward[1] * ss) * rr;
+							tri[t].pos[2] = v[0].pos[2] + up[2] * ww + (side[2] * cc + vforward[2] * ss) * rr;
+							tri[t].st[0] = 0.5f + 0.62f * cc;
+							tri[t].st[1] = alongv[ringi];
+							tri[t].rgba[3] = fmaxf(0.55f, 1.0f - rr * 0.035f);
+						}
+
+						GL3_FX_SetState(st);
+						FireTraceDraw(q, st, tri, 6, GL_TRIANGLES);
+					}
+				}
+			}
+			return;
+		}
+		else
+		{
+			st->heatmode = 0;
+		}
+
+		/* Front is near 0.2 and stays the upright tongue.
+		   Side and three-quarter views are above 0.4. */
+		if ((q->engine[2] == 1) && (n >= 4))
+		{
+			vec3_t jet, side;
+			float across;
+			float cx, cy, cz;
+			int k;
+
+			VectorMA(q->normal, -DotProduct(q->normal, vforward), vforward, jet);
+			across = VectorNormalize(jet);
+
+			/* Front sits near 0.2. A three-quarter view is near 0.5. */
+			if (across > 0.40f)
+			{
+				static const float offs[5] = { -2.0f, 3.0f, 8.0f, 12.0f, 15.0f };
+				static const float rad[5] = { 11.0f, 10.0f, 8.5f, 7.0f, 5.0f };
+				int d;
+
+				st->heatmode = 14;
+				{
+					vec3_t aim;
+					VectorCopy(q->normal, aim);
+					if (VectorNormalize(aim) < 0.1f)
+						VectorCopy(jet, aim);
+					if (DotProduct(aim, vforward) < -0.35f)
+						VectorScale(aim, -1.0f, aim);
+					VectorCopy(aim, jet);
+				}
+
+				for (d = 0; d < 5; d++)
+				{
+					gl3fxvtx_t qv[4];
+					vec3_t c;
+					int i;
+
+					VectorMA(v[0].pos, offs[d], jet, c);
+
+					for (i = 0; i < 4; i++)
+					{
+						float su = (i == 1 || i == 2) ? 1.0f : -1.0f;
+						float sv = (i >= 2) ? 1.0f : -1.0f;
+						int a;
+
+						for (a = 0; a < 3; a++)
+						{
+							qv[i].pos[a] = c[a] + jet[a] * su * rad[d] * 1.8f + vup[a] * (sv * 0.55f + 0.55f) * rad[d];
+						}
+
+						qv[i].st[0] = (su + 1.0f) * 0.5f;
+						qv[i].st[1] = (sv + 1.0f) * 0.5f;
+						qv[i].rgba[0] = qv[i].rgba[1] = qv[i].rgba[2] = qv[i].rgba[3] = 1.0f;
+					}
+
+					GL3_FX_SetState(st);
+					FireTraceDraw(q, st, qv, 4, GL_TRIANGLE_FAN);
+				}
+
+				return;
+				CrossProduct(vforward, jet, side);
+				VectorNormalize(side);
+				cx = v[0].pos[0];
+				cy = v[0].pos[1];
+				cz = v[0].pos[2];
+
+				for (k = 1; k < n && k < 18; k++)
+				{
+					float u = (v[k].st[0] - 0.5f) * 9.0f;
+					float w = (v[k].st[1] - 0.5f) * 36.0f;
+					int a;
+
+					for (a = 0; a < 3; a++)
+					{
+						float c = (a == 0) ? cx : (a == 1) ? cy : cz;
+
+						v[k].pos[a] = c + jet[a] * w + side[a] * u;
+					}
+				}
+
+					/* Tube. The side toward the camera is the bright core. */
+					{
+						gl3fxvtx_t tri[6];
+						static const float along[6] = { -16.0f, -10.0f, -2.0f, 6.0f, 14.0f, 20.0f };
+						static const float rads[6] = { 0.4f, 6.0f, 9.0f, 7.0f, 3.2f, 0.4f };
+						static const float alongv[6] = { 0.02f, 0.22f, 0.42f, 0.62f, 0.82f, 0.98f };
+						int ring, a;
+
+						for (ring = 0; ring < 5; ring++)
+						{
+							for (a = 0; a < 16; a++)
+							{
+								float ang0 = (float)a * ((float)M_PI / 8.0f);
+								float ang1 = (float)(a + 1) * ((float)M_PI / 8.0f);
+								int t;
+
+								for (t = 0; t < 6; t++)
+								{
+									int ringi = (t == 2 || t == 3 || t == 5) ? ring + 1 : ring;
+									float ang = (t == 1 || t == 4 || t == 5) ? ang1 : ang0;
+									float cc = cosf(ang);
+									float ss = sinf(ang);
+									float ww = along[ringi];
+									float rr = rads[ringi] * (1.0f + 0.16f * sinf(ang * 2.0f + (float)ringi));
+
+									rr *= 0.70f + 0.30f * sinf(r_newrefdef.time * 9.0f + ang * 3.0f + ww * 0.3f);
+									tri[t] = v[0];
+									tri[t].pos[0] = v[0].pos[0] + jet[0] * ww + (side[0] * cc + vforward[0] * ss) * rr;
+									tri[t].pos[1] = v[0].pos[1] + jet[1] * ww + (side[1] * cc + vforward[1] * ss) * rr;
+									tri[t].pos[2] = v[0].pos[2] + jet[2] * ww + (side[2] * cc + vforward[2] * ss) * rr;
+									tri[t].st[0] = 0.5f + 0.62f * cc;
+									tri[t].st[1] = alongv[ringi];
+									tri[t].rgba[3] = fmaxf(0.55f, 1.0f - rr * 0.035f);
+								}
+
+								GL3_FX_SetState(st);
+								FireTraceDraw(q, st, tri, 6, GL_TRIANGLES);
+							}
+						}
+					}
+					return;
+				}
+				else
+				{
+					gl3fxvtx_t tri[6];
+					vec3_t up = { 0.0f, 0.0f, 1.0f };
+					vec3_t face;
+					static const float along[6] = { -8.0f, -3.0f, 2.0f, 6.0f, 10.0f, 13.0f };
+					static const float rads[6] = { 1.6f, 3.2f, 3.8f, 2.6f, 1.2f, 0.05f };
+					static const float alongv[6] = { 0.02f, 0.22f, 0.42f, 0.62f, 0.82f, 0.98f };
+					int ring, a;
+
+					st->heatmode = 12;
+					CrossProduct(vforward, up, face);
+					VectorNormalize(face);
+
+					for (ring = 0; ring < 5; ring++)
+					{
+						for (a = 0; a < 16; a++)
+						{
+							float ang0 = (float)a * ((float)M_PI / 8.0f);
+							float ang1 = (float)(a + 1) * ((float)M_PI / 8.0f);
+							int t;
+
+							for (t = 0; t < 6; t++)
+							{
+								int ringi = (t == 2 || t == 3 || t == 5) ? ring + 1 : ring;
+								float ang = (t == 1 || t == 4 || t == 5) ? ang1 : ang0;
+								float cc = cosf(ang);
+								float ss = sinf(ang);
+								float ww = along[ringi];
+								float rr = rads[ringi] * (1.0f + 0.16f * sinf(ang * 2.0f + (float)ringi));
+
+								rr *= 0.70f + 0.30f * sinf(r_newrefdef.time * 9.0f + ang * 3.0f + ww * 0.3f);
+								tri[t] = v[0];
+								tri[t].pos[0] = v[0].pos[0] + up[0] * ww + (face[0] * cc + vforward[0] * ss) * rr;
+								tri[t].pos[1] = v[0].pos[1] + up[1] * ww + (face[1] * cc + vforward[1] * ss) * rr;
+								tri[t].pos[2] = v[0].pos[2] + up[2] * ww + (face[2] * cc + vforward[2] * ss) * rr;
+								tri[t].st[0] = 0.5f + 0.62f * cc;
+								tri[t].st[1] = alongv[ringi];
+								tri[t].rgba[3] = fmaxf(0.55f, 1.0f - rr * 0.035f);
+							}
+
+							GL3_FX_SetState(st);
+							FireTraceDraw(q, st, tri, 6, GL_TRIANGLES);
+						}
+					}
+					return;
+				}
+			}
+
+		GL3_FX_SetState(st);
+		FireTraceDraw(q, st, v, n, mode);
+		return;
+	}
+
+	if ((q->engine[0] == OM_FXHEAT_MAGIC) && (q->engine[3] == VIEWJET_SMOKE_TAG) &&
+		(q->flags & SOF_AQ_BILLBOARD))
+	{
+		st->heatmode = VIEWJET_SMOKE_SHADE; /* independent of B3, including on GLES */
+	}
+	else if (GL3_FxHeat_Active() && (kind >= 1))
 	{
 		HeatStamp(q, v, n);
 
-		if ((kind == 2) && (q->flags & SOF_AQ_BILLBOARD) && !(q->flags & SOF_AQ_BATCHED))
+		if ((kind == 2) && (q->flags & SOF_AQ_BILLBOARD) && !(q->flags & SOF_AQ_BATCHED) &&
+			(q->engine[3] != 1) && (q->engine[3] != 2))
 		{
 			DrawHeatHaze(q, st);
 		}
 
 		/* Hot billboards keep the stock sprite and are shaded per pixel.
-		   Smoke and everything else only boil. */
-		st->heatmode = ((kind == 2) && (q->flags & SOF_AQ_BILLBOARD)) ? 2 : 1;
+		   Smoke and everything else only boil. A flagged dark flame is
+		   painted from its own brightness, so the black square drops out.
+		   A stream card darkens toward its own edge. */
+		/* The batch kind is the first card. A flame behind a spark would
+		   otherwise stay the dark sprite. The flag is on this card. */
+		if ((q->engine[0] == OM_FXHEAT_MAGIC) && (q->engine[1] == OM_FXHEAT_HOT) &&
+			(q->engine[3] == 1) && (q->flags & SOF_AQ_BILLBOARD))
+		{
+			st->heatmode = 4;
+		}
+		else if ((q->engine[0] == OM_FXHEAT_MAGIC) && (q->engine[3] == 2) &&
+			(q->flags & SOF_AQ_BILLBOARD))
+		{
+			st->heatmode = 5;
+		}
+		else if ((q->engine[0] == OM_FXHEAT_MAGIC) && (q->engine[3] == 3) &&
+			(q->flags & SOF_AQ_BILLBOARD))
+		{
+			st->heatmode = 6;
+		}
+		else if ((q->engine[0] == OM_FXHEAT_MAGIC) && (q->engine[3] == 4) &&
+			(q->flags & SOF_AQ_BILLBOARD))
+		{
+			st->heatmode = 13;
+		}
+		else if ((q->engine[0] == OM_FXHEAT_MAGIC) && (q->engine[3] == 7) &&
+			(q->flags & SOF_AQ_BILLBOARD))
+		{
+			/* Stream cards. A bright core and a dark edge, and not fed to the bloom.
+			   The fan is 18 verts: its own colour, not the dark sprite. */
+			st->heatmode = (n >= 18) ? 9 : 5;
+		}
+		else
+		{
+			st->heatmode = ((kind == 2) && (q->flags & SOF_AQ_BILLBOARD)) ? 2 : 1;
+		}
 	}
 	else
 	{
@@ -1771,8 +2460,102 @@ HeatDraw(const sofalphaquad_t *q, gl3fxstate_t *st, gl3fxvtx_t *v, int n, int ki
 		st->heatmode = 0;
 	}
 
+	/* Stream only: a dark rim behind the additive core. The core stays the bright jet. */
+	if ((st->heatmode == 5) && (q->engine[3] == 7) && (n == 4))
+	{
+		gl3fxvtx_t rim[4];
+		gl3fxstate_t rst = *st;
+		vec3_t c = {0, 0, 0};
+		int k;
+
+		memcpy(rim, v, sizeof(rim));
+
+		for (k = 0; k < 4; k++)
+		{
+			VectorAdd(c, rim[k].pos, c);
+		}
+
+		VectorScale(c, 0.25f, c);
+
+		for (k = 0; k < 4; k++)
+		{
+			int a;
+
+			for (a = 0; a < 3; a++)
+			{
+				rim[k].pos[a] = c[a] + (rim[k].pos[a] - c[a]) * 1.28f;
+			}
+		}
+
+		rst.heatmode = 8;
+		rst.blend = 1;
+		rst.alphatest = false;
+		GL3_FX_SetState(&rst);
+		FireTraceDraw(q, &rst, rim, 4, mode);
+	}
+
 	GL3_FX_SetState(st);
-	GL3_FX_Add(v, n, mode);
+	FireTraceDraw(q, st, v, n, mode);
+}
+
+/* E2: a screen bound for one finite volume, not a strip drawn end on.
+   Project the near/far corners of both ends, then let the fragment ray
+   find the actual shape inside. The vertex payload is constant per quad. */
+static void
+DrawViewJet(sofalphaquad_t *q)
+{
+	gl3fxvtx_t v[4] = {0};
+	gl3fxstate_t st;
+	float radius = q->f18, near_clip = r_nearclipdist->value + 0.1f, depth = 1.0e9f;
+	float left = 1.0e9f, right = -1.0e9f, bottom = 1.0e9f, top = -1.0e9f;
+	int end, corner;
+
+	for (end = 0; end < 2; end++)
+	{
+		const float *point = end ? q->v0c : q->origin;
+		vec3_t rel;
+		float x, y, z;
+		VectorSubtract(point, r_newrefdef.vieworg, rel);
+		x = DotProduct(rel, vright);
+		y = DotProduct(rel, vup);
+		z = DotProduct(rel, vforward);
+		if (z <= near_clip + radius)
+		{
+			return;
+		}
+		depth = fminf(depth, z - radius);
+		for (corner = -1; corner <= 1; corner += 2)
+		{
+			float invz = 1.0f / (z + corner * radius);
+			left = fminf(left, (x - radius) * invz);
+			right = fmaxf(right, (x + radius) * invz);
+			bottom = fminf(bottom, (y - radius) * invz);
+			top = fmaxf(top, (y + radius) * invz);
+		}
+	}
+
+	for (corner = 0; corner < 4; corner++)
+	{
+		float x = (corner == 1 || corner == 2) ? right : left;
+		float y = (corner >= 2) ? top : bottom;
+		VectorMA(r_newrefdef.vieworg, depth, vforward, v[corner].pos);
+		VectorMA(v[corner].pos, depth * x, vright, v[corner].pos);
+		VectorMA(v[corner].pos, depth * y, vup, v[corner].pos);
+		VectorCopy(q->origin, v[corner].rgba);
+		v[corner].rgba[3] = q->color[3] / 255.0f;
+		v[corner].st[0] = q->v0c[0];
+		v[corner].st[1] = q->v0c[1];
+		v[corner].aux[0] = q->v0c[2];
+		v[corner].aux[1] = radius;
+	}
+
+	GL3_FX_DefaultState(&st);
+	SetPointFog(&st, QuadFog(q), q->origin, st.blend);
+	st.alphatest = false;
+	st.soft = 1;
+	st.heatmode = VIEWJET_SHADE;
+	GL3_FX_SetState(&st);
+	GL3_FX_Add(v, 4, GL_TRIANGLE_FAN);
 }
 
 /* one alpha quad drawn alone (SPEC-412 §8) */
@@ -1787,6 +2570,12 @@ DrawAlphaQuad(sofalphaquad_t *q)
 	int kind;
 	gl3image_t *image = QuadImage(q);
 	qboolean lit = (q->flags & SOF_AQ_LIT) != 0;
+
+	if ((q->flags & SOF_AQ_BEAM) && (q->engine[0] == OM_FXHEAT_MAGIC) && (q->engine[3] == VIEWJET_TAG))
+	{
+		DrawViewJet(q);
+		return;
+	}
 
 	if (lit)
 	{
@@ -1820,14 +2609,53 @@ DrawAlphaQuad(sofalphaquad_t *q)
 
 	/* GFX-modern r_om_fxvolume: a puff lit as a ball, a fan around its centre */
 	{
-		gl3fxvtx_t fan[6];
+		gl3fxvtx_t fan[18];
 		float unlit[4];
 
 		QuadColor(q, blend, light, lit, unlit);
 
 		if (FxVolumeVerts(q, blend, lit, unlit, fan))
 		{
-			HeatDraw(q, &st, fan, 6, kind, GL_TRIANGLE_FAN);
+			/* alphatest would clip the fade to the rim and leave a hard edge */
+			st.alphatest = false;
+
+			/* Additive light cannot darken the wall. A larger ring behind the
+			   core can. The centre of that ring stays clear. */
+			if (0 && (q->engine[3] == 9))
+			{
+				gl3fxvtx_t rim[18];
+				gl3fxstate_t rst = st;
+				int i;
+
+				memcpy(rim, fan, sizeof(rim));
+				rim[0].rgba[0] = rim[0].rgba[1] = rim[0].rgba[2] = 0.0f;
+				rim[0].rgba[3] = 0.0f;
+
+				for (i = 1; i < 18; i++)
+				{
+					int a;
+
+					for (a = 0; a < 3; a++)
+					{
+						rim[i].pos[a] = fan[0].pos[a] + (fan[i].pos[a] - fan[0].pos[a]) * 1.7f;
+					}
+
+					rim[i].rgba[0] = 0.12f;
+					rim[i].rgba[1] = 0.02f;
+					rim[i].rgba[2] = 0.0f;
+					rim[i].rgba[3] = 0.90f;
+				}
+
+				rst.blend = 1;
+				rst.alphatest = false;
+				rst.heatmode = 9;
+				GL3_FX_SetState(&rst);
+				GL3_FX_Add(rim, 18, GL_TRIANGLE_FAN);
+			}
+
+			/* Hot: the vertex colour is the flame. The heat shader would paint the
+			   white centre texel across the whole ball. */
+			HeatDraw(q, &st, fan, 18, (q->engine[3] == 7) ? 9 : ((blend == 2) ? 0 : kind), GL_TRIANGLE_FAN);
 			return;
 		}
 	}
@@ -1861,6 +2689,39 @@ DropQuad(sofalphaquad_t *q)
 	q->f18 = 0;
 }
 
+/* Cull-only bounds for the two gbfire proxies actually emitted by HeatDraw.
+   Keep the legacy chain box for sorting, quota weight and light sampling: this
+   is not a change to the client's general pre-step I5.2 hand-off. */
+static void
+ChainCullBounds(const sofquadchain_t *chain, vec3_t mins, vec3_t maxs)
+{
+	const sofalphaquad_t *q = chain->first;
+	static const float zoff[2] = { 0.0f, 8.0f };
+	static const float zrad[2] = { 36.0f, 22.0f };
+	int d, a;
+	VectorCopy(chain->mins, mins);
+	VectorCopy(chain->maxs, maxs);
+	if (!r_om_fx_visiblequota->value || !q || (chain->count != 1) || q->next ||
+		(q->engine[0] != OM_FXHEAT_MAGIC) || (q->engine[3] != 9) || (q->engine[2] != 0) ||
+		!(q->flags & SOF_AQ_VOLUME) || !(q->flags & SOF_AQ_BILLBOARD) ||
+		(q->flags & (SOF_AQ_BATCHED | SOF_AQ_ORIENTED | SOF_AQ_NOVOLUME)) ||
+		!q->texname || Q_stricmp(q->texname, "textures/sprites/gb_fire02"))
+		return;
+	for (d = 0; d < 2; d++)
+	{
+		for (a = 0; a < 3; a++)
+		{
+			float center = q->origin[a] - vforward[a] * 12.0f +
+				vright[a] * sinf(r_newrefdef.time * 5.0f) * 3.0f;
+			float radius = fabsf(vright[a]) * zrad[d] * 0.62f + fabsf(vup[a]) * zrad[d] * 1.25f;
+			if (a == 2)
+				center += zoff[d] + 6.0f * sinf(r_newrefdef.time * 6.0f);
+			mins[a] = d ? Q_min(mins[a], center - radius) : center - radius;
+			maxs[a] = d ? Q_max(maxs[a], center + radius) : center + radius;
+		}
+	}
+}
+
 /* one quad chain (SPEC-412 §9) */
 static void
 DrawQuadChain(sofquadchain_t *chain)
@@ -1878,9 +2739,12 @@ DrawQuadChain(sofquadchain_t *chain)
 		return;
 	}
 
-	if (!r_nocull->value && R_CullBox(chain->mins, chain->maxs, frustum))
+	if (!r_nocull->value)
 	{
-		return;
+		vec3_t mins, maxs;
+		ChainCullBounds(chain, mins, maxs);
+		if (R_CullBox(mins, maxs, frustum))
+			return;
 	}
 
 	/* level of detail */
@@ -1995,6 +2859,26 @@ DrawQuadChain(sofquadchain_t *chain)
 
 		FxLight(q, blend, batched ? lit : ((q->flags & SOF_AQ_LIT) != 0), rgba);
 
+		if (billboard && (q->flags & SOF_AQ_VOLUME))
+		{
+			gl3fxvtx_t fan[18];
+			float unlit[4];
+			int qb = QuadBlend(q->flags);
+			qboolean ql = (q->flags & SOF_AQ_LIT) != 0;
+			qboolean keep = st.alphatest;
+
+			QuadColor(q, qb, light, ql, unlit);
+
+			if (FxVolumeVerts(q, qb, ql, unlit, fan))
+			{
+				st.alphatest = false;
+				HeatDraw(q, &st, fan, 18, (qb == 2) ? 0 : kind, GL_TRIANGLE_FAN);
+				st.alphatest = keep;
+				prevdrawn = true;
+				continue;
+			}
+		}
+
 		if (billboard)
 		{
 			if (batched)
@@ -2020,7 +2904,7 @@ DrawQuadChain(sofquadchain_t *chain)
 			}
 			else
 			{
-				gl3fxvtx_t fan[6];
+				gl3fxvtx_t fan[18];
 				float unlit[4];
 				int qb = (QuadBlend(q->flags) == blend) ? blend : QuadBlend(q->flags);
 				qboolean ql = (q->flags & SOF_AQ_LIT) != 0;
@@ -2030,7 +2914,13 @@ DrawQuadChain(sofquadchain_t *chain)
 
 				if ((qb == blend) && FxVolumeVerts(q, blend, ql, unlit, fan))
 				{
-					HeatDraw(q, &st, fan, 6, kind, GL_TRIANGLE_FAN);
+					qboolean keep = st.alphatest;
+
+					/* alphatest would clip the fade to the rim and leave a hard edge.
+					   The next card in this chain keeps the test it had. */
+					st.alphatest = false;
+					HeatDraw(q, &st, fan, 18, (q->engine[3] == 7) ? 9 : ((blend == 2) ? 0 : kind), GL_TRIANGLE_FAN);
+					st.alphatest = keep;
 				}
 				else
 				{
@@ -2329,12 +3219,17 @@ DrawNullModel(entity_t *e)
 	}
 }
 
+#include "gl3_armory.h"
+
 /* hook for package I4b: Ghoul model drawing through the Ghoul system (SPEC-411 §5) */
 extern void GL3_Ghoul_DrawEntity(entity_t *e, sofentity_t *se); /* I4b: gl3_ghoul.c */
 
 static void
 DrawGhoulEntity(entity_t *e, sofentity_t *se)
 {
+	/* gm_cargo: unmodified Ghoul fallback for clients without the optional asset. */
+	if ((e->flags & 0x20000000) && GL3_DrawSurvivalMesh(e, true))
+		return;
 	GL3_Ghoul_DrawEntity(e, se); /* I4b */
 }
 
@@ -2362,6 +3257,9 @@ GL3_FX_DrawGhoulMirrored(void)
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
 
+#include "gl3_sentry.h"
+#include "gl3_fort.h"
+
 static void
 DrawEntity(entity_t *e, int index)
 {
@@ -2376,6 +3274,19 @@ DrawEntity(entity_t *e, int index)
 		GL3_Post_MarkWeapon((e->flags & SOF_RF_WEAPONMODEL) != 0);
 		DrawGhoulEntity(e, se);
 		GL3_Post_MarkWeapon(false);
+	}
+	else if (e->flags & RF_OM_SENTRY)
+	{
+		if (e->frame >= 210) GL3_DrawFort(e);
+		else GL3_DrawSentry(e);
+	}
+	else if (e->flags == RF_OM_BRASS)
+	{
+		GL3_DrawBrass(e);
+	}
+	else if (e->flags & RF_OM_ARMORY)
+	{
+		GL3_DrawSurvivalMesh(e, e->frame > 0); /* rack = 0, spent case = 1..18 */
 	}
 	else if (!e->model)
 	{
@@ -2402,15 +3313,22 @@ GL3_FX_DrawCoveredEntities(void)
 {
 	int i;
 
+	qboolean fog = GL3_Fog_PixOn();
+
 	solidsbeforefog = false;
 
-	/* Without the screen pass these models keep the fog in their own shader, inside the sorted pass. */
-	if (!GL3_Fog_PixOn() || !gl3post.active || !gl3_sofframe.active || !r_drawentities->value)
+	/* Without the screen pass these models keep the fog in their own shader. They are still drawn here when
+	   occlusion runs, so the multiply hits them and not the smoke that follows. */
+	if ((!fog && !GL3_Post_SSAOActive() && !(r_newrefdef.rdflags & RDF_MIST_MASK)) ||
+	    !gl3post.active || !gl3_sofframe.active || !r_drawentities->value)
 	{
 		return false;
 	}
 
-	GL3_Fog_ScreenCovers(true);
+	if (fog)
+	{
+		GL3_Fog_ScreenCovers(true);
+	}
 
 	for (i = 0; i < r_newrefdef.num_entities; i++)
 	{
@@ -2424,7 +3342,11 @@ GL3_FX_DrawCoveredEntities(void)
 		DrawEntity(e, i);
 	}
 
-	GL3_Fog_ScreenCovers(false);
+	if (fog)
+	{
+		GL3_Fog_ScreenCovers(false);
+	}
+
 	GL3_FX_Flush();
 	GL3_Draw3DBatchesNow();
 	solidsbeforefog = true;
@@ -2441,6 +3363,8 @@ GL3_FX_SortedPass(void)
 	numsortitems = 0;
 	gl3_c_alphaquads = 0;
 	GL3_Draw3DBatchesNow();
+	/* opaque world and solid models only. Smoke, alpha faces and the weapon are drawn below this. */
+	GL3_Post_SSAO();
 
 	/* alpha quads; 0x0040 quads are drawn at once, in submission order */
 	if (gl3_sofframe.active)
@@ -2470,10 +3394,18 @@ GL3_FX_SortedPass(void)
 		{
 			sofquadchain_t *c = gl3_sofframe.quadchains[i];
 			float key;
+			vec3_t cullmins, cullmaxs;
+			qboolean culled = false;
 
 			if (!c || !c->first)
 			{
 				continue;
+			}
+
+			if (r_om_fx_visiblequota->value || (gl_showeffectfill->value >= 2))
+			{
+				ChainCullBounds(c, cullmins, cullmaxs);
+				culled = R_CullBox(cullmins, cullmaxs, frustum);
 			}
 
 			if (c->first->flags & SOF_AQ_NODEPTH)
@@ -2496,6 +3428,26 @@ GL3_FX_SortedPass(void)
 				key = DotProduct(d, d);
 			}
 
+			if (gl_showeffectfill->value >= 2)
+			{
+				const sofalphaquad_t *q = c->first;
+				int nodes = 0;
+				for (; q && (nodes < SOF_MAX_ALPHAQUADS); q = q->next)
+					nodes++;
+				Com_Printf("OMFXQUOTA frame %d t %.6f i %d tex %s count %d nodes %d trunc %d raw %.9g key %.9g norm %.9g fov %.6f %.6f nocull %.0f cull %d center_cull %d box %.6f %.6f %.6f %.6f %.6f %.6f org %.6f %.6f %.6f size %.6f %.6f flags %04x tag %d drawbox %.6f %.6f %.6f %.6f %.6f %.6f legacy_cull %d policy %.0f\n",
+					gl3_framecount, r_newrefdef.time, i, c->first->texname ? c->first->texname : "(null)",
+					c->count, nodes, q != NULL, c->weight, key, (key > 0) ? c->weight / sqrtf(key) : c->weight,
+					r_newrefdef.fov_x, r_newrefdef.fov_y, r_nocull->value,
+					culled, R_CullBox(c->first->origin, c->first->origin, frustum),
+					c->mins[0], c->mins[1], c->mins[2], c->maxs[0], c->maxs[1], c->maxs[2],
+					c->first->origin[0], c->first->origin[1], c->first->origin[2],
+					c->first->v0c[0], c->first->v0c[1], c->first->flags, c->first->engine[3],
+					cullmins[0], cullmins[1], cullmins[2], cullmaxs[0], cullmaxs[1], cullmaxs[2],
+					R_CullBox(c->mins, c->maxs, frustum), r_om_fx_visiblequota->value);
+			}
+			/* Do not charge work DrawQuadChain already rejects. Mode0 is SPEC-412. */
+			if (r_om_fx_visiblequota->value && !r_nocull->value && culled)
+				continue;
 			c->weight = (key > 0) ? c->weight / sqrtf(key) : c->weight;
 			effecttotal += c->weight;
 			AddItem(key, ITEM_CHAIN, c, NULL);

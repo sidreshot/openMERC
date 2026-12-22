@@ -152,6 +152,9 @@ static cvar_t *ghl_shadows, *ghl_player_shadow, *ghl_shadow_darkness, *ghl_shado
 static cvar_t *ghl_no_render, *ghl_wireframe, *ghl_no_cull, *ghl_pre_cull, *ghl_no_texture_stack;
 static cvar_t *r_om_ghlemu, *r_om_ghldebug, *r_om_tess, *r_om_tess_weapon, *r_om_tess_models, *r_om_ppl_models;
 static cvar_t *r_om_tess_round;
+#ifndef YQ2_GL3_GLES3
+static cvar_t *characterCurve, *curvePreset;
+#endif
 static byte roundinst[65536]; /* per instance handle: it drew a round model's texture (r_om_tess) */
 
 static void
@@ -201,6 +204,10 @@ GetCvars(void)
 		r_om_tess_weapon = ri.Cvar_Get("r_om_tess_weapon", tw[0] ? tw : "1", CVAR_ARCHIVE);
 		r_om_tess_models = ri.Cvar_Get("r_om_tess_models", tm[0] ? tm : "3", CVAR_ARCHIVE);
 		r_om_tess_round = ri.Cvar_Get("r_om_tess_round", tr[0] ? tr : "1", CVAR_ARCHIVE);
+#ifndef YQ2_GL3_GLES3
+		characterCurve = ri.Cvar_Get("r_om_character_curve", "1", CVAR_ARCHIVE);
+		curvePreset = ri.Cvar_Get("r_om_preset", "1", CVAR_ARCHIVE);
+#endif
 	}
 	/* GFX-modern: the GL lighting of Ghoul models (ghl_light_method 3) per pixel instead of per vertex */
 	r_om_ppl_models = ri.Cvar_Get("r_om_ppl_models", "1", CVAR_ARCHIVE);
@@ -1370,7 +1377,7 @@ GL3_Ghoul_DrawEntity(entity_t *e, sofentity_t *se)
 			int models = (int)Q_clamp(r_om_tess_models->value, 0.0f, 3.0f);
 			qboolean round = roundinst[(unsigned short)(e->frame & 0xFFFF)] && (r_om_tess_round->value != 0);
 			int level, weap = 0, proplevel = 0;
-			float propk = 0.0f, pncap = 0.0f;
+			float propk = 0.0f, pncap = 0.0f, curve = 0.0f;
 
 			if (k <= 0.0f)
 			{
@@ -1403,6 +1410,15 @@ GL3_Ghoul_DrawEntity(entity_t *e, sofentity_t *se)
 					dist = Q_max(VectorLength(d), 1.0f);
 					px = 64.0f / dist * (r_newrefdef.height * 0.5f) / tanf(r_newrefdef.fov_y * (float)M_PI / 360.0f);
 					level = (px > 600.0f) ? level : (px > 100.0f) ? Q_min(level, 2) : 0;
+#ifndef YQ2_GL3_GLES3
+					if (characterCurve->value > 0 && curvePreset->value == 3 && models == 3 && px > 100.0f)
+					{
+						float blend = Q_clamp((px - 100.0f) / 220.0f, 0.0f, 1.0f);
+						level = px > 240.0f ? 4 : 2;
+						k = Q_min(1.0f, k * (1.0f + 0.25f * blend));
+						curve = k * blend;
+					}
+#endif
 				}
 
 				if (round)
@@ -1422,7 +1438,7 @@ GL3_Ghoul_DrawEntity(entity_t *e, sofentity_t *se)
 			}
 
 			GL3_GhoulEmu_SetTess(level, k);
-			GL3_GhoulEmu_SetTessExtra(weap, pncap, proplevel, propk);
+			GL3_GhoulEmu_SetTessExtra(weap, pncap, proplevel, propk, curve);
 		}
 		GL3_GhoulEmu_SetPPL(r_om_ppl_models->value != 0);
 

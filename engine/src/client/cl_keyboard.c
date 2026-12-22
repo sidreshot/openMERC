@@ -1511,6 +1511,8 @@ Key_EventEx(int key, qboolean down, qboolean extended, unsigned time)
 	}
 
 	/* 4. Escape, and every key during demo playback */
+	if (down && key == K_ESCAPE && cls.key_dest == key_game && HUD_ShopKey(key))
+		return;
 	if ((key == K_ESCAPE) || (Key_DemoPlayback() && (cls.key_dest != key_menu)))
 	{
 		if (!down)
@@ -1567,6 +1569,8 @@ Key_EventEx(int key, qboolean down, qboolean extended, unsigned time)
 	}
 
 	/* 6. release: button commands get their '-' command */
+	if (key == K_F1 && HUD_WaveKey(down))
+		return;
 	if (!down)
 	{
 		kb = keybindings[key];
@@ -1616,6 +1620,8 @@ Key_EventEx(int key, qboolean down, qboolean extended, unsigned time)
 
 		case key_game:
 		default:
+			if (HUD_ShopKey(key))
+				return;
 			if ((cls.state == ca_active) || !(flags & KEYF_TEXT))
 			{
 				Key_RunBinding(key, time);
@@ -1654,7 +1660,7 @@ Key_ReleaseAll(void)
 		{
 			const char *kb = keybindings[key];
 
-			if (kb && (kb[0] == '+'))
+			if (!(key == K_F1 && HUD_WaveKey(false)) && kb && (kb[0] == '+'))
 			{
 				Com_sprintf(cmd, sizeof(cmd), "-%s %i 0\n", kb + 1, key);
 				Cbuf_AddText(cmd);

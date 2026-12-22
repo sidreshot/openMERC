@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "../../ghoul/ghoul_api.h"
+#include "../../ghoul/ghoul_host.h"
 #include "../header/cl_ghoul.h"
 
 using namespace ghoul;
@@ -201,6 +202,17 @@ extern "C" int
 FXGB_NamedBoltMatrix(int handle, const char *name, float time, float out[16])
 {
 	return (name && name[0]) ? NamedBolt(Inst(handle), name, time, out, 2) : 0;
+}
+
+/* A root-model named bolt present in the current pose, never an identity
+   substituted by GetBoltMatrix for a node absent from a death sequence. */
+extern "C" int
+FXGB_PosedRootPart(int handle, const char *name)
+{
+	IGhoulInst *inst = Inst(handle);
+	IGhoulObject *obj = inst ? inst->GetGhoulObject() : nullptr;
+	GhoulID part = obj && name ? obj->FindPart(name) : 0;
+	return part && OM_GhoulBoltInSequence(inst, CL_Ghoul_GameClock(), part) ? part : 0;
 }
 
 /* SPEC-401 type 37: whether the instance's model has a part of that name and it is switched on */

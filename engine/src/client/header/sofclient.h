@@ -97,6 +97,9 @@ void CL_Demo_AfterMessage(void);
 
 /* ---- screen / HUD (cl_screen.c, cl_hud.c; SPEC-310) ---------------------- */
 void HUD_Init(void);
+qboolean HUD_ShopPrint(const char *text);
+qboolean HUD_ShopKey(int key);
+qboolean HUD_WaveKey(qboolean down);
 void HUD_RegisterMedia(void);         /* at level registration */
 void HUD_DrawInterface(void);          /* section 2 */
 void HUD_DrawCrosshair(void);          /* section 3 */

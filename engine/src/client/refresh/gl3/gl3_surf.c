@@ -38,6 +38,8 @@
 
 #include "header/local.h"
 
+void GL3_DynLamps_Frame(void);
+
 int c_visible_lightmaps;
 int c_visible_textures;
 static vec3_t modelorg; /* relative to viewpoint */
@@ -75,6 +77,8 @@ void GL3_SurfInit(void)
 
 	glEnableVertexAttribArray(GL3_ATTRIB_LIGHTFLAGS);
 	qglVertexAttribIPointer(GL3_ATTRIB_LIGHTFLAGS, 1, GL_UNSIGNED_INT, sizeof(gl3_3D_vtx_t), offsetof(gl3_3D_vtx_t, lightFlags));
+	glEnableVertexAttribArray(GL3_ATTRIB_BEVEL);
+	qglVertexAttribPointer(GL3_ATTRIB_BEVEL, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(gl3_3D_vtx_t), offsetof(gl3_3D_vtx_t, bevel));
 
 	glGenBuffers(1, &gl3state.ebo3D);
 
@@ -143,6 +147,12 @@ SetLightFlags(msurface_t *surf)
 
 	if (gl3_worldmodel && (gl3_worldmodel->bspversion == BSPVERSION_SOF))
 	{
+		/* Static world only. Inline brush vertices are in model space. */
+		if (surf->dlightframe == gl3_framecount && surf->dlightbits && (!gl_dynamic || gl_dynamic->value))
+		{
+			GL3_FilterWorldLights(surf);
+		}
+
 		if (GL3_DynLight_PerPixel())
 		{
 			/* GFX-modern r_om_pdlight: the shader applies the same rule per pixel */
@@ -220,6 +230,8 @@ GL3_DrawGLPoly(msurface_t *fa, gl3drawCmd_t drawCmd)
 		drawCmd.texdim[0] = (float)fa->texinfo->image->width;
 		drawCmd.texdim[1] = (float)fa->texinfo->image->height;
 	}
+	if (gl3_worldmodel && gl3_worldmodel->cliffShift && GL3_World_DrawCliff(fa, drawCmd))
+		return;
 	if (!GL3_World_AddPoly(fa, drawCmd)) /* r_om_worldvbo: indices only */
 	{
 		GL3_Add3DdrawCmdToBatch(p->vertices, p->numverts, GL_TRIANGLE_FAN, drawCmd);
@@ -919,7 +931,7 @@ GL3_DrawBrushModel(entity_t *e, gl3model_t *currentmodel)
 }
 
 static void
-RecursiveWorldNode(entity_t *currententity, mnode_t *node, int clipflags)
+RecursiveWorldNode(entity_t *currententity, mnode_t *node, int clipflags, int slopeMask)
 {
 	int c, side, sidebit;
 	cplane_t *plane;
@@ -1033,21 +1045,23 @@ RecursiveWorldNode(entity_t *currententity, mnode_t *node, int clipflags)
 	}
 
 	/* recurse down the children, front side first */
-	RecursiveWorldNode(currententity, node->children[side], clipflags);
+	RecursiveWorldNode(currententity, node->children[side], clipflags, slopeMask);
 
+	qboolean bentBack = false;
 	/* draw stuff */
 	for (c = node->numsurfaces,
 		 surf = gl3_worldmodel->surfaces + node->firstsurface;
 		 c; c--, surf++)
 	{
+		if ((surf->flags & SURF_PLANEBACK) != sidebit)
+		{
+			if (surf->flags & slopeMask)
+				bentBack = true;
+			continue; /* wrong side */
+		}
 		if (surf->visframe != gl3_framecount)
 		{
 			continue;
-		}
-
-		if ((surf->flags & SURF_PLANEBACK) != sidebit)
-		{
-			continue; /* wrong side */
 		}
 
 		if (gl3_worldmodel->bspversion == BSPVERSION_SOF)
@@ -1127,12 +1141,96 @@ RecursiveWorldNode(entity_t *currententity, mnode_t *node, int clipflags)
 	}
 
 	/* recurse down the back side */
-	RecursiveWorldNode(currententity, node->children[!side], clipflags);
+	RecursiveWorldNode(currententity, node->children[!side], clipflags, slopeMask);
+
+	/* A curved face may turn towards the eye even when its BSP plane faces
+	   away. Its leaf is marked only after the back walk. Keep PVS and fog
+	   rejection; let the GPU cull the individual triangles of these fans. */
+	if (bentBack)
+	{
+		surf = gl3_worldmodel->surfaces + node->firstsurface;
+		for (c = node->numsurfaces; c; c--, surf++)
+		{
+			if (surf->visframe != gl3_framecount || (surf->flags & SURF_PLANEBACK) == sidebit ||
+				!(surf->flags & slopeMask) || GL3_Fog_CullSurface(surf))
+				continue;
+			image = GL3_SoF_TextureAnimation(surf->texinfo, currententity->frame);
+			if (image->has_alpha && image->softype != SOFIMG_INTERNAL)
+				continue;
+			surf->texturechain = image->texturechain;
+			image->texturechain = surf;
+		}
+	}
+}
+
+/* gl3_warp.c: drop brushes seen through a sky polygon, then the openings write depth */
+extern qboolean GL3_SkyHides(const vec3_t point);
+extern void GL3_SkyOcclude(void);
+extern void GL3_SkyFinish(void);
+
+/* Every vertex has to sit behind a sky polygon. A centre test dropped a whole
+   wall that only crossed the opening at one corner and left a hole. */
+static qboolean
+SurfFullyBehindSky(msurface_t *s)
+{
+	glpoly_t *p;
+	int n = 0;
+
+	for (p = s->polys; p; p = p->next)
+	{
+		int i;
+
+		for (i = 0; i < p->numverts; i++)
+		{
+			n++;
+
+			if (!GL3_SkyHides(p->vertices[i].pos))
+			{
+				return false;
+			}
+		}
+	}
+
+	return n >= 3;
+}
+
+static void
+StripSkyHiddenChain(msurface_t **head)
+{
+	while (*head)
+	{
+		if (SurfFullyBehindSky(*head))
+		{
+			*head = (*head)->texturechain;
+		}
+		else
+		{
+			head = &(*head)->texturechain;
+		}
+	}
+}
+
+/* The world walk has filled both chains. A face fully behind a sky opening is
+   the level showing through the box; the opening itself is not on an image chain. */
+static void
+StripBehindSky(void)
+{
+	int i;
+	gl3image_t *image;
+
+	for (i = 0, image = gl3textures; i < numgl3textures; i++, image++)
+	{
+		if (image->texturechain)
+		{
+			StripSkyHiddenChain(&image->texturechain);
+		}
+	}
 }
 
 void
 GL3_DrawWorld(void)
 {
+	static cvar_t *sib1SkyDepth;
 	entity_t ent;
 
 	if (!r_drawworld->value)
@@ -1146,6 +1244,7 @@ GL3_DrawWorld(void)
 	}
 
 	VectorCopy(r_newrefdef.vieworg, modelorg);
+	GL3_DynLamps_Frame(); /* r_om_dynlamps: the bulbs in reach of this view */
 
 	/* The mirror pass walks this list from the reflected eye and leaves the
 	   back sides of panes on it. Drawn in the real view they are the white sheet. */
@@ -1158,14 +1257,21 @@ GL3_DrawWorld(void)
 	gl3state.currenttexture = -1;
 
 	GL3_ClearSkyBox();
-	RecursiveWorldNode(&ent, gl3_worldmodel->nodes, r_nocull->value ? 0 : 15);
+	RecursiveWorldNode(&ent, gl3_worldmodel->nodes, r_nocull->value ? 0 : 15, GL3_World_SlopeMask());
 	GL3_Post_ProfMark("wnodes");
+	/* On sib1 the opening depth below already rejects the hidden fragments.
+	   Avoid tracing every world face against hundreds of sky triangles. */
+	if (!sib1SkyDepth)
+		sib1SkyDepth = ri.Cvar_Get("r_om_sib1_skydepth", "1", CVAR_ARCHIVE);
+	if (!sib1SkyDepth->value || Q_stricmp(gl3_worldmodel->name, "maps/sib1.bsp"))
+		StripBehindSky();
+	GL3_SkyOcclude();
 	DrawTextureChains(&ent);
 	GL3_Draw3DBatchesNow();
 	GL3_Post_ProfMark("wchains");
 	GL3_Detail_DrawPass();
 	GL3_Post_ProfMark("wdetail");
-	GL3_DrawSkyBox();
+	GL3_SkyFinish();
 	GL3_Terrain_Draw(); /* I4c: SPEC-410 Terrain sets, after the sky box, before the outlines */
 	DrawTriangleOutlines();
 
@@ -1328,6 +1434,8 @@ GL3_MarkLeaves(void)
 		}
 		else if (LeafBoxDist2(leaf, r_newrefdef.vieworg) <= near2)
 		{
+			/* a dropped sector would leave a hole. Brushes this pulls in behind a sky
+			   polygon are taken off the chains before the draw. */
 			MarkLeaf(leaf);
 		}
 	}

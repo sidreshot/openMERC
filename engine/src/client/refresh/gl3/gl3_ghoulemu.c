@@ -152,6 +152,8 @@ static struct
 	/* the ground decal. Its draw must not write the lit mesh program's uniforms */
 	GLuint blobprog;
 	GLint b_tex, b_invpv, b_repl, b_beamn, b_beam;
+	GLint u_finish;
+	GLint u_clothSoft;
 	GLint u_invpv, u_csmrepl, u_beamn, u_beam, u_ppl, u_pplL, u_pplM, u_pbrk, u_weap, u_sunk, u_lsk, u_sssk;
 	GLint u_shard; /* E6: omShard, a flying glass shard */
 	int shard;
@@ -167,6 +169,7 @@ static struct
 	float pncap;    /* OM_WEAPON_PN_EDGE for a weapon, a character and a round prop, else 0 */
 	int proplevel;  /* model subdivision a round prop may rise to, 0 off */
 	float propk;
+	float curve;
 	qboolean ppl;   /* per-pixel lighting of the entity being drawn (r_om_ppl_models) */
 	qboolean softadd; /* GFX-modern r_om_fxsoft: the additive passes of effect models get soft edges */
 	/* GFX-modern r_om_ambcube: the ambient factors of the entity along +x -x +y -y +z -z (world), on; the eye to
@@ -878,6 +881,8 @@ static const char *emu_fs =
 	"uniform int omPPL;\n"
 	"uniform float omShard;\n" /* E6: a glass shard, dielectric reflection, not a window pane */
 	"uniform float omPbrK;\n"
+	"uniform int omFinish;\n"
+	"uniform int omClothSoft;\n"
 	"uniform int omWeap;\n"   /* 1: a weapon's gleam, 2: the colour laid over its spec map */
 	/* r_om_sss: light scattered through skin (strength) */
 	"uniform float omSssK;\n"   /* r_om_pbr_models: strength of the specular */
@@ -986,6 +991,15 @@ static const char *emu_fs =
 #endif
 	"vec3 omSpec;\n"
 	"vec3 omScatter;\n"
+	"float omNap;\n"
+	/* Average the coarse diffuse cosine over a finite lobe. The fold normal still
+	   carries the local detail, and the specular path keeps its own terminator. */
+	"float omFabricLight(float nl, float coarse, float amount)\n"
+	"{\n"
+	"    float edge = max(0.62-abs(coarse),0.0);\n"
+	"    float broad = (max(coarse,0.0) + edge*edge/2.48) / 1.12813;\n"
+	"    return mix(nl,broad,amount);\n"
+	"}\n"
 	"float omMetal;\n"   /* 1: a glossy SoF material - its highlight takes the texture colour (metal) */
 	"float omGGX(float nh, float a)\n"
 	"{\n"
@@ -1013,6 +1027,9 @@ static const char *emu_fs =
 	"	float a = rough * rough;\n"
 	"	vec3 F0 = hasSpec ? clamp(omM[2].rgb * 0.5, vec3(0.04), vec3(0.5)) : vec3(0.035);\n"
 	"	omMetal = hasSpec ? 1.0 : 0.0;\n"
+	"	vec3 coarseN = n;\n"
+#include "room_fabric.h"
+	"	float soft = omClothSoft != 0 ? omNap * (omFinish == 4 ? 0.76 : 0.44) : 0.0;\n"
 	/* a weapon texture, view gun and world gun alike. Hands share the depth hack and are not this texture.
 	   The spec map is drawn first (omWeap 1). The colour is added on top (omWeap 2) and must not gleam again,
 	   or every facet of the low-poly gun lights up. Roughness stays broad: a soft sheen, not a mirror spike. */
@@ -1042,6 +1059,10 @@ static const char *emu_fs =
 	"	float nv = max(dot(n, v), 1e-3);\n"
 	"	vec3 amb = ma.rgb * omM[5].rgb;\n"
 	"	vec3 c = omM[3].rgb + amb * omAmbK(n);\n"
+	"	if (soft > 0.0 && omAmbOn != 0) {\n"
+	"		vec3 fill = (omAmb[0]+omAmb[1]+omAmb[2]+omAmb[3]+omAmb[4]+omAmb[5])/6.0;\n"
+	"		c += amb*(fill-omAmbK(coarseN))*(0.48*soft);\n"
+	"	}\n"
 	"	vec3 sp = vec3(0.0);\n"
 	/* r_om_pbr_shadows: one weighted lamp visibility on every Ghoul light, direct colour only.
 	   A per-lamp cube painted one coat face gold or black (sib1, looking down at the body). */
@@ -1080,7 +1101,14 @@ static const char *emu_fs =
 	"		}\n"
 	"		float nl = max(dot(n, L), 0.0);\n"
 	"		vec3 Lc = att * spot * lsv * omL[i * 6 + 2].rgb;\n"
-	"		c += att * spot * omL[i * 6 + 1].rgb * ma.rgb + nl * Lc * md.rgb;\n"
+	"		float diffuse = soft > 0.0 ? omFabricLight(nl,dot(coarseN,L),soft) : nl;\n"
+	/* Diffuse fibre lobe: only lit fibres facing across the view catch light. */
+	"		if (omNap > 0.0) {\n"
+	"			float grazing = 1.0 - clamp(nv,0.0,1.0);\n"
+	"			float crossLight = clamp(0.5-0.5*dot(v,L),0.0,1.0);\n"
+	"			c += omNap*md.rgb*Lc*diffuse*(0.48*grazing*grazing + 0.29*crossLight);\n"
+	"		}\n"
+	"		c += att * spot * omL[i * 6 + 1].rgb * ma.rgb + diffuse * Lc * md.rgb;\n"
 	/* r_om_sss: the light that wraps past the terminator through skin, minus the diffuse already applied */
 	"		omScatter += Lc * md.rgb * max((dot(n, L) + 0.5) / 1.5 - nl, 0.0);\n"
 	"		if (nl > 0.0)\n"
@@ -1106,7 +1134,7 @@ static const char *emu_fs =
 	"			vec3 Ls = transpose(omE2W) * omCsmSun.xyz;\n"
 	"			float nl = max(dot(n, Ls), 0.0);\n"
 	"			c *= 1.0 - 0.3 * sk;\n"
-	"			c += nl * sk * md.rgb;\n"
+	"			c += (soft > 0.0 ? omFabricLight(nl,dot(coarseN,Ls),soft) : nl) * sk * md.rgb;\n"
 	"			if (nl > 0.0)\n"
 	"			{\n"
 	"				vec3 h = normalize(Ls + v);\n"
@@ -1131,6 +1159,7 @@ static const char *emu_fs =
 #endif
 	"	float envk = 0.6 - 0.4 * rough;\n"
 	"	float speck = vm ? 0.6 : 1.0;\n"
+	"	if (omFinish != 0) speck = mix(speck,omFinish == 1 ? 0.38 : 0.15,omFinish == 4 ? omNap : 1.0);\n"
 	"	if (omWeap == 1)\n"
 	"	{\n"
 	"		envk = 0.15;\n"
@@ -1225,11 +1254,11 @@ static const char *emu_fs =
 	/* GFX-modern r_om_sss: skin - a warm texel (red over green over blue, not grey, not white) - takes the wrapped
 	   light with the red of blood under it: the terminator on a face turns soft and warm instead of a hard grey line
 	   (the cheap pre-integrated look of console-era skin) */
-	"	if (omPPL == 2 && omSssK > 0.0 && (texenv == 0 || texenv == 1))\n"
+	"	if (omPPL == 2 && (omFinish == 0 || omFinish == 4) && omSssK > 0.0 && (texenv == 0 || texenv == 1))\n"
 	"	{\n"
 	"		vec3 tx = texture(tex, vTex).rgb;\n"
 	"		float sk = smoothstep(0.03, 0.12, tx.r - tx.g) * smoothstep(0.015, 0.07, tx.g - tx.b) * smoothstep(0.12, 0.25, tx.r) * (1.0 - smoothstep(0.75, 0.95, tx.g));\n"
-	"		c.rgb += omScatter * tx * vec3(1.0, 0.42, 0.28) * (1.6 * sk * omSssK);\n"
+	"		c.rgb += omScatter * tx * vec3(1.0, 0.42, 0.28) * (1.6 * sk * omSssK) * (1.0-omNap);\n"
 	"	}\n"
 	"	vec3 omPre = (fogon != 0) ? c.rgb * vFog : c.rgb;\n"
 	"	if (fogon != 0) c.rgb = mix(fogcolor.rgb, c.rgb, vFog);\n"
@@ -1518,6 +1547,8 @@ CreateObjects(void)
 	E.u_shard = glGetUniformLocation(E.prog, "omShard");
 	E.u_pbrk = glGetUniformLocation(E.prog, "omPbrK");
 	E.u_weap = glGetUniformLocation(E.prog, "omWeap");
+	E.u_finish = glGetUniformLocation(E.prog, "omFinish");
+	E.u_clothSoft = glGetUniformLocation(E.prog, "omClothSoft");
 	E.u_sssk = glGetUniformLocation(E.prog, "omSssK");
 	E.u_sunk = glGetUniformLocation(E.prog, "omSunK");
 	E.u_lsk = glGetUniformLocation(E.prog, "omLsK");
@@ -2370,6 +2401,8 @@ WeaponForget(GLuint tex)
 	}
 }
 
+static int SurfaceFinish(GLuint t);
+
 static qboolean
 IsWeapon(GLuint tex)
 {
@@ -2747,6 +2780,89 @@ DrawBlob(GLenum mode, GLint first, int n)
 	glColorMaski(3, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 }
 
+/* PN patches interpolate every corner, including the spikes of the low-poly cage.
+   Relax only along the normal, using the shorter edges to set the scale. Require
+   a reverse edge for every outgoing edge: never pull a cuff away from a hand or
+   move a material boundary. UV twins share a position, not their UVs. */
+static void
+CurveCorners(emuvtx_t *v, int n, float strength)
+{
+	enum { MAX_CORNERS = 3072, BUCKETS = 1024 };
+	static int head[BUCKETS], next[MAX_CORNERS];
+	static vec3_t shift[MAX_CORNERS];
+	static byte seen[MAX_CORNERS];
+	int i;
+
+	if (n > MAX_CORNERS || n < 12)
+	{
+		return;
+	}
+
+	memset(seen, 0, n);
+	memset(shift, 0, n * sizeof(*shift));
+	memset(head, -1, sizeof(head));
+	for (i = 0; i < n; ++i)
+	{
+		uint32_t bits[3], h;
+		memcpy(bits, v[i].eye, sizeof(bits));
+		h = (bits[0] * 31u + bits[1]) * 31u + bits[2];
+		h = ((h ^ (h >> 16)) * 2654435761u) >> 22;
+		next[i] = head[h];
+		head[h] = i;
+	}
+
+	for (i = n - 1; i >= 0; --i)
+	{
+		int j, k, count = 0, ring[24];
+		float sum = 0, weight = 0, limit = 0.36f, smooth = 1.0f;
+		unsigned matched = 0;
+		vec3_t normal = {0};
+
+		if (seen[i]) continue;
+		for (j = i; j >= 0; j = next[j])
+		{
+			if (!memcmp(v[i].eye, v[j].eye, sizeof(vec3_t)))
+			{
+				if (count == 24) return;
+				seen[j] = 1;
+				ring[count++] = j;
+			}
+		}
+		if (count < 3) continue;
+		for (j = 0; j < count; j++)
+		{
+			int a = ring[j], b = a % 3 == 2 ? a - 2 : a + 1;
+			vec3_t d;
+			float len;
+			float agreement = DotProduct(v[i].en, v[a].en);
+			smooth = Q_min(smooth, (agreement - 0.65f) * 4.0f);
+			for (k = 0; k < count; k++)
+			{
+				int c = ring[k], back = c % 3 == 0 ? c + 2 : c - 1;
+				if (!(matched & (1u << k)) && !memcmp(v[b].eye, v[back].eye, sizeof(vec3_t)))
+				{
+					matched |= 1u << k;
+					break;
+				}
+			}
+			if (k == count) break;
+			VectorSubtract(v[b].eye, v[a].eye, d);
+			len = VectorNormalize(d);
+			if (len < 0.01f) break;
+			limit = Q_min(limit, len * 0.13f);
+			sum += DotProduct(d, v[a].en);
+			weight += 1.0f / len;
+			VectorAdd(normal, v[a].en, normal);
+		}
+		if (j == count && smooth > 0 && VectorNormalize(normal) > 0.01f)
+		{
+			float s = strength * smooth * Q_clamp(0.21f * sum / weight, -limit, limit);
+			for (j = 0; j < count; j++) VectorScale(normal, s, shift[ring[j]]);
+		}
+	}
+	for (i = 0; i < n; i++) VectorAdd(v[i].eye, shift[i], v[i].eye);
+}
+
 static void
 Flush(void)
 {
@@ -2960,6 +3076,10 @@ Flush(void)
 	if ((mode == GL_TRIANGLES) && (E.tess > 1) && !E.blob &&
 		!(E.blendon && (E.bsrc == GL_ZERO) && (E.bdst == GL_ONE_MINUS_SRC_ALPHA)) && !GL3_Beam_IsBeam(E.boundtex))
 	{
+		if (E.curve > 0 && !IsWeapon(E.boundtex))
+		{
+			CurveCorners(out, n, E.curve);
+		}
 #ifndef YQ2_GL3_GLES3
 		/* on the GPU (the vertex shader): only the original triangles are uploaded (r_om_tess_cpu 1: the CPU
 		   path, a test aid for comparing) */
@@ -3284,11 +3404,17 @@ Flush(void)
 	/* GFX-modern per-pixel lighting: this primitive's light and material state for omLit() */
 	{
 		static cvar_t *r_om_pbr_models;
+		static cvar_t *upholstery, *cloth, *finishPreset, *folds, *clothSoft;
 		int ppl;
 
 		if (!r_om_pbr_models)
 		{
 			r_om_pbr_models = ri.Cvar_Get("r_om_pbr_models", "1", CVAR_ARCHIVE);
+			upholstery = ri.Cvar_Get("r_om_upholstery", "1", CVAR_ARCHIVE);
+			cloth = ri.Cvar_Get("r_om_cloth", "1", CVAR_ARCHIVE);
+			folds = ri.Cvar_Get("r_om_cloth_folds", "1", CVAR_ARCHIVE);
+			clothSoft = ri.Cvar_Get("r_om_cloth_soft", "1", CVAR_ARCHIVE);
+			finishPreset = ri.Cvar_Get("r_om_preset", "1", CVAR_ARCHIVE);
 		}
 
 		ppl = (E.lighting && E.ppl && !E.blob) ? ((r_om_pbr_models->value > 0) ? 2 : 1) : 0;
@@ -3337,6 +3463,19 @@ Flush(void)
 			}
 
 			U1i(E.u_weap, weap);
+			int finish = 0;
+#ifndef YQ2_GL3_GLES3
+			if (!weap && ppl == 2 && E.texture2d && !E.shard && !E.blendon && finishPreset->value == 3)
+			{
+				int tag = SurfaceFinish(E.boundtex);
+				if ((tag == 1 && upholstery->value > 0) || (tag == 2 && cloth->value > 0))
+					finish = tag;
+				if ((tag == 2 || tag == 3) && cloth->value > 0 && folds->value > 0)
+					finish = tag + 1; /* 3: torso, 4: sleeve plus hands */
+			}
+#endif
+			U1i(E.u_finish, finish);
+			U1i(E.u_clothSoft, finish >= 3 && clothSoft->value > 0);
 		}
 
 		if (ppl)
@@ -3784,10 +3923,16 @@ typedef struct
 	GLint ifmt;
 	GLenum fmt, type;
 	int sw, sh; /* the size of the last level-0 image, whatever its path */
+	int finish;
 } emutexrec_t;
 
 static emutexrec_t *texrecs;
 static unsigned numtexrecs;
+
+static int SurfaceFinish(GLuint t)
+{
+	return t && t < numtexrecs ? texrecs[t].finish : 0;
+}
 static unsigned texstat[3]; /* full, sub, skipped (r_om_ghltexlog) */
 
 static emutexrec_t *
@@ -3836,6 +3981,7 @@ TexRecForget(GLuint t)
 	if (t < numtexrecs)
 	{
 		texrecs[t].valid = 0;
+		texrecs[t].finish = 0;
 	}
 }
 
@@ -4203,6 +4349,7 @@ Emu_TexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, 
 		{
 			rec->sw = width;
 			rec->sh = height;
+			rec->finish = 0;
 		}
 	}
 
@@ -4436,7 +4583,12 @@ Emu_TexParameteri(GLenum target, GLenum pname, GLint param)
 	}
 	else if (pname == OM_GHL_BEAM_HINT) /* openMERC: the bound texture is a painted light cone (1) or halo (2) */
 	{
-		if (param == 4)
+		if (!param && target >= OM_GHL_BEAM_HINT + 1 && target <= OM_GHL_BEAM_HINT + 3)
+		{
+			emutexrec_t *rec = TexRec(E.boundtex);
+			if (rec) rec->finish = target - OM_GHL_BEAM_HINT;
+		}
+		else if (param == 4)
 		{
 			WeaponMark(E.boundtex);
 		}
@@ -5071,13 +5223,15 @@ GL3_GhoulEmu_SetTess(int level, float strength)
 	E.tessk = Q_clamp(strength, 0.0f, 1.0f);
 	E.weapscale = 0;
 	E.pncap = 0.0f;
+	E.curve = 0.0f;
 	E.proplevel = 0;
 	E.propk = 0.0f;
 }
 
 void
-GL3_GhoulEmu_SetTessExtra(int weapscale, float pncap, int proplevel, float propk)
+GL3_GhoulEmu_SetTessExtra(int weapscale, float pncap, int proplevel, float propk, float curve)
 {
+	E.curve = curve;
 	E.weapscale = (weapscale > 0) ? weapscale : 0;
 	E.pncap = (pncap > 0.0f) ? pncap : 0.0f;
 	E.proplevel = (proplevel > 1) ? proplevel : 0;

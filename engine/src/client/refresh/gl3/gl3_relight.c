@@ -45,7 +45,10 @@
 
 #include "header/local.h"
 
-enum { RELIGHT_VERSION = 2, RELIGHT_HEADER = 20, RELIGHT_MAXSPAWN = 64 };
+enum { RELIGHT_VERSION = 2, RELIGHT_VERSION_FINE = 3, RELIGHT_VERSION_SPLIT = 4, RELIGHT_HEADER = 20, RELIGHT_MAXSPAWN = 64 };
+
+/* style the bulb-direct layer uses. 253 is not a map lightstyle; 255 means "no style". */
+#define RELIGHT_LAMPSTYLE 253
 
 /* a running bake is not started again before this many seconds (its log file is fresh) */
 #define RELIGHT_BUSY_SECONDS (20 * 60)
@@ -56,6 +59,255 @@ static char spawned[RELIGHT_MAXSPAWN][MAX_QPATH];
 /* r_om_deluxe: the light directions of the map loaded last with a cache (NULL: none), the lump's size */
 static byte *deluxe;
 static int deluxesize;
+
+/* version 3: after the native lump, faces re-sampled at half the luxel step (16 -> 8) */
+typedef struct
+{
+	int face, w, h;
+	byte *rgb;   /* the full bake, every term */
+	byte *lamp;  /* version 4: point and spot direct, same grid. NULL on version 3 */
+	byte *shown; /* style 0 (full minus lamp) then style 1 (lamp), once a face uses both */
+} relight_fine_t;
+
+static relight_fine_t *fine;
+static int nfine;
+static int lampstyle = -1; /* RELIGHT_LAMPSTYLE once a split face is installed, else -1 */
+static float lampWPoint, lampWSpot;
+
+void GL3_Relight_LampWeights(float *point, float *spot)
+{
+	if (point)
+	{
+		*point = (lampWPoint > 0.0f) ? lampWPoint : 1.0f;
+	}
+
+	if (spot)
+	{
+		*spot = (lampWSpot > 0.0f) ? lampWSpot : 1.0f;
+	}
+}
+static cvar_t *r_om_relight_fine;
+
+int GL3_Relight_LampStyle(void)
+{
+	return lampstyle;
+}
+
+static void Relight_FreeFine(void)
+{
+	int i;
+
+	for (i = 0; i < nfine; i++)
+	{
+		free(fine[i].rgb);
+		free(fine[i].lamp);
+		free(fine[i].shown);
+	}
+
+	free(fine);
+	fine = NULL;
+	nfine = 0;
+	lampstyle = -1;
+}
+
+static int Relight_ReadInt(const byte **p, const byte *end, int *out)
+{
+	int v;
+
+	if (*p + 4 > end)
+	{
+		return 0;
+	}
+
+	memcpy(&v, *p, 4);
+	*out = LittleLong(v);
+	*p += 4;
+	return 1;
+}
+
+static int fine_cmp(const void *a, const void *b)
+{
+	return ((const relight_fine_t *)a)->face - ((const relight_fine_t *)b)->face;
+}
+
+/* the half-step faces after the two native lumps. A short file keeps the native bake and no fine faces.
+   Version 4 stores the bulb direct after each face's full grid. */
+static void Relight_LoadFine(const byte *buf, int len, int size, int split)
+{
+	const byte *p = buf + RELIGHT_HEADER + 2 * size;
+	const byte *end = buf + len;
+	int n, i;
+
+	Relight_FreeFine();
+
+	if (!Relight_ReadInt(&p, end, &n) || (n < 0) || (n > 100000))
+	{
+		return;
+	}
+
+	fine = calloc((size_t)n, sizeof(*fine));
+
+	if (!fine)
+	{
+		return;
+	}
+
+	for (i = 0; i < n; i++)
+	{
+		int face, w, h, bytes;
+
+		if (!Relight_ReadInt(&p, end, &face) || !Relight_ReadInt(&p, end, &w) ||
+			!Relight_ReadInt(&p, end, &h) || (w < 1) || (h < 1) || (w >= 1024) || (h > 512))
+		{
+			Relight_FreeFine();
+			return;
+		}
+
+		bytes = w * h * 3;
+
+		if (p + bytes > end)
+		{
+			Relight_FreeFine();
+			return;
+		}
+
+		fine[i].face = face;
+		fine[i].w = w;
+		fine[i].h = h;
+		fine[i].rgb = malloc((size_t)bytes);
+
+		if (!fine[i].rgb)
+		{
+			Relight_FreeFine();
+			return;
+		}
+
+		memcpy(fine[i].rgb, p, (size_t)bytes);
+		p += bytes;
+
+		if (split)
+		{
+			if (p + bytes > end)
+			{
+				Relight_FreeFine();
+				return;
+			}
+
+			fine[i].lamp = malloc((size_t)bytes);
+
+			if (!fine[i].lamp)
+			{
+				Relight_FreeFine();
+				return;
+			}
+
+			memcpy(fine[i].lamp, p, (size_t)bytes);
+			p += bytes;
+		}
+
+		nfine = i + 1;
+	}
+
+	qsort(fine, (size_t)nfine, sizeof(*fine), fine_cmp);
+}
+
+/* point single-style faces at the half-step samples. The original grid stays when the cvar is 0. */
+void GL3_Relight_FineFaces(gl3model_t *mod)
+{
+	int i, used = 0, split = 1, nsplit = 0;
+
+	if (!r_om_relight_fine)
+	{
+		r_om_relight_fine = ri.Cvar_Get("r_om_relight_fine", "1", CVAR_ARCHIVE);
+	}
+
+	if (!mod || !nfine || !r_om_relight_fine->value)
+	{
+		return;
+	}
+
+	/* 253 stays free on stock maps. If a map already uses it, keep the single full grid. */
+	for (i = 0; (i < mod->numsurfaces) && split; i++)
+	{
+		msurface_t *s = mod->surfaces + i;
+		int k;
+
+		for (k = 0; k < MAX_LIGHTMAPS_PER_SURFACE; k++)
+		{
+			if (s->styles[k] == RELIGHT_LAMPSTYLE)
+			{
+				split = 0;
+			}
+		}
+	}
+
+	for (i = 0; i < mod->numsurfaces; i++)
+	{
+		msurface_t *s = mod->surfaces + i;
+		relight_fine_t key, *f;
+		int step0, step1, ew, eh;
+
+		key.face = i;
+		f = bsearch(&key, fine, (size_t)nfine, sizeof(*fine), fine_cmp);
+
+		if (!f || !s->samples || (s->styles[1] != 255))
+		{
+			continue;
+		}
+
+		if ((s->lmstep[0] < 2) || (s->lmstep[1] < 2))
+		{
+			continue;
+		}
+
+		step0 = s->lmstep[0] / 2;
+		step1 = s->lmstep[1] / 2;
+		ew = s->extents[0] / step0 + 1;
+		eh = s->extents[1] / step1 + 1;
+
+		if ((f->w != ew) || (f->h != eh) || (f->w >= BLOCK_WIDTH) || (f->h > BLOCK_HEIGHT))
+		{
+			continue;
+		}
+
+		s->lmsize[0] = f->w;
+		s->lmsize[1] = f->h;
+		s->lmstep[0] = step0;
+		s->lmstep[1] = step1;
+		s->samples = f->rgb;
+
+		if (split && f->lamp)
+		{
+			int n = f->w * f->h * 3, b;
+			byte *both = malloc((size_t)n * 2);
+
+			if (both)
+			{
+				for (b = 0; b < n; b++)
+				{
+					int d = (int)f->rgb[b] - (int)f->lamp[b];
+
+					both[b] = (byte)(d > 0 ? d : 0);
+				}
+
+				memcpy(both + n, f->lamp, (size_t)n);
+				f->shown = both;
+				s->samples = both;
+				s->styles[1] = RELIGHT_LAMPSTYLE;
+				lampstyle = RELIGHT_LAMPSTYLE;
+				nsplit++;
+			}
+		}
+
+		used++;
+	}
+
+	if (used)
+	{
+		R_Printf(PRINT_ALL, "relight: %s lightmap samples at half the step (%d faces, %d with the lamp layer)\n",
+			mod->name, used, nsplit);
+	}
+}
 static int numspawned;
 
 static unsigned long long
@@ -482,6 +734,7 @@ GL3_Relight_Apply(const char *mapname, byte *lightdata, int size, const byte *fa
 	free(deluxe);
 	deluxe = NULL;
 	deluxesize = 0;
+	Relight_FreeFine();
 
 	/* r_om_deluxe still wants the directions when the map keeps its own lightmaps */
 	{
@@ -503,17 +756,25 @@ GL3_Relight_Apply(const char *mapname, byte *lightdata, int size, const byte *fa
 	Com_sprintf(path, sizeof(path), "lightmaps/%s.oml", cachename);
 	len = ri.FS_LoadFile(path, (void **)&buf);
 
+	if (!r_om_relight_fine)
+	{
+		r_om_relight_fine = ri.Cvar_Get("r_om_relight_fine", "1", CVAR_ARCHIVE);
+	}
+
 	if (buf)
 	{
-		if ((len == RELIGHT_HEADER + 2 * size) && !memcmp(buf, "OMLT", 4))
+		if ((len >= RELIGHT_HEADER + 2 * size) && !memcmp(buf, "OMLT", 4))
 		{
 			int version = LittleLong(((int *)buf)[1]);
 			int ll = LittleLong(((int *)buf)[2]);
+			int v2 = (version == RELIGHT_VERSION) && (len == RELIGHT_HEADER + 2 * size);
+			int v3 = (version == RELIGHT_VERSION_FINE) && (len > RELIGHT_HEADER + 2 * size);
+			int v4 = (version == RELIGHT_VERSION_SPLIT) && (len > RELIGHT_HEADER + 2 * size);
 
 			stored = (unsigned long long)(unsigned int)LittleLong(((int *)buf)[3]) |
 				((unsigned long long)(unsigned int)LittleLong(((int *)buf)[4]) << 32);
 
-			if ((version == RELIGHT_VERSION) && (ll == size) && (stored == hash))
+			if ((v2 || v3 || v4) && (ll == size) && (stored == hash))
 			{
 				float fp, fs, fsun, fspot, r2;
 
@@ -559,6 +820,12 @@ GL3_Relight_Apply(const char *mapname, byte *lightdata, int size, const byte *fa
 				}
 
 				memcpy(lightdata, buf + RELIGHT_HEADER, size);
+
+				if ((v3 || v4) && r_om_relight_fine->value)
+				{
+					Relight_LoadFine(buf, len, size, v4);
+				}
+
 				ri.FS_FreeFile(buf);
 				R_Printf(PRINT_ALL, "relight: %s uses the re-baked lightmaps\n", mapname);
 				return;
@@ -628,6 +895,8 @@ GL3_Relight_Fit(const char *mapname, float *point, float *surf, float *sun, floa
 			*sun = w[2];
 			*spot = w[4];
 			*r2 = q;
+			lampWPoint = w[0];
+			lampWSpot = w[4];
 			found = true;
 		}
 	}

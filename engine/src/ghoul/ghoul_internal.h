@@ -14,6 +14,8 @@
 #include "ghoul_api.h"
 #include "ghoul_common.h"
 #include "ghoul_math.h"
+#include "ghoul_zmotion.h"
+#include "ghoul_ragdoll.h"
 
 namespace ghoul {
 
@@ -287,6 +289,7 @@ public:
 // The replicated part of an instance (SPEC-013 section 3)
 struct NetState
 {
+	int ragSample = 0;
 	bool on = true;
 	int speed = 4;
 	bool paused = true;
@@ -429,12 +432,74 @@ public:
 	float scale = 1.0f;
 	bool on = true;
 	int speed = 4;
+	int infectedGait = 0; // client render only; not a Ghoul network/save field
+	std::unique_ptr<RagSim> rag; // lifetime follows the instance, not the reusable edict
+	struct LivePose { GhbFile *file; uint32_t frame; Matrix4 xf; };
+	std::unique_ptr<LivePose> ragLive;
+	int infectedMotion = 0; // shared instance handle, zero disables the sprint variation
+	bool infectedLaunch = false;
+	bool infectedPlantClock = false;
+	bool infectedClaws = false;
+	bool infectedCoil = false;
+	bool infectedStrikeClock = false;
+	bool infectedPushOff = false;
+	bool infectedUpright = false;
+	bool infectedArmDrive = false;
+	int zActor = 0; // render-only, zero outside the optional motion layer
+	float zBank = 0;
+	bool zLegs = false;
+	bool zWalk = false;
+	int (*zSole)(const float *, float *) = nullptr;
+	bool zSettle = false;
+	bool zLimp = false;
+	bool zLimpClock = false;
+	bool zOutrigger = false;
+	bool zRung = false;
+	bool zClimbClock = false;
+	bool zRelease = false;
+	bool zFollow = false;
+	bool zVault = false;
+	float (*zGrip)(const float *, const float *, float *) = nullptr;
+	float (*zLedge)(const float *, const float *, float *) = nullptr;
+	bool zCombo = false;
+	bool zReady = false;
+	bool zRecover = false;
+	bool zShort = false;
+	zmotion::ShortReturn zReturn;
+	zmotion::ArmGuard zGuard;
+	zmotion::ChestHit zChest;
+	bool zNod = false;
+	bool zTilt = false;
+	bool zFlinch = false;
+	bool zRush = false;
+	bool zAccent = false;
+	bool zCommit = false;
+	bool zRebound = false;
+	bool zWindup = false;
+	bool zBrace = false;
+	zmotion::Flight zAir;
+	zmotion::Wall zWall;
+	zmotion::Crest zCrest;
+	bool infectedWeight = false;
+	float lowStep = 0;
+	float infectedRunTime = -1; // render only, negative uses the normal draw clock
+	int lookFrame = -1;
+	int alertStart = -1;
+	float alertTicks = 0;
+	int cutFrame = -1;
+	float cutFrom = 0, cutTo = 0;
+	Vec3 pivotDrag; // world-space support foot correction for this draw only
+	float lookBody = 0, lookTurn = 0, lookWeight = 0;
+	int gazeActor = 0, gazeTarget = 0;
+	Vec3 gazeEyes;
+	bool gaitDebug = false;
 	std::vector<uint8_t> partFlags; // part id - 1; missing entries = on
 	std::map<std::pair<int, int>, int> skinOverrides;
 	uint8_t tint[4] = {255, 255, 255, 255};
 	int seq = 0, mode = 0;
 	// openMERC: the pose when the last Play switched sequences (mixed out over g_ghoulBlendTime, EvalPose)
 	FramePair xfFrom;
+	int xfOneShot = 0; // outgoing network one-shot, for the first sprint step
 	GhbFile *xfFile = nullptr;
 	mutable float xfStart = -1.0f; // -2: begins at the next EvalPose (a switch received from the server)
 	mutable float lastEvalT = -1.0f; // the time the pose was last evaluated at (the client's render clock)

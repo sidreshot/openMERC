@@ -125,6 +125,13 @@ GL3_Detail_InShader(msurface_t *surf, gl3image_t *image, gl3drawCmd_t *cmd)
 	gl3image_t *detail;
 	glpoly_t *p = surf->polys;
 
+	/* Environment-mapped metal can take relief too, without replacing its reflection. */
+	if (mode == 1 && image && !image->has_alpha && p &&
+		!(surf->texinfo->flags & (SOFSURF_NODETAIL | SOFSURF_FLOWING | SURF_FLOWING | SOFSURF_ALPHA | SOFSURF_SKY)))
+	{
+		cmd->micro = GL3_Mat_Micro(surf, image);
+	}
+
 	if ((gl3_shader_pdl < 1) || (mode < 1) || (mode > 2) || !image ||
 		!(detail = image->detail) || (detail->softype == SOFIMG_ENV) || image->has_alpha || !p ||
 		(surf->texinfo->flags & (SOFSURF_NODETAIL | SOFSURF_FLOWING | SURF_FLOWING)))

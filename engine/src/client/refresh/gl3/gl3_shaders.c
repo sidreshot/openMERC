@@ -35,6 +35,8 @@
 
 #include "header/local.h"
 
+void GL3_DynLamps_BindProgram(GLuint prog);
+
 // TODO: remove eprintf() usage
 #define eprintf(...)  R_Printf(PRINT_ALL, __VA_ARGS__)
 
@@ -166,6 +168,7 @@ CreateShaderProgram(int numShaders, const GLuint* shaders)
 	glBindAttribLocation(shaderProgram, GL3_ATTRIB_COLOR, "vertColor");
 	glBindAttribLocation(shaderProgram, GL3_ATTRIB_NORMAL, "normal");
 	glBindAttribLocation(shaderProgram, GL3_ATTRIB_LIGHTFLAGS, "lightFlags");
+	glBindAttribLocation(shaderProgram, GL3_ATTRIB_BEVEL, "bevel");
 
 	// OpenMerc GFX-modern: two fragment outputs (scene, emissive)
 	GL3_Post_BindOutputs(shaderProgram);
@@ -416,6 +419,7 @@ static const char* vertexCommon3D = MULTILINE_STRING(
 		in vec4 vertColor;  // GL3_ATTRIB_COLOR
 		in vec3 normal;     // GL3_ATTRIB_NORMAL
 		in uint lightFlags; // GL3_ATTRIB_LIGHTFLAGS
+		in vec4 bevel;      // GL3_ATTRIB_BEVEL
 
 		out vec2 passTexCoord;
 
@@ -518,6 +522,7 @@ static const char* vertexSrc3Dlm = MULTILINE_STRING(
 
 		// it gets attributes and uniforms from vertexCommon3D
 
+		out vec4 passBevel;
 		out vec2 passLMcoord;
 		out vec3 passWorldCoord;
 		out vec3 passNormal;
@@ -527,6 +532,8 @@ static const char* vertexSrc3Dlm = MULTILINE_STRING(
 		{
 			passTexCoord = texCoord;
 			passLMcoord = lmTexCoord;
+			passBevel = (vec4(255.0) - bevel) * 0.25;
+			passBevel *= passBevel;
 			vec4 worldCoord = transModel * vec4(position, 1.0);
 			passWorldCoord = worldCoord.xyz;
 			vec4 worldNormal = transModel * vec4(normal, 0.0f);
@@ -541,6 +548,7 @@ static const char* vertexSrc3DlmFlow = MULTILINE_STRING(
 
 		// it gets attributes and uniforms from vertexCommon3D
 
+		out vec4 passBevel;
 		out vec2 passLMcoord;
 		out vec3 passWorldCoord;
 		out vec3 passNormal;
@@ -550,6 +558,7 @@ static const char* vertexSrc3DlmFlow = MULTILINE_STRING(
 		{
 			passTexCoord = texCoord + vec2(scroll, scrollT); // OpenMerc (I4c): SoF scrolls s and t
 			passLMcoord = lmTexCoord;
+			passBevel = vec4(4096.0);
 			vec4 worldCoord = transModel * vec4(position, 1.0);
 			passWorldCoord = worldCoord.xyz;
 			vec4 worldNormal = transModel * vec4(normal, 0.0f);
@@ -667,12 +676,19 @@ static const char* fragmentSrc3Dlm = MULTILINE_STRING(
 			// apply lightmap
 			vec4 lmTex = texture(lightmap0, passLMcoord) * lmScales[0];
 			// OpenMerc: the other light styles only where the face has them (most faces: style 0 alone; uniform branch, no fetch)
-			if(lmScales[1] != vec4(0.0)) lmTex += texture(lightmap1, passLMcoord) * lmScales[1];
+			vec3 omBulb = vec3(0.0);
+			if(lmScales[1] != vec4(0.0))
+			{
+				vec4 omLm1 = texture(lightmap1, passLMcoord) * lmScales[1];
+				omBulb = omLm1.rgb;
+				lmTex += omLm1;
+			}
 			if(lmScales[2] != vec4(0.0)) lmTex += texture(lightmap2, passLMcoord) * lmScales[2];
 			if(lmScales[3] != vec4(0.0)) lmTex += texture(lightmap3, passLMcoord) * lmScales[3];
 			vec3 omLm0 = lmTex.rgb; // the lightmap before the shadows of moving casters (their common floor)
 			omCsmApply(lmTex.rgb, passWorldCoord, passNormal); // GFX-modern: sun shadows of moving casters (gl3_csm.c)
 			omLsApply(lmTex.rgb, omLm0, passWorldCoord, passNormal); // GFX-modern: lamp shadows of moving casters (gl3_lshadow.c)
+			omDynLamps(lmTex.rgb, passWorldCoord, passNormal, omBulb, lmScales[0].r); // r_om_dynlamps: bulbs, this frame
 			lmTex.rgb += omLightningLight(passWorldCoord, passNormal); // GFX-modern r_om_rain: lightning
 			if(omPdl.x < 0.5) // r_om_pdlight replaces the CPU dlight layer (it stays black then)
 				lmTex.rgb += texture(omDynLight, passLMcoord).rgb; // OpenMerc (I4c): not multiplied by gl_modulate
@@ -763,6 +779,8 @@ static const char* fragmentSrc3Dlm = MULTILINE_STRING(
 			// and the lamp glints (gl3_post.c)
 			float omWetK = 0.0;
 			vec4 omMat = (omTranslucent == 0) ? omMaterial(passWorldCoord, passNormal, omWetK) : vec4(0.0);
+			float omDr, omFade;
+			vec3 omN = omMicroSurface(texel.rgb, omMat, omWetK, omDr, omFade);
 			// GFX-modern r_om_capsule: the soft contact shadows of the models in the baked (ambient) light
 			if(omCapN > 0)
 				lmTex.rgb *= omCapsuleAO(passWorldCoord, passNormal);
@@ -771,24 +789,25 @@ static const char* fragmentSrc3Dlm = MULTILINE_STRING(
 			if(omDlx.x > 0.5 && omMat.x > 0.001)
 			{
 				float omLvl = (omDlx.z > 0.5 && normalize(passNormal).z > 0.5) ? 0.4 : 1.0;
-				omDxS = omDeluxeSpec(lmTex.rgb, passNormal, passLMcoord, omMat.x, omMat.y / omMat.x) * (omDlx.y * omLvl);
+				omDxS = omDeluxeSpec(lmTex.rgb, omN, passLMcoord, omMat.x, omMat.y / omMat.x) * (omDlx.y * omLvl);
 			}
+			omDxS += lmTex.rgb * omBevelFill;
 			// GFX-modern r_om_dlight_model 1: the dynamic lights in linear light, their highlight by the material
 			vec3 omDlS = vec3(0.0);
 			if(OM_DLNEW != 0 && passLightFlags != 0u)
 			{
-				float omRf = (omMat.x > 0.001) ? omMat.y / omMat.x : 0.7;
-				lmTex.rgb += omDlightsNew(passLightFlags, clamp(omRf, 0.22, 1.0), 0.04 + 0.4 * omMat.x, omDlS) * overbrightbits;
+				float omRf = (omMat.x > 0.001) ? omMat.y / omMat.x : 0.7 + omDr;
+				lmTex.rgb += omDlightsNew(passLightFlags, omN, clamp(omRf, 0.22, 1.0), 0.04 + 0.4 * omMat.x, omDlS) * overbrightbits;
 			}
 			lmTex.rgb += omBeamLight(passWorldCoord, passNormal) * overbrightbits;
 			outColor = lmTex*texel;
 			outColor.rgb += omDlS + omDxS;
 			if(omDlx.y < -1.5) // r_om_deluxe -2: the baked highlight alone (x 10, material or not)
-				outColor.rgb = omDeluxeSpec(lmTex.rgb, passNormal, passLMcoord, max(omMat.x, 0.1), (omMat.x > 0.001) ? omMat.y / omMat.x : 0.3) * 10.0;
+				outColor.rgb = omDeluxeSpec(lmTex.rgb, omN, passLMcoord, max(omMat.x, 0.1), (omMat.x > 0.001) ? omMat.y / omMat.x : 0.3) * 10.0;
 			else if(omDlx.y < 0.0) // r_om_deluxe -1: the light directions (grey 0.5 = none)
 				outColor.rgb = texture(omDeluxe, passLMcoord).rgb;
 			if(OM_DLNEW != 0 && omPdl.z < 0.0) // r_om_dlight_spec -1: the normal (rgb) where a dlight is flagged
-				outColor.rgb = (passLightFlags != 0u) ? normalize(passNormal) * 0.5 + 0.5 : vec3(0.0);
+				outColor.rgb = (passLightFlags != 0u) ? normalize(omN) * 0.5 + 0.5 : vec3(0.0);
 			float omFogK = 1.0;
 			// OpenMerc (I4c): gl_fogmode 1, linear fog of the face's fog region (SPEC-410)
 			if(omFogParams.z != 0.0)
@@ -827,7 +846,7 @@ static const char* fragmentSrc3Dlm = MULTILINE_STRING(
 			// OpenMerc: the detail pass's 2 x dst x src (FX blend 5) on the finished colour; the emissive output
 			// keeps its value as under the pass (its neutral 0.5)
 			if(omDetailP.x != 0.0)
-				outColor.rgb *= 2.0 * texture(omDetail, passTexCoord * omDetailP.xy + omDetailP.zw).rgb;
+				outColor.rgb *= mix(2.0 * texture(omDetail, omDetailUV * omDetailP.xy + omDetailP.zw).rgb, vec3(1.0), 0.42 * omFade);
 		}
 );
 
@@ -887,10 +906,10 @@ static const char* fragmentSrcOmPdl =
 	   highlight by the face's material - added in linear light after the lightmap's colour table, so they neither
 	   clip at 255 (the flamethrower flooded a ceiling flat in its own colour) nor lose their falloff there */
 	"#define OM_DLNEW 0\n"
-	"vec3 omDlightsNew(uint flags, float rough, float f0, out vec3 spec)\n"
+	"vec3 omDlightsNew(uint flags, vec3 normal, float rough, float f0, out vec3 spec)\n"
 	"{\n"
 	"	vec3 P = passWorldCoord;\n"
-	"	vec3 N = normalize(passNormal);\n"
+	"	vec3 N = normalize(normal);\n"
 	"	vec3 V = normalize(vec3(omTexDim.zw, omPdl.w) - P);\n"
 	"	float a = rough * rough;\n"
 	"	float a2 = a * a;\n"
@@ -1189,6 +1208,475 @@ static const char* fragmentSrcOmWorld =
 	"	}\n"
 	"	return vec4(r, r * clamp(rough, 0.0, 1.0), 0.0, 1.0);\n"
 	"}\n"
+	"\n"
+	"float omBevelFill = 0.0;\n"
+	"vec2 omDetailUV;\n"
+	"#define OM_MICRO 0\n"
+	"#if OM_MICRO\n"
+	"uniform sampler2DArray omMicroMap;\n"
+	"uniform int omMicro;\n"
+	"vec2 omTileGrid(int kind)\n"
+	"{\n"
+	"	vec2 size = omTexDim.x > 0.0 ? omTexDim.xy : vec2(textureSize(tex, 0));\n"
+	"	return size / (kind == 37 ? 16.0 : 8.0);\n"
+	"}\n"
+	/* Derive slopes from local contrast, not absolute brightness: dark brick
+	   and pale sand must not turn into a pit and a plateau respectively. */
+	"vec4 omSurfaceHeight(inout vec3 albedo, vec2 dx, vec2 dy, vec2 view, float parallax, int kind)\n"
+	"{\n"
+	"	vec2 px = 1.0 / vec2(textureSize(tex, 0));\n"
+	"	vec3 luma = vec3(0.299, 0.587, 0.114);\n"
+	/* Regular subway grout: bevel only the rim, never the paint or graffiti. */
+	"	if (kind == 36 || kind == 37) {\n"
+	"		vec2 cell = 1.0 / omTileGrid(kind);\n"
+	"		vec2 d = fract(passTexCoord / cell + 0.5) - 0.5;\n"
+	"		vec2 u = smoothstep(vec2(0.0), vec2(0.15), abs(d));\n"
+	"		if (parallax > 0.0) {\n"
+	"			omDetailUV -= view * cell * (0.036 * parallax * (1.0 - u.x*u.y));\n"
+	"			albedo = textureGrad(tex, omDetailUV, dx, dy).rgb * intensity;\n"
+	"			d = fract(omDetailUV / cell + 0.5) - 0.5;\n"
+	"			u = smoothstep(vec2(0.0), vec2(0.15), abs(d));\n"
+	"		}\n"
+	"		vec2 n = -sign(d) * 1.35*u*(1.0-u)*u.yx;\n"
+	"		return vec4((128.0 + 127.0*n)/255.0, u.x*u.y, 0.7);\n"
+	"	}\n"
+	/* Filter the height field, not the colour. One-texel stains shouldn't
+	   turn into pits or displace the mortar as the camera moves. */
+	"	if ((omMicro & 128) != 0 || kind >= 38) {\n"
+	"		bool mortar = kind == 33 && (omMicro & 15) == 13;\n"
+	"		vec2 sx = dx/px, sy = dy/px;\n"
+	"		float lod = 0.5 * log2(max(4.0, max(dot(sx,sx), dot(sy,sy))));\n"
+	"		if (mortar) lod = max(1.45, lod);\n"
+	"		if (kind >= 38) lod = max(kind == 40 ? 1.35 : 2.0, lod);\n"
+	"		float y = dot(textureLod(tex, passTexCoord, lod).rgb, luma);\n"
+	/* Smooth along each course before differentiating across it. Opposing
+	   rows share their corner taps; isolated stains lose their steep slopes. */
+	"		if (mortar) {\n"
+	"			vec2 u = vec2(px.x, 0.0)*2.5, v = vec2(0.0, px.y)*2.5;\n"
+	"			vec4 edge = vec4(dot(textureLod(tex, passTexCoord-u, lod).rgb, luma),\n"
+	"			                 dot(textureLod(tex, passTexCoord+u, lod).rgb, luma),\n"
+	"			                 dot(textureLod(tex, passTexCoord-v, lod).rgb, luma),\n"
+	"			                 dot(textureLod(tex, passTexCoord+v, lod).rgb, luma));\n"
+	"			vec4 corner = vec4(dot(textureLod(tex, passTexCoord-u-v, lod).rgb, luma),\n"
+	"			                   dot(textureLod(tex, passTexCoord+u-v, lod).rgb, luma),\n"
+	"			                   dot(textureLod(tex, passTexCoord-u+v, lod).rgb, luma),\n"
+	"			                   dot(textureLod(tex, passTexCoord+u+v, lod).rgb, luma));\n"
+	"			vec4 row = (edge*2.0 + corner.xyxz + corner.zwyw) * 0.25;\n"
+	"			vec2 avg = (row.xz + row.yw)*0.5;\n"
+	"			vec2 center = (edge.zx + edge.wy + 2.0*y)*0.25;\n"
+	"			vec2 groove = (avg-center)/(0.09+avg);\n"
+	"			float gap = clamp(2.6*max(groove.x, groove.y), 0.0, 1.0);\n"
+	"			if (parallax > 0.0) {\n"
+	"				omDetailUV -= view * px * (1.12 * gap * parallax);\n"
+	"				albedo = textureGrad(tex, omDetailUV, dx, dy).rgb * intensity;\n"
+	"			}\n"
+	"			vec2 slope = (row.xz-row.yw)/(0.09+avg) * vec2(0.40, 0.90);\n"
+	"			vec2 n = slope * inversesqrt(1.0 + 4.0*dot(slope,slope));\n"
+	"			return vec4((128.0 + 127.0*n)/255.0, 0.68*(1.0-gap), 0.78);\n"
+	"		}\n"
+	/* Poured concrete has a shallower relief than rough tunnel stone. */
+	"		float scale = kind == 38 ? 0.65 : (kind == 39 ? 0.90 : 1.0);\n"
+	"		if (kind == 33 && parallax > 0.0) {\n"
+	"			float avg = dot(textureLod(tex, passTexCoord, max(3.0,lod)).rgb, luma);\n"
+	"			float h = clamp((y-avg)/(0.12+avg), -0.40, 0.40);\n"
+	"			omDetailUV += view * px * (2.2 * h * parallax);\n"
+	"			albedo = textureGrad(tex, omDetailUV, dx, dy).rgb * intensity;\n"
+	"		}\n"
+	"		vec2 u = vec2(px.x, 0.0)*2.0, v = vec2(0.0, px.y)*2.0;\n"
+	"		vec4 h = vec4(dot(textureLod(tex, omDetailUV-u, lod).rgb, luma),\n"
+	"		              dot(textureLod(tex, omDetailUV+u, lod).rgb, luma),\n"
+	"		              dot(textureLod(tex, omDetailUV-v, lod).rgb, luma),\n"
+	"		              dot(textureLod(tex, omDetailUV+v, lod).rgb, luma));\n"
+	"		float avg = dot(h, vec4(0.25));\n"
+	/* Sheet metal: favour seams and stamped edges over low-contrast paint. */
+	"		if (kind == 40) {\n"
+	"			vec2 edge = abs(h.xz-h.yw) / (0.12 + avg);\n"
+	"			scale = 0.84 * smoothstep(0.025, 0.14, max(edge.x, edge.y));\n"
+	"		}\n"
+	/* Reuse the unshifted taps for shallow relief: no dependent normal reads. */
+	"		if (kind >= 38 && parallax > 0.0) {\n"
+	"			float height = clamp((y-avg)/(0.12+avg), -0.40, 0.40);\n"
+	"			omDetailUV += view * px * (2.2 * height * parallax * scale);\n"
+	"			albedo = textureGrad(tex, omDetailUV, dx, dy).rgb * intensity;\n"
+	"		}\n"
+	"		vec2 slope = (h.xz - h.yw) / (0.12 + avg) * scale;\n"
+	"		vec2 n = slope * inversesqrt(1.0 + 3.0 * dot(slope, slope));\n"
+	"		return vec4((128.0 + 127.0*n)/255.0, clamp(0.46 + (y-avg)/(0.22+avg), 0.0, 1.0), 0.78);\n"
+	"	}\n"
+	"	float strength = kind == 33 ? 1.25 : (kind == 34 ? 1.0 : 0.72);\n"
+	"	if (parallax > 0.0) {\n"
+	"		float y = dot(albedo, luma) / max(intensity, 0.001);\n"
+	"		float avg = dot(textureLod(tex, passTexCoord, 3.0).rgb, luma);\n"
+	"		float h = clamp((y-avg)/(0.10+avg), -0.55, 0.55);\n"
+	"		omDetailUV += view * px * (2.4 * strength * h * parallax);\n"
+	"		albedo = textureGrad(tex, omDetailUV, dx, dy).rgb * intensity;\n"
+	"	}\n"
+	"	vec2 u = vec2(px.x, 0.0) * 1.35, v = vec2(0.0, px.y) * 1.35;\n"
+	"	vec4 h = vec4(dot(textureGrad(tex, omDetailUV-u, dx, dy).rgb, luma),\n"
+	"	              dot(textureGrad(tex, omDetailUV+u, dx, dy).rgb, luma),\n"
+	"	              dot(textureGrad(tex, omDetailUV-v, dx, dy).rgb, luma),\n"
+	"	              dot(textureGrad(tex, omDetailUV+v, dx, dy).rgb, luma));\n"
+	"	float avg = dot(h, vec4(0.25));\n"
+	"	float local = (dot(albedo, luma)/max(intensity, 0.001) - avg) / (0.10 + avg);\n"
+	"	vec2 slope = (h.xz - h.yw) * (strength / (0.10 + avg));\n"
+	"	vec2 n = slope * inversesqrt(1.0 + dot(slope, slope));\n"
+	"	return vec4((128.0 + 127.0*n)/255.0, clamp(0.46 + local, 0.0, 1.0), 0.78);\n"
+	"}\n"
+	/* UV tangents include mirrored brushes. Reuse unshifted gradients across depth
+	   discontinuities; neither the lightmap nor the BSP position is displaced. */
+	"vec3 omMasonry(inout vec3 albedo, inout vec4 mat, float wet, out float dr, inout float fade)\n"
+	"{\n"
+	"	dr = 0.0;\n"
+	"	vec2 dx = dFdx(passTexCoord), dy = dFdy(passTexCoord);\n"
+	"	vec3 px = dFdx(passWorldCoord), py = dFdy(passWorldCoord);\n"
+	"	vec3 V = vec3(omTexDim.zw, omPdl.w) - passWorldCoord;\n"
+	"	float dist = max(length(V), 0.01);\n"
+	"	V /= dist;\n"
+	"	float facing = abs(dot(V, normalize(passNormal)));\n"
+	"	float det = dx.x*dy.y - dy.x*dx.y;\n"
+	"	bool wide = (omMicro & 16384) != 0;\n"
+	"	float farEdge = wide ? 480.0 : 164.0;\n"
+	"	if (abs(det) < 1e-12 || facing < 0.08 || dist >= farEdge) return vec3(0.0);\n"
+	"	vec3 T = normalize((px*dy.y - py*dx.y)*sign(det));\n"
+	"	vec3 B = normalize((py*dx.x - px*dy.x)*sign(det));\n"
+	"	int kind = (omMicro >> 8) & 63;\n"
+	"	float layer = float(kind) + 3.0;\n"
+	"	float k = (1.0 - smoothstep(wide ? 160.0 : 80.0, farEdge, dist))*smoothstep(0.08, 0.30, facing);\n"
+	"	bool joined = (omMicro & 15) == 13;\n"
+	"	if (kind == 36 || kind == 37) {\n"
+	"		vec2 grid = omTileGrid(kind);\n"
+	"		k *= 1.0 - smoothstep(0.10, 0.26, max(length(dx*grid), length(dy*grid)));\n"
+	"	}\n"
+	/* omDetail mixes at 0.42 * fade. Suppress the noisy overlay up close. */
+	"	if (joined) fade = k * (kind <= 32 ? 0.80 : (kind == 33 ? 0.36 : 0.52)) / 0.42;\n"
+	"	float shift = (omMicro & 32768) != 0 ? k * (1.0 - smoothstep(wide ? 96.0 : 64.0, wide ? 216.0 : 128.0, dist)) : 0.0;\n"
+	"	vec2 view = vec2(dot(T,V), dot(B,V)) / max(0.32, facing);\n"
+#include "room_world.h"
+	/* The two NYC brick strips have unrelated UV origins. Anchor both the
+	   colour and the light mortar to the wall, not the individual face. */
+	"	if (kind == 42) {\n"
+	"		vec3 across = abs(passNormal.x) > 0.5 ? vec3(0,1,0) : vec3(1,0,0);\n"
+	"		vec2 uv = vec2(dot(passWorldCoord,across), -passWorldCoord.z)/96.0 + vec2(0.0,0.18);\n"
+	"		vec2 du = vec2(dot(px,across), -px.z)/96.0, dv = vec2(dot(py,across), -py.z)/96.0;\n"
+	"		vec2 cell = uv*vec2(3,6) - vec2(0.65,0.025);\n"
+	"		cell.x += 0.5*floor(cell.y);\n"
+	"		vec2 d = (fract(cell+0.5)-0.5)*vec2(32,16);\n"
+	"		vec2 edge = smoothstep(vec2(0.32), vec2(2.35), abs(d));\n"
+	"		float gap = 1.0 - edge.x*edge.y;\n"
+	"		vec2 eye = vec2(dot(V,across), -V.z)/max(0.32,facing);\n"
+	"		uv -= eye*(0.0035*shift*gap);\n"
+	"		vec3 colour = textureGrad(tex,uv,du,dv).rgb * intensity;\n"
+	"		vec2 n = -sign(d)*edge.yx*edge*(1.0-edge)*1.15;\n"
+	"		float rim = dot(n,vec2(-0.45,-0.85));\n"
+	"		albedo = mix(albedo,colour*(1.0 + rim - 0.26*gap),k);\n"
+	/* Never interpolate unrelated UVs as the camera moves. Switch while
+	   the detail overlay is fully suppressed. */
+	"		omDetailUV = k > 0.5 ? uv*1.5 : passTexCoord;\n"
+	"		fade = (smoothstep(0.0,0.45,k) - 0.48*smoothstep(0.55,1.0,k))/0.42;\n"
+	"		return 0.48*k*(across*n.x - vec3(0,0,n.y));\n"
+	"	}\n"
+	"	vec4 m = kind > 32 ? omSurfaceHeight(albedo, dx, dy, view, shift, kind)\n"
+	"	                   : textureGrad(omMicroMap, vec3(passTexCoord, layer), dx, dy);\n"
+	"	if (kind <= 32 && shift > 0.0) {\n"
+	"		vec2 ray = view * (((omMicro & 128) != 0 ? 0.009 : 0.014) * shift);\n"
+	"		float gap = 1.0 - m.b;\n"
+	"		for (int i = 1; i <= 8; ++i) {\n"
+	"			float t = float(i)*0.125;\n"
+	"			vec4 nextMap = textureGrad(omMicroMap, vec3(passTexCoord - t*ray, layer), dx, dy);\n"
+	"			float nextGap = 1.0 - nextMap.b - t;\n"
+	"			if (nextGap <= 0.0) {\n"
+	"				omDetailUV -= ray*(t + 0.125*nextGap/max(gap-nextGap, 1e-5));\n"
+	"				m = textureGrad(omMicroMap, vec3(omDetailUV, layer), dx, dy);\n"
+	"				break;\n"
+	"			}\n"
+	"			gap = nextGap;\n"
+	"		}\n"
+	"		albedo = textureGrad(tex, omDetailUV, dx, dy).rgb * intensity;\n"
+	"	}\n"
+	"	if (kind <= 32 && (omMicro & 128) != 0) {\n"
+	"		float lod = 0.5 * log2(max(4.0, max(dot(dx,dx), dot(dy,dy))*65536.0));\n"
+	"		m = textureLod(omMicroMap, vec3(omDetailUV, layer), joined ? max(1.8,lod) : lod);\n"
+	"		if (!joined) k *= 0.78;\n"
+	"	}\n"
+	"	vec2 n = (m.rg * 255.0 - 128.0) / 127.0;\n"
+	"	vec3 slope = T*n.x + B*n.y;\n"
+	/* Matte stone still needs soft fill on maps without directional lightmaps. */
+	"	vec3 light = vec3(-0.48, 0.32, 0.78);\n"
+	"	if (omDlx.x > 0.5) {\n"
+	"		vec3 dir = (textureLod(omDeluxe, passLMcoord, 0.0).rgb * 255.0 - 128.0) / 127.0;\n"
+	"		light = light * (1.0 - min(length(dir), 1.0)) + dir;\n"
+	"	}\n"
+	"	float cavity = 1.0 - smoothstep(0.0, 0.62, m.b);\n"
+	/* Bend the specular normal gently. Do not give metal mortar shadows. */
+	"	if (kind == 40) {\n"
+	"		float rim = mix(dot(slope,light), dot(n,vec2(-0.50,-0.86)), 0.65);\n"
+	"		albedo *= 1.0 + k * clamp(0.92*rim, -0.32, 0.32);\n"
+	"		return 0.30 * k * slope;\n"
+	"	}\n"
+	"	if (joined) {\n"
+	"		float rim = mix(dot(slope,light), dot(n,vec2(-0.50,-0.86)), 0.65);\n"
+	"		float depth = kind <= 32 ? 0.24 : 0.15;\n"
+	"		albedo *= 1.0 + k * clamp(1.14*rim - depth*cavity + 0.025, -0.42, 0.42);\n"
+	/* The water film smooths point-light highlights, not the stone beneath. */
+	"		if (kind >= 38) k *= 1.0 - 0.94*smoothstep(0.0, 0.60, wet);\n"
+	"		return (kind == 33 ? 0.33 : 0.52) * k * slope;\n"
+	"	}\n"
+	"	k *= 1.0 - 0.6 * clamp(wet, 0.0, 1.0);\n"
+	"	albedo *= 1.0 + k * clamp(0.95 * dot(slope, light) - 0.25 * cavity + 0.04, -0.56, 0.56);\n"
+	"	dr = k * (m.a - 0.7);\n"
+	"	mat.y = clamp(mat.y + mat.x*dr, 0.0, mat.x);\n"
+	/* Keep the fill on mortar, but limit broken highlights under a point light. */
+	"	return ((omMicro & 128) != 0 ? 0.55 : 1.0) * k*slope;\n"
+	"}\n"
+	/* A soft sky fill before the lightmap; real lights use the bent normal. */
+	"in vec4 passBevel;\n"
+	"uniform float omBevel;\n"
+	"vec3 omBevelNormal(inout vec3 albedo, inout vec4 mat, vec3 N)\n"
+	"{\n"
+	"	bool wide = omBevel > 1.5;\n"
+	"	float width = wide ? 3.0 : 1.4;\n"
+	"	if (omBevel <= 0.0 || omEmissive > 0.0 || abs(omEmissive + 11.0) < 0.5 ||\n"
+	"	    all(greaterThanEqual(passBevel, vec4(width)))) return N;\n"
+	"	vec3 eye = vec3(omTexDim.zw, omPdl.w) - passWorldCoord;\n"
+	"	float dist = max(length(eye), 0.01);\n"
+	"	float farEdge = wide ? 680.0 : 500.0;\n"
+	"	if (dist >= farEdge) return N;\n"
+	"	float fade = 1.0 - smoothstep(wide ? 260.0 : 160.0, farEdge, dist);\n"
+	"	vec4 w = 1.0 - smoothstep(vec4(0.0), vec4(width), passBevel);\n"
+	"	if (wide) w *= 1.8 - 0.8 * w;\n"
+	"	vec2 t = (w.yw - w.xz) * fade;\n"
+	"	vec3 across = abs(N.x) > 0.7 ? vec3(0.0, t) : (abs(N.y) > 0.7 ? vec3(t.y, 0.0, t.x) : vec3(t, 0.0));\n"
+	"	vec3 bent = normalize(N + across);\n"
+	"	float lobe = pow(max(dot(eye / dist, bent), 0.0), wide ? 5.0 : 12.0);\n"
+	"	float edge = max(abs(t.x), abs(t.y));\n"
+	/* Spread point highlights across the curve instead of a hot single pixel. */
+	"	mat.y = mix(mat.y, max(mat.y, (wide ? 0.82 : 0.68) * mat.x), edge);\n"
+	/* Lightmap-only views need a shoulder as well as a highlight. */
+	"	if (wide) {\n"
+	"		float roll = 4.0 * edge * (1.0 - edge);\n"
+	"		float sheen = mix(0.13, 0.245, smoothstep(0.0, 0.08, mat.x));\n"
+	"		float up = bent.z - N.z;\n"
+	"		albedo *= 1.0 + 0.36 * min(up, 0.0) - 0.11 * roll;\n"
+	/* Only the baked light drives the fill. A flash already lights the bent normal. */
+	"		omBevelFill = sheen * edge * (0.18 + 0.82 * lobe) * (1.0 - 0.85 * abs(bent.z))\n"
+	"		            + 0.09 * max(up, 0.0);\n"
+	"		return bent;\n"
+	"	}\n"
+	"	float strength = mix(0.05, 0.115, smoothstep(0.0, 0.08, mat.x));\n"
+	/* On horizontal lips the sky fill already gives a highlight. */
+	"	strength *= 1.0 - 0.72 * abs(bent.z);\n"
+	"	albedo *= 1.0 + 0.18 * (bent.z - N.z);\n"
+	"	albedo += strength * edge * lobe;\n"
+	"	return bent;\n"
+	"}\n"
+#include "room_coat.h"
+	"#endif\n"
+	"vec3 omMicroSurface(inout vec3 albedo, inout vec4 mat, float wet, out float dr, out float fade)\n"
+	"{\n"
+	"	dr = 0.0;\n"
+	"	fade = 0.0;\n"
+	"	vec3 baseNormal = passNormal;\n"
+	"	omDetailUV = passTexCoord;\n"
+	"#if OM_MICRO\n"
+	"	vec3 stoneSlope = vec3(0.0);\n"
+	"	if (omMicro >= 256) stoneSlope = omMasonry(albedo, mat, wet, dr, fade);\n"
+	"	baseNormal = omBevelNormal(albedo, mat, passNormal);\n"
+	"	if (omMicro >= 256) baseNormal = normalize(baseNormal + stoneSlope);\n"
+	"	if ((omMicro & 96) == 96 || ((omMicro & 15) == 13 && (omMicro & 32) != 0))\n"
+	"		baseNormal = omFinish(baseNormal, mat, albedo, wet);\n"
+	"	if ((omMicro & 15) == 13) return baseNormal;\n"
+	"	if ((omMicro & 15) != 0 && omEmissive < 0.0)\n"
+	"	{\n"
+	"		bool wide = (omMicro & 16) != 0;\n"
+	"		int tag = (omMicro & 15) - 1, axis = tag / 4, layer = tag % 4;\n"
+	"		vec3 P = passWorldCoord, N = normalize(baseNormal);\n"
+	"		vec3 V = vec3(omTexDim.zw, omPdl.w) - P;\n"
+	"		float dist = max(length(V), 0.01);\n"
+	"		float falloff = wide ? smoothstep(192.0, 640.0, dist) : smoothstep(60.0, 164.0, dist);\n"
+	"		float k = (1.0 - falloff) * smoothstep(0.1, 0.38, abs(dot(N, V / dist)));\n"
+	"		k *= 1.0 - clamp(wet, 0.0, 1.0);\n"
+	"		if (layer != 3 && omMicro >= 256 && (omMicro & 128) != 0) k *= 0.35;\n"
+	"		bool stone = wide && layer != 3;\n"
+	"		float period = stone ? (layer == 2 ? 80.0 : 96.0) : 64.0;\n"
+	"		vec2 uv = (axis == 0 ? P.yz : (axis == 1 ? P.xz : P.xy)) / period;\n"
+	"		vec2 dx = dFdx(uv), dy = dFdy(uv);\n"
+	"		if (k <= 0.0) return baseNormal;\n"
+	"		fade = wide ? k * (1.0 - smoothstep(96.0, 320.0, dist)) : k;\n"
+	"		vec4 m = textureGrad(omMicroMap, vec3(uv, float(layer)), dx, dy) * 2.0 - 1.0;\n"
+	/* Keep the same scratches at arm's length. Compensate for their loss of
+	   contrast across mip levels, without sharpening the texture filter. */
+	"		if (wide && layer == 3)\n"
+	"			m *= 1.0 + 0.8 * smoothstep(0.003, 0.012, max(length(dx), length(dy)));\n"
+	"		vec3 slope = axis == 0 ? vec3(0.0, m.xy) : (axis == 1 ? vec3(m.x, 0.0, m.y) : vec3(m.xy, 0.0));\n"
+	"		vec3 relief = normalize(N + (slope - N * dot(N, slope)) * (0.62 * k));\n"
+	/* Broad environment lobe broken up by the filtered tool marks. Add
+	   before lighting so occlusion and light colour apply even without SSR. */
+	"		float sheen = 0.0;\n"
+	"		if ((omMicro & 96) != 0) {\n"
+	"			vec3 R = reflect(-V / dist, relief);\n"
+	"			vec2 q = (axis == 0 ? R.yz : (axis == 1 ? R.xz : R.xy)) - vec2(0.28, 0.24);\n"
+	"			float lobe = 1.0 / (1.0 + dot(q, q * vec2(6.0, 12.0)));\n"
+	"			float grain = clamp(1.0 - m.b * 1.9, 0.12, 1.8);\n"
+	"			float mask = smoothstep(0.02, 0.36, max(albedo.r, max(albedo.g, albedo.b)));\n"
+	"			float strength = (omMicro & 96) == 64 ? 0.085 : 0.20;\n"
+	"			if ((omMicro & 96) == 96) strength *= 0.58 + 0.42*smoothstep(70.0,164.0,dist);\n"
+	"			sheen = strength * mask * k * grain * (0.053 + lobe * lobe) * (1.0 - smoothstep(170.0, 465.0, dist));\n"
+	"			if ((omMicro & 128) != 0) { albedo += sheen; fade = 0.0; return baseNormal; }\n"
+	"		}\n"
+	/* Matte surfaces have no baked specular. Give the slopes a diffuse light
+	   and shade the pores even on maps without directional lightmaps. */
+	"		if (stone) {\n"
+	"			vec3 tangent = relief - N * dot(N, relief);\n"
+	"			float fill = dot(tangent, vec3(-0.90, 0.76, 1.50));\n"
+	"			float cavity = layer == 0 ? 0.98 : (layer == 1 ? 0.83 : 0.56);\n"
+	"			albedo *= clamp(1.0 + cavity * m.a * k + fill, 0.38, 1.72);\n"
+	"		} else\n"
+	"			albedo = albedo * clamp(1.0 + 0.48 * m.a * k + dot(relief - N, vec3(-0.38, 0.34, 0.64)), 0.52, 1.48) + sheen;\n"
+	"		float grainRough = (0.18 * m.b + (layer == 3 ? 0.0 : 0.08)) * k;\n"
+	"		dr += grainRough;\n"
+	"		mat.y = clamp(mat.y + mat.x * grainRough, 0.0, mat.x);\n"
+	"		return relief;\n"
+	"	}\n"
+	"#endif\n"
+	"	return baseNormal;\n"
+	"}\n"
+	/* r_om_dynlamps: the map's bulbs, this frame. HL2 window (1-(d/r)^2)^2, the baked
+	   brightness kept, the colour and the round falloff from the bulb. Off: omDlP.y is 0. */
+	"layout (std140) uniform uniOMdl {\n"
+	"\tvec4 omDlPos[64];\n"
+	"\tvec4 omDlCol[64];\n"
+	"\tvec4 omDlA[64];\n"
+	"\tvec4 omDlDir[64];\n"
+	"\tvec4 omDlP;\n"
+	"};\n"
+	"void omDynLamps(inout vec3 lm, vec3 wp, vec3 nrm, vec3 bulb, float sc)\n"
+	"{\n"
+	"\tint n = int(omDlP.x + 0.5);\n"
+	"\tif (omDlP.y < 0.5 || n <= 0) return;\n"
+	"\tvec3 N = normalize(nrm);\n"
+	"\tif (omDlP.z > 0.5)\n"
+	"\t{\n"
+	"\t\t/* no split cache: the bake already has the bulbs. A disk on top was the coins. */\n"
+	"\t\tif (omDlP.w > 0.5) return;\n"
+	"\t\tvec3 gone = vec3(0.0);\n"
+	"\t\tvec3 live = vec3(0.0);\n"
+	"\t\tvec3 panel = vec3(0.0);\n"
+	"\t\tfloat panelBest = 0.0;\n"
+	"\t\tfor (int i = 0; i < 64; i++)\n"
+	"\t\t{\n"
+	"\t\t\tif (i >= n) break;\n"
+	"\t\t\tvec3 L = omDlPos[i].xyz - wp;\n"
+	"\t\t\tfloat d = length(L);\n"
+	"\t\t\tif (d < 1.0) continue;\n"
+	"\t\t\tvec3 l = L / d;\n"
+	"\t\t\tfloat ndl = dot(N, l);\n"
+	"\t\t\tfloat falloff = omDlDir[i].w;\n"
+	"\t\t\tif (falloff > 2.5)\n"
+	"\t\t\t{\n"
+	"\t\t\t\t/* panel: sit it just in front of the face so the ceiling around it is lit */\n"
+	"\t\t\t\tvec3 Lp = (omDlPos[i].xyz + N * 18.0) - wp;\n"
+	"\t\t\t\tfloat dp = length(Lp);\n"
+	"\t\t\t\tif (dp < 1.0) continue;\n"
+	"\t\t\t\tfloat ndp = dot(N, Lp / dp);\n"
+	"\t\t\t\tif (ndp <= 0.0) continue;\n"
+	"\t\t\t\tfloat rad = clamp(omDlPos[i].w, 48.0, 72.0);\n"
+	"\t\t\t\tfloat hn = clamp(dp / rad, 0.0, 1.0);\n"
+	"\t\t\t\tfloat win = (1.0 - hn * hn);\n"
+	"\t\t\t\twin = win * win * ndp;\n"
+	"\t\t\t\tif (win > panelBest)\n"
+	"\t\t\t\t{\n"
+	"\t\t\t\t\tpanelBest = win;\n"
+	"\t\t\t\t\tpanel = omDlCol[i].rgb * win;\n"
+	"\t\t\t\t}\n"
+	"\t\t\t\tcontinue;\n"
+	"\t\t\t}\n"
+	"\t\t\tif (ndl <= 0.0) continue;\n"
+	"\t\t\tfloat inten = omDlA[i].x;\n"
+	"\t\t\tfloat fade = max(omDlA[i].y, 0.001);\n"
+	"\t\t\tfloat fall;\n"
+	"\t\t\tif (falloff >= 1.5) fall = inten / max(d * d, 1.0);\n"
+	"\t\t\telse if (falloff >= 0.5) fall = inten / max(d, 1.0);\n"
+	"\t\t\telse fall = inten - d * fade;\n"
+	"\t\t\tfloat axis = 1.0;\n"
+	"\t\t\tif (omDlCol[i].w > 0.5)\n"
+	"\t\t\t{\n"
+	"\t\t\t\tfloat ca = -dot(l, omDlDir[i].xyz);\n"
+	"\t\t\t\tif (ca < omDlA[i].w || ca <= 0.0) continue;\n"
+	"\t\t\t\taxis = pow(max(ca, 0.001), max(omDlA[i].z, 0.001));\n"
+	"\t\t\t}\n"
+	"\t\t\tvec3 est = omDlCol[i].rgb * (max(fall, 0.0) * ndl * axis / 255.0) * sc;\n"
+	"\t\t\tif (omDlPos[i].w > 0.5)\n"
+	"\t\t\t{\n"
+	"\t\t\t\t/* put the bake back unchanged, then a soft add only where that layer is dim */\n"
+	"\t\t\t\tvec3 back = min(est, max(bulb, vec3(0.0)));\n"
+	"\t\t\t\tgone += back;\n"
+	"\t\t\t\tlive += back;\n"
+	"\t\t\t\t/* the 420-unit tail of these bulbs sums into a flat floor. Keep only the near pool. */\n"
+	"\t\t\t\tif (falloff >= 1.5)\n"
+	"\t\t\t\t{\n"
+	"\t\t\t\t\tfloat hn = clamp(d / 90.0, 0.0, 1.0);\n"
+	"\t\t\t\t\tfloat win = (1.0 - hn * hn);\n"
+	"\t\t\t\t\twin = win * win * ndl;\n"
+	"\t\t\t\t\tlive += omDlCol[i].rgb * (win * 0.35) * sc;\n"
+	"\t\t\t\t}\n"
+	"\t\t\t}\n"
+	"\t\t}\n"
+	"\t\tgone = min(gone, max(bulb, vec3(0.0)));\n"
+	"\t\tlive += panel * 0.10 * sc;\n"
+	"\t\tlm = max(lm - gone, vec3(0.0)) + live;\n"
+	"\t\treturn;\n"
+	"\t}\n"
+	"\tvec3 bestc = vec3(0.0);\n"
+	"\tfloat best = 0.0;\n"
+	"\tfor (int i = 0; i < 64; i++)\n"
+	"\t{\n"
+	"\t\tif (i >= n) break;\n"
+	"\t\tvec3 L = omDlPos[i].xyz - wp;\n"
+	"\t\tfloat d = length(L);\n"
+	"\t\tif (d < 1.0 || d > 320.0) continue;\n"
+	"\t\tvec3 l = L / d;\n"
+	"\t\tfloat ndl = dot(N, l);\n"
+	"\t\tif (ndl <= 0.0) continue;\n"
+	"\t\tvec3 axis = vec3(0.0, 0.0, -1.0);\n"
+	"\t\tif (omDlCol[i].w > 0.5) axis = normalize(omDlDir[i].xyz);\n"
+	"\t\tfloat facing = -dot(L, axis); /* in front of the bulb, not on the panel behind it */\n"
+	"\t\tif (facing < 24.0 || facing > 200.0) continue; /* a short map radius was skipping the floor */\n"
+	"\t\tfloat hd = length(L + axis * facing);\n"
+	"\t\tfloat prad = omDlA[i].y;\n"
+	"\t\tif (prad < 64.0) prad = 64.0;\n"
+	"\t\tif (prad > 80.0) prad = 80.0;\n"
+	"\t\tif (hd >= prad) continue;\n"
+	"\t\tfloat hn = hd / prad;\n"
+	"\t\tfloat win = (1.0 - hn * hn);\n"
+	"\t\twin = win * win * ndl;\n"
+	"\t\tif (omDlCol[i].w > 0.5)\n"
+	"\t\t{\n"
+	"\t\t\tfloat ca = dot(-l, omDlDir[i].xyz);\n"
+	"\t\t\tif (ca < omDlA[i].w || ca <= 0.0) continue;\n"
+	"\t\t\twin *= pow(max(ca, 0.001), max(omDlA[i].z, 0.001));\n"
+	"\t\t}\n"
+	"\t\tif (win > best)\n"
+	"\t\t{\n"
+	"\t\t\tbest = win;\n"
+	"\t\t\tbestc = omDlCol[i].rgb;\n"
+	"\t\t}\n"
+	"\t}\n"
+	"\tif (best < 0.02) return;\n"
+	"\tfloat k = best;\n"
+	"\tif (k > 1.0) k = 1.0;\n"
+	"\tif (omDlP.z > 0.5)\n"
+	"\t{\n"
+	"\t\t/* fade the lamp layer out under the live bulb and put that amount back */\n"
+	"\t\tfloat mag = max(bulb.r, max(bulb.g, bulb.b));\n"
+	"\t\tlm = max(lm - bulb * k, vec3(0.0));\n"
+	"\t\tlm += bestc * (k * mag);\n"
+	"\t}\n"
+	"\telse\n"
+	"\t{\n"
+	"\t\tlm *= mix(1.0, 0.18, k);\n"
+	"\t\tlm += bestc * (k * 0.45);\n"
+	"\t}\n"
+	"}\n"
 	;
 static const char* fragmentSrc3DlmNoColor = MULTILINE_STRING(
 
@@ -1257,12 +1745,19 @@ static const char* fragmentSrc3DlmNoColor = MULTILINE_STRING(
 			// apply lightmap
 			vec4 lmTex = texture(lightmap0, passLMcoord) * lmScales[0];
 			// OpenMerc: the other light styles only where the face has them (most faces: style 0 alone; uniform branch, no fetch)
-			if(lmScales[1] != vec4(0.0)) lmTex += texture(lightmap1, passLMcoord) * lmScales[1];
+			vec3 omBulb = vec3(0.0);
+			if(lmScales[1] != vec4(0.0))
+			{
+				vec4 omLm1 = texture(lightmap1, passLMcoord) * lmScales[1];
+				omBulb = omLm1.rgb;
+				lmTex += omLm1;
+			}
 			if(lmScales[2] != vec4(0.0)) lmTex += texture(lightmap2, passLMcoord) * lmScales[2];
 			if(lmScales[3] != vec4(0.0)) lmTex += texture(lightmap3, passLMcoord) * lmScales[3];
 			vec3 omLm0 = lmTex.rgb; // the lightmap before the shadows of moving casters (their common floor)
 			omCsmApply(lmTex.rgb, passWorldCoord, passNormal); // GFX-modern: sun shadows of moving casters (gl3_csm.c)
 			omLsApply(lmTex.rgb, omLm0, passWorldCoord, passNormal); // GFX-modern: lamp shadows of moving casters (gl3_lshadow.c)
+			omDynLamps(lmTex.rgb, passWorldCoord, passNormal, omBulb, lmScales[0].r); // r_om_dynlamps: bulbs, this frame
 			lmTex.rgb += omLightningLight(passWorldCoord, passNormal); // GFX-modern r_om_rain: lightning
 			if(omPdl.x < 0.5) // r_om_pdlight replaces the CPU dlight layer (it stays black then)
 				lmTex.rgb += texture(omDynLight, passLMcoord).rgb; // OpenMerc (I4c): not multiplied by gl_modulate
@@ -1356,6 +1851,8 @@ static const char* fragmentSrc3DlmNoColor = MULTILINE_STRING(
 			// and the lamp glints (gl3_post.c)
 			float omWetK = 0.0;
 			vec4 omMat = (omTranslucent == 0) ? omMaterial(passWorldCoord, passNormal, omWetK) : vec4(0.0);
+			float omDr, omFade;
+			vec3 omN = omMicroSurface(texel.rgb, omMat, omWetK, omDr, omFade);
 			// GFX-modern r_om_capsule: the soft contact shadows of the models in the baked (ambient) light
 			if(omCapN > 0)
 				lmTex.rgb *= omCapsuleAO(passWorldCoord, passNormal);
@@ -1364,24 +1861,25 @@ static const char* fragmentSrc3DlmNoColor = MULTILINE_STRING(
 			if(omDlx.x > 0.5 && omMat.x > 0.001)
 			{
 				float omLvl = (omDlx.z > 0.5 && normalize(passNormal).z > 0.5) ? 0.4 : 1.0;
-				omDxS = omDeluxeSpec(lmTex.rgb, passNormal, passLMcoord, omMat.x, omMat.y / omMat.x) * (omDlx.y * omLvl);
+				omDxS = omDeluxeSpec(lmTex.rgb, omN, passLMcoord, omMat.x, omMat.y / omMat.x) * (omDlx.y * omLvl);
 			}
+			omDxS += lmTex.rgb * omBevelFill;
 			// GFX-modern r_om_dlight_model 1: the dynamic lights in linear light, their highlight by the material
 			vec3 omDlS = vec3(0.0);
 			if(OM_DLNEW != 0 && passLightFlags != 0u)
 			{
-				float omRf = (omMat.x > 0.001) ? omMat.y / omMat.x : 0.7;
-				lmTex.rgb += omDlightsNew(passLightFlags, clamp(omRf, 0.22, 1.0), 0.04 + 0.4 * omMat.x, omDlS) * overbrightbits;
+				float omRf = (omMat.x > 0.001) ? omMat.y / omMat.x : 0.7 + omDr;
+				lmTex.rgb += omDlightsNew(passLightFlags, omN, clamp(omRf, 0.22, 1.0), 0.04 + 0.4 * omMat.x, omDlS) * overbrightbits;
 			}
 			lmTex.rgb += omBeamLight(passWorldCoord, passNormal) * overbrightbits;
 			outColor = lmTex*texel;
 			outColor.rgb += omDlS + omDxS;
 			if(omDlx.y < -1.5) // r_om_deluxe -2: the baked highlight alone (x 10, material or not)
-				outColor.rgb = omDeluxeSpec(lmTex.rgb, passNormal, passLMcoord, max(omMat.x, 0.1), (omMat.x > 0.001) ? omMat.y / omMat.x : 0.3) * 10.0;
+				outColor.rgb = omDeluxeSpec(lmTex.rgb, omN, passLMcoord, max(omMat.x, 0.1), (omMat.x > 0.001) ? omMat.y / omMat.x : 0.3) * 10.0;
 			else if(omDlx.y < 0.0) // r_om_deluxe -1: the light directions (grey 0.5 = none)
 				outColor.rgb = texture(omDeluxe, passLMcoord).rgb;
 			if(OM_DLNEW != 0 && omPdl.z < 0.0) // r_om_dlight_spec -1: the normal (rgb) where a dlight is flagged
-				outColor.rgb = (passLightFlags != 0u) ? normalize(passNormal) * 0.5 + 0.5 : vec3(0.0);
+				outColor.rgb = (passLightFlags != 0u) ? normalize(omN) * 0.5 + 0.5 : vec3(0.0);
 			float omFogK = 1.0;
 			// OpenMerc (I4c): gl_fogmode 1, linear fog of the face's fog region (SPEC-410)
 			if(omFogParams.z != 0.0)
@@ -1420,7 +1918,7 @@ static const char* fragmentSrc3DlmNoColor = MULTILINE_STRING(
 			// OpenMerc: the detail pass's 2 x dst x src (FX blend 5) on the finished colour; the emissive output
 			// keeps its value as under the pass (its neutral 0.5)
 			if(omDetailP.x != 0.0)
-				outColor.rgb *= 2.0 * texture(omDetail, passTexCoord * omDetailP.xy + omDetailP.zw).rgb;
+				outColor.rgb *= mix(2.0 * texture(omDetail, omDetailUV * omDetailP.xy + omDetailP.zw).rgb, vec3(1.0), 0.42 * omFade);
 		}
 );
 
@@ -1445,6 +1943,7 @@ static const char* fragmentSrc3Dsky = MULTILINE_STRING(
 
 		uniform sampler2D tex;
 		uniform vec4 omSkyTint; // OpenMerc GFX-modern r_om_rain: overcast sky, lightning flash (gl3_post.c)
+		uniform float omBloodNight;
 		uniform float omSkyScale; // OpenMerc GFX-modern: the sky's brightness (pics/sky/<name>.txt "scale", gl3_warp.c)
 		uniform vec3 omSkyFill; // with omSkyScale -1: the colour of the fog the holes of the map are filled with
 		// OpenMerc GFX-modern r_om_skyflow: a layer of cloud masses drifting with a wind over the painted sky - value-noise
@@ -1517,6 +2016,14 @@ static const char* fragmentSrc3Dsky = MULTILINE_STRING(
 			// texel.rgb *= intensity; // TODO: really no intensity for sky?
 			vec3 omTint = (omSkyTint.r + omSkyTint.g + omSkyTint.b > 0.0) ? omSkyTint.rgb : vec3(1.0);
 			outColor.rgb = pow(texel.rgb * omTint * (omSkyScale > 0.0 ? omSkyScale : 1.0), vec3(gamma));
+			if (omBloodNight > 0.0)
+			{
+				// Confine the glow to the low cloud bank; keep painted windows bright.
+				float band = (1.0 - smoothstep(0.08, 0.52, abs(D.z - 0.15))) * smoothstep(-0.07, 0.10, D.z);
+				float luma = dot(outColor.rgb, vec3(0.3, 0.6, 0.1));
+				vec3 red = outColor.rgb * vec3(0.96, 0.34, 0.39) + vec3(0.18, 0.008, 0.002);
+				outColor.rgb = mix(outColor.rgb, red, omBloodNight * band * (1.0 - smoothstep(0.51, 0.82, luma)));
+			}
 			if (omSkyScale < -0.5) outColor.rgb = omSkyFill; // -1: the holes of the map inside an opaque fog (gl3_warp.c)
 			outColor.a = texel.a*alpha; // I think alpha shouldn't be modified by gamma and intensity
 		}
@@ -1829,6 +2336,7 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 		uniform vec4 omSoftP;  // projection C, D; depth range min, max
 		uniform vec4 omSoftV;  // 1 / framebuffer size, fade distance, mode (0 off, 1 alpha, 2 colour)
 		uniform vec4 omFxHeat; // B3 r_om_fxheat: x mode (0 off, 1 boil, 2 hot sprite shaded per pixel, 3 haze), zw 1/framebuffer size
+		uniform vec3 omFxEye; // E2 view jet: ray origin
 		uniform sampler2D omDepth;
 
 		// r_om_ppfog: the SoF fog region overlay alpha per fragment (gl3_fog.c OverlayAlpha)
@@ -2096,6 +2604,109 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 			return vec4(rgb, base.a);
 		}
 
+		// E1: a folded tongue, bounded by the card, with a soft cool tip.
+		// Two noise octaves and no texture asset, including on GLES.
+		vec2 omFxTongue(vec2 uv, float seed)
+		{
+			float h = uv.y, x = uv.x * 2.0 - 1.0;
+			float roll = omLiqNoise(vec2(x * 1.7 + seed, h * 3.2 - time * 2.4));
+			float fine = omLiqNoise(vec2(x * 4.3 - seed, h * 6.8 - time * 3.6));
+			float sway = h * (0.18 * sin(seed + h * 6.0 - time * 3.0) + 0.22 * (roll - 0.5));
+			float width = 0.38 + 0.20 * sin(h * 4.0) - 0.30 * h * h;
+			float r = abs(x - sway) / max(width, 0.10);
+			float edge = r + h * (0.65 * (0.5 - roll) + 0.28 * (0.5 - fine));
+			float mask = (1.0 - smoothstep(0.28, 1.15, edge)) * smoothstep(0.0, 0.12, h);
+			mask *= 1.0 - smoothstep(0.62 + 0.20 * roll, 0.98, h);
+			float hot = (1.0 - smoothstep(0.10, 0.82, r)) * (1.0 - smoothstep(0.30, 0.88, h));
+			return vec2(mask, hot * (0.80 + 0.20 * fine));
+		}
+
+        // Optional standing-fire detail. A world-space field shared by the
+        // overlapping cards leaves coherent gaps instead of filling each
+        // other's cuts. Long upward-moving cells, no new sprite or geometry.
+		float omFxLevelDensity(vec3 p)
+		{
+			float broad = omLiqNoise(vec2(p.x * 0.20 + p.y * 0.18, p.z * 0.065 - time * 0.85));
+			float fine = omLiqNoise(vec2(p.x * -0.31 + p.y * 0.37, p.z * 0.11 - time * 1.20));
+			return smoothstep(0.30, 0.61, broad * 0.65 + fine * 0.35);
+		}
+
+		// E2: intersect the eye ray with a finite cylinder about the jet axis,
+		// then integrate the narrower hot centre and a cooler, translucent shell.
+		vec4 omFxJetVolume()
+		{
+			vec3 a = passColor.xyz;
+			vec3 ab = vec3(passTexCoord, passHeatFlow.x) - a;
+			float span = length(ab), radius = passHeatFlow.y;
+			vec3 axis = ab / max(span, 0.001);
+			vec3 eyeToQuad = passFxWorld - omFxEye;
+			vec3 ray = normalize(eyeToQuad);
+			vec3 ro = omFxEye - a;
+			float z0 = dot(ro, axis), dz = dot(ray, axis);
+			vec3 p = ro - z0 * axis, d = ray - dz * axis;
+			float aa = dot(d, d), bb = dot(p, d), cc = dot(p, p) - radius * radius;
+			vec2 range = vec2(0.0, 2048.0);
+			if(aa > 0.00001)
+			{
+				float disc = bb * bb - aa * cc;
+				if(disc <= 0.0) return vec4(0.0);
+				float root = sqrt(disc);
+				range = vec2(max(0.0, (-bb - root) / aa), (-bb + root) / aa);
+			}
+			else if(cc >= 0.0) return vec4(0.0);
+
+			if(abs(dz) > 0.0001)
+			{
+				vec2 ends = (vec2(0.0, span) - z0) / dz;
+				range = vec2(max(range.x, min(ends.x, ends.y)), min(range.y, max(ends.x, ends.y)));
+			}
+			else if(z0 < 0.0 || z0 > span) return vec4(0.0);
+
+			if(omSoftV.w > 0.5)
+			{
+				float scene = omEyeDist(texture(omDepth, gl_FragCoord.xy * omSoftV.xy).r);
+				range.y = min(range.y, scene * length(eyeToQuad) / max(omEyeDist(gl_FragCoord.z), 0.001));
+			}
+			if(range.y <= range.x) return vec4(0.0);
+
+			float slice = (range.y - range.x) / 8.0;
+			float clock = time;
+			vec3 buoy = vec3(0.0, 0.0, 1.0) - axis * axis.z;
+			if(dot(buoy, buoy) < 0.001) buoy = vec3(1.0, 0.0, 0.0) - axis * axis.x;
+			buoy = normalize(buoy);
+			vec3 side = cross(axis, buoy);
+			vec4 sum = vec4(0.0);
+			for(int i = 0; i < 8; ++i)
+			{
+				float at = range.x + (float(i) + 0.5) * slice;
+				float u = clamp((z0 + at * dz) / span, 0.0, 1.0);
+				vec3 radial = (p + at * d) / radius;
+				vec2 crossflow = vec2(dot(radial, side), dot(radial, buoy));
+				float wave = sin(18.0 * u - 9.0 * clock);
+				float curl = sin(29.0 * u - 13.0 * clock + wave);
+				// Advect unequal folds through the volume, not concentric rings on a tube.
+				float roll = omLiqNoise(vec2(u * 6.0 - clock * 2.0, crossflow.x * 1.9 + crossflow.y * 1.4 + 3.1));
+				float fine = omLiqNoise(vec2(u * 14.0 - clock * 3.8, crossflow.x * 4.8 - crossflow.y * 2.8 + 9.7));
+				crossflow -= u * vec2(0.25 * curl, 0.16 + 0.18 * wave);
+				crossflow.x += 0.12 * u * sin(9.0 * u - 5.0 * clock + crossflow.y * 4.0);
+				float width = (0.32 + 0.20 * sin(3.14159 * u) + 0.24 * (roll - 0.5)) * (1.0 - 0.45 * u * u);
+				float r = length(crossflow * vec2(1.0, 1.16)) / width + 0.20 * (fine - 0.5);
+				float fade = smoothstep(0.0, 0.06, u) * (1.0 - smoothstep(0.70, 1.0, u));
+				float core = 1.0 - smoothstep(0.22, 1.0, r);
+				// A cooler fold peels upward from the core, then merges back. Max, not
+				// additive density, keeps its brightness and the original cylinder bound.
+				vec2 fold = crossflow - vec2(0.18 * wave, 0.32 * sin(3.14159 * u));
+				float tongue = 1.0 - smoothstep(0.06, 0.27, length(fold));
+				float density = fade * max(core * (0.56 + 0.60 * roll), tongue * 0.65);
+				float hot = (1.0 - smoothstep(0.12, 0.81, r)) * (0.85 + 0.15 * fine);
+				hot *= 1.0 - 0.40 * smoothstep(0.45, 0.96, u);
+				vec3 rgb = mix(vec3(0.45, 0.060, 0.009), vec3(1.0, 0.76, 0.26), hot);
+				float w = (1.0 - sum.a) * (1.0 - exp2(-2.2 * density * min(slice / radius, 1.0)));
+				sum += vec4(rgb, 1.0) * w;
+			}
+			return vec4(sum.rgb / max(sum.a, 0.001), sum.a * passColor.a);
+		}
+
 		void main()
 		{
 			vec4 c;
@@ -2118,13 +2729,81 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 				if(liqV.z < 0.0) liqN.z = -liqN.z; // seen from below (under water): the side toward the eye
 			}
 
-			if(omPF0.w > 1.5)
+			if(omFxHeat.x > 15.5 && omFxHeat.x < 16.5)
+			{
+				c = omFxJetVolume();
+			}
+			else if(omFxHeat.x > 16.5 && omFxHeat.x < 17.5)
+			{
+				vec2 q = passTexCoord * 2.0 - 1.0;
+				float r = length(q) + 0.10 * sin(q.x * 8.0 - time * 3.0) * sin(q.y * 7.0 + time * 2.0);
+				float density = 1.0 - smoothstep(0.12, 0.91, r);
+				c = vec4(vec3(0.31 + 0.10 * density), density * passColor.a * 0.55);
+			}
+			else if(omFxHeat.x > 17.5 && omFxHeat.x < 18.5)
+			{
+				vec2 tongue = omFxTongue(passTexCoord, passHeatFlow.x);
+				vec3 rgb = mix(vec3(0.70, 0.10, 0.008), vec3(1.0, 0.74, 0.18), tongue.y);
+				if(passHeatFlow.y > 1.5)
+				{
+					tongue.x *= omFxLevelDensity(passFxWorld);
+					rgb = mix(vec3(0.90, 0.29, 0.035), vec3(1.0, 0.68, 0.19), tongue.y);
+				}
+				c = vec4(rgb, tongue.x * min(passColor.a * 1.65, 1.0));
+			}
+			else if(omFxHeat.x > 18.5 && omFxHeat.x < 19.5)
+			{
+				// Only authored sparkpart from firesmall/firelarge with firevol1.
+				// Preserve ember footprints as cards shrink; a large hot card is
+				// folded gas, not a luminous disk summed to white by its neighbours.
+				vec4 spark = texture(tex, passTexCoord);
+				float ember = max(spark.r, max(spark.g, spark.b)) * spark.a;
+				vec2 tongue = omFxTongue(passTexCoord, passHeatFlow.x);
+				bool detail = passHeatFlow.y > 1.5;
+				float body = detail ? passHeatFlow.y - 2.0 : passHeatFlow.y;
+				if(detail)
+					tongue.x *= omFxLevelDensity(passFxWorld);
+				float mask = mix(ember, tongue.x, body);
+				float hot = mix(ember * 0.85, tongue.y, body);
+				vec3 rgb = mix(vec3(0.78, 0.12, 0.008), vec3(1.0, 0.76, 0.16), hot);
+				if(detail)
+				{
+					// Cut the dominant authored sprite too, not only its small gas
+					// contribution. Shared world-space cuts survive card overlap.
+					float density = omFxLevelDensity(passFxWorld);
+					mask = mix(ember, tongue.x, 0.35) * (0.25 + 0.75 * density);
+					mask *= 0.86 + 0.08 * sin(time * 7.0) + 0.06 * sin(time * 11.0);
+					// Thicken the existing body, retaining transparent gaps and soft edges.
+					mask += 0.45 * mask * (1.0 - mask) * smoothstep(0.10, 0.55, mask);
+					hot = clamp(tongue.y * 0.30 + density * 0.70, 0.0, 1.0);
+					rgb = mix(vec3(0.92, 0.20, 0.015), vec3(1.0, 0.80, 0.22), hot);
+				}
+				c = vec4(rgb, mask * passColor.a * mix(0.80, 0.58, body));
+			}
+			else if(omPF0.w > 1.5)
 			{
 				c = vec4(passColor.rgb, omPPFogTab(passFxWorld, passTexCoord.y, int(passTexCoord.x + 0.5)));
 			}
 			else if(omPF0.w > 0.5)
 			{
 				c = vec4(passColor.rgb, omPPFog(passFxWorld, passColor.a));
+			}
+			else if(texmode == 3)
+			{
+				// Patrol sentry: world normal in the unused flow / opacity slots.
+				// Neutral exposed steel has a tighter lobe than the olive enamel.
+				vec3 n = normalize(vec3(passHeatFlow, passColor.a));
+				vec3 v = normalize(omFxEye - passFxWorld);
+				vec3 l = normalize(vec3(0.48, -0.36, 0.8));
+				vec3 albedo = texture(tex, passTexCoord, -0.45).rgb;
+				float steel = 1.0 - smoothstep(0.025, 0.12, abs(albedo.g - albedo.b));
+				float key = max(0.0, dot(n, l));
+				float rim = pow(1.0 - clamp(dot(n,v), 0.0, 1.0), 3.0);
+				float shine = pow(max(0.0,dot(n,normalize(v+l))), mix(18.0, 58.0, steel));
+				vec3 sky = vec3(0.65,0.81,1.0) * smoothstep(-0.2,0.7,reflect(-v,n).z);
+				vec3 diffuse = albedo * (0.52 + 0.23*n.z + 0.91*key);
+				vec3 gloss = sky * (0.04 + 0.12*steel + 0.34*rim) + vec3(1.0,0.92,0.78)*shine*(0.26+0.54*steel);
+				c = vec4(passColor.rgb * (diffuse + gloss), 1.0);
 			}
 			else if(texmode == 2)
 			{
@@ -2144,6 +2823,119 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 				c = (texmode == 1) ? t : t * passColor;
 				if(omFxHeat.x > 1.5 && omFxHeat.x < 2.5)
 					c = omFxFirePx(c, t, passTexCoord, passHeatFlow, passFxWorld, mod(time, 48.0));
+				else if(omFxHeat.x > 3.5 && omFxHeat.x < 4.5)
+				{
+					float lum = max(t.r, max(t.g, t.b));
+					float shape = smoothstep(0.04, 0.30, lum);
+					vec3 rgb = mix(vec3(0.35, 0.03, 0.0), vec3(0.72, 0.16, 0.0), smoothstep(0.22, 0.80, lum));
+					c = vec4(rgb * shape, shape * 0.85);
+				}
+				else if(omFxHeat.x > 4.5 && omFxHeat.x < 5.5)
+				{
+					vec2 q = passTexCoord - vec2(0.5);
+					float r = clamp(length(q) * 2.0, 0.0, 1.0);
+					float edge = 1.0 - smoothstep(0.15, 0.85, r);
+					float lum = max(t.r, max(t.g, t.b));
+					float shape = smoothstep(0.20, 0.55, lum) * edge;
+					vec3 rgb = mix(vec3(0.12, 0.02, 0.0), vec3(1.0, 0.50, 0.04), smoothstep(0.40, 0.80, lum));
+					c = vec4(rgb * shape * passColor.a, shape * passColor.a);
+				}
+				else if(omFxHeat.x > 5.5 && omFxHeat.x < 6.5)
+				{
+					float lum = max(t.r, max(t.g, t.b));
+					vec2 q = passTexCoord - vec2(0.5);
+					float rad = clamp(length(q) * 2.0, 0.0, 1.0);
+					float wobble = 0.10 * sin(q.x * 14.0) * sin(q.y * 11.0);
+					float disk = 1.0 - smoothstep(0.02, 0.62, rad + wobble);
+					float shape = disk;
+					c = vec4(vec3(0.22), shape * 0.55);
+				}
+				else if(omFxHeat.x > 8.5 && omFxHeat.x < 9.5)
+				{
+					vec2 q = passTexCoord - vec2(0.5);
+					float r = length(q) * 2.0;
+					float tip = clamp(q.y * 1.6 + 0.35, 0.0, 1.0);
+					float flick = sin(q.x * 17.0) * sin(q.y * 13.0);
+					float edge = (0.55 + tip * 0.50 + flick * 0.07) - r;
+					float mask = smoothstep(0.0, 0.20, edge);
+					float hot = smoothstep(0.50, 0.02, r) * mask;
+					vec3 rgb = mix(vec3(0.16, 0.02, 0.0), vec3(1.0, 0.90, 0.30), hot);
+					float shade = mix(1.0, clamp(0.28 + q.x * 1.7, 0.15, 1.0), clamp(r, 0.0, 1.0));
+					c = vec4(rgb * shade * mask, mask);
+				}
+				else if(omFxHeat.x > 10.5 && omFxHeat.x < 11.5)
+				{
+					vec2 q = passTexCoord - vec2(0.5);
+					float r = length(q) * 2.0;
+					float tip = clamp(q.y * 1.6 + 0.35, 0.0, 1.0);
+					float flick = sin(q.x * 17.0) * sin(q.y * 13.0);
+					float edge = (0.55 + tip * 0.50 + flick * 0.07) - r;
+					float mask = smoothstep(0.0, 0.20, edge);
+					float a = mask * passColor.a;
+					c = vec4(vec3(0.55, 0.08, 0.0) * a, a);
+				}
+				else if(omFxHeat.x > 11.5 && omFxHeat.x < 12.5)
+				{
+					vec2 q = passTexCoord - vec2(0.5);
+					float along = clamp(passTexCoord.y, 0.0, 1.0);
+					float rad = abs(q.x + 0.05 * sin(omFxHeat.y * 6.0 + along * 8.0)) * 2.0;
+					float tip = smoothstep(0.0, 0.18, along) * smoothstep(1.0, 0.62, along);
+					float flick = 0.12 * sin(along * 18.0 + omFxHeat.y * 8.0);
+					float mask = tip * smoothstep(1.45, 0.20, rad + flick);
+					float hot = smoothstep(0.95, 0.0, rad) * (0.78 + 0.22 * sin(omFxHeat.y * 7.0));
+					vec3 rgb = mix(vec3(0.42, 0.06, 0.0), vec3(1.0, 0.62, 0.10), hot);
+					c = vec4(rgb * mask, mask * passColor.a);
+				}
+				else if(omFxHeat.x > 13.5 && omFxHeat.x < 14.5)
+				{
+					vec2 q = passTexCoord - vec2(0.5);
+					float t = omFxHeat.y;
+					float rad = length(q) * 2.0;
+					float wob = 0.06 * sin(t * 8.0 + q.y * 12.0);
+					float disk = 1.0 - smoothstep(0.05, 0.95, rad + wob);
+					float core = length(q - vec2(0.10 * sin(t * 4.0), 0.0)) * 2.0;
+					float hot = 1.0 - smoothstep(0.0, 0.50, core);
+					vec3 rgb = mix(vec3(0.55, 0.08, 0.0), vec3(1.0, 0.78, 0.20), hot);
+					c = vec4(rgb * disk, disk * passColor.a);
+				}
+				else if(omFxHeat.x > 14.5 && omFxHeat.x < 15.5)
+				{
+					vec2 q = passTexCoord - vec2(0.5);
+					float t = omFxHeat.y;
+					float rad = length(q) * 2.0;
+					float flick = 0.05 * sin(t * 11.0);
+					float disk = 1.0 - smoothstep(0.06, 0.68 + flick, rad);
+					float core = length(q - vec2(0.0, 0.08 * sin(t * 5.0))) * 2.0;
+					float hot = 1.0 - smoothstep(0.0, 0.34, core);
+					vec3 rgb = mix(vec3(0.55, 0.08, 0.0), vec3(1.0, 0.75, 0.16), hot);
+					c = vec4(rgb * disk, disk * passColor.a);
+				}
+				else if(omFxHeat.x > 12.5 && omFxHeat.x < 13.5)
+				{
+					float lum = max(t.r, max(t.g, t.b));
+					vec2 q = passTexCoord - vec2(0.5);
+					float rad = clamp(length(q) * 2.0, 0.0, 1.0);
+					float wobble = 0.16 * sin(q.x * 14.0 + omFxHeat.y * 4.0) * sin(q.y * 11.0 + omFxHeat.y * 3.0);
+					float disk = 1.0 - smoothstep(0.02, 0.62, rad + wobble);
+					float shape = disk;
+					c = vec4(vec3(0.28), shape * 0.72);
+				}
+				else if(omFxHeat.x > 9.5 && omFxHeat.x < 10.5)
+				{
+					vec2 q = passTexCoord - vec2(0.5);
+					float r = length(q) * 2.0;
+					float tip = clamp(q.y * 1.6 + 0.35, 0.0, 1.0);
+					float flick = sin(q.x * 17.0) * sin(q.y * 13.0);
+					float edge = (0.55 + tip * 0.50 + flick * 0.07) - r;
+					float mask = smoothstep(0.0, 0.25, edge);
+					c = vec4(0.10, 0.015, 0.0, mask * 0.9);
+				}
+				else if(omFxHeat.x > 7.5 && omFxHeat.x < 8.5)
+				{
+					float lum = max(t.r, max(t.g, t.b));
+					float shape = smoothstep(0.06, 0.28, lum);
+					c = vec4(vec3(0.20, 0.03, 0.0) * shape, shape * 0.72);
+				}
 				// A round spark still changes inside the card: the sample wobbles in brightness
 				// along the same flow, so two nearby times are not a uniform fade.
 				else if(omFxHeat.x > 0.5 && omFxHeat.x < 1.5)
@@ -2299,7 +3091,7 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 				c.rgb = (fogmode == 3) ? c.rgb * (1.0 - F.a) : c.rgb * (1.0 - F.a) + F.rgb;
 			}
 
-			if(omSoftV.w > 0.5 && omSoftV.w < 2.5)
+			if(omSoftV.w > 0.5 && omSoftV.w < 2.5 && (omFxHeat.x < 15.5 || omFxHeat.x > 16.5))
 			{
 				float scene = omEyeDist(texture(omDepth, gl_FragCoord.xy * omSoftV.xy).r);
 				float fade = clamp((scene - omEyeDist(gl_FragCoord.z)) / omSoftV.z, 0.0, 1.0);
@@ -2310,7 +3102,7 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 			// B3: the air above a hot card refracts the colour already drawn. The column fades at its
 			// sides and at its top, and the offset is dropped where it would sample geometry nearer
 			// than this fragment, so the haze does not smear through a wall or sit as a hard card.
-			if(omFxHeat.x > 2.5 && omFxHeat.z > 0.0)
+			if(omFxHeat.x > 2.5 && omFxHeat.x < 3.5 && omFxHeat.z > 0.0)
 			{
 				vec2 inv = omFxHeat.zw;
 				vec2 suv = gl_FragCoord.xy * inv;
@@ -2640,9 +3432,13 @@ initShader3D(gl3ShaderInfo_t* shaderInfo, const char* vertSrc, const char* fragS
 	{
 		glUniform1i(dtLoc, 6);
 	}
+	GLint microLoc = glGetUniformLocation(prog, "omMicroMap");
+	if(microLoc != -1)
+		glUniform1i(microLoc, OM_MICRO_UNIT);
 
 	/* GFX-modern: sun shadow maps (uniform block uniOMcsm, GL_TEXTURE8) */
 	GL3_CSM_BindProgram(prog);
+	GL3_DynLamps_BindProgram(prog); /* r_om_dynlamps */
 
 	GLint lmScalesLoc = glGetUniformLocation(prog, "lmScales");
 	shaderInfo->uniLmScalesOrTime = lmScalesLoc;
@@ -2732,6 +3528,7 @@ int gl3_shader_mono = -1;
 /* the dynamic light path folded into the world programs: 1 per pixel (r_om_pdlight on a SoF world), 0 the CPU
    sample layer and the Quake II per-pixel loop; GL3_DynLight_ShaderWants tells which one the next views use */
 int gl3_shader_pdl = -1;
+qboolean gl3_micro_supported;
 
 static void
 FoldAll(char *out, const char *from, const char *to)
@@ -2798,6 +3595,8 @@ LmVariant(const char *src, int translucent)
 	{
 		FoldAll(out, "#define OM_DLNEW 0", "#define OM_DLNEW 1");
 	}
+	if (gl3_micro_supported && !translucent)
+		FoldAll(out, "#define OM_MICRO 0", "#define OM_MICRO 1");
 
 	return out;
 }
@@ -2904,6 +3703,14 @@ static qboolean createShaders(void)
 		gl3_shader_mono = (gl3_monolightmap_mode == 0) ? 0 : -1;
 		gl3_shader_pdl = GL3_DynLight_ShaderWants();
 	}
+	gl3_micro_supported = false;
+#ifndef YQ2_GL3_GLES3
+	{
+		GLint units;
+		glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
+		gl3_micro_supported = units > OM_MICRO_UNIT && !gl3_world_lite && gl3_shader_pdl == 2;
+	}
+#endif
 	lmMain = LmVariant(lmFragCsm, 0);
 	lmTrans = LmVariant(lmFragCsm, 1);
 	if(!lmMain || !lmTrans)
@@ -3402,7 +4209,7 @@ void GL3_SoF_MirrorUniforms(const float *on, const float *plane, const float *pl
 }
 
 /* GFX-modern r_om_ssr: the parameters of the material classes (gl3_material.c) */
-void GL3_SoF_MaterialUniforms(const float *a, const float *b, int n)
+void GL3_SoF_MaterialUniforms(const float *a, const float *b, int n, int bevel)
 {
 	gl3ShaderInfo_t *si[5] = {&gl3state.si3Dlm, &gl3state.si3DlmFlow, &gl3state.si3DlmTrans, &gl3state.si3DlmOpaque, &gl3state.si3DlmNoDl};
 	int i;
@@ -3419,6 +4226,7 @@ void GL3_SoF_MaterialUniforms(const float *a, const float *b, int n)
 		GL3_UseProgram(si[i]->shaderProgram);
 		glUniform4fv(loc, n, a);
 		glUniform4fv(GL3_UniformLoc(si[i]->shaderProgram, "omMatB[0]"), n, b);
+		glUniform1f(GL3_UniformLoc(si[i]->shaderProgram, "omBevel"), (float)bevel);
 	}
 }
 

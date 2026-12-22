@@ -340,6 +340,7 @@ typedef struct
 
 void FX_ClearDebris(void);
 void FX_PreloadDebris(void);
+void FX_SentryBrass(const entity_state_t *s);
 fx_debris_t *FX_AddDebris(int model, const vec3_t org, const vec3_t angles, const vec3_t vel,
 		const vec3_t avel, float gravity, int cclass);
 void FX_RunDebris(float dt);
@@ -425,6 +426,7 @@ qboolean FX_SceneAddQuad(sof_alphaquad_t *q);
 qboolean FX_SceneAddChain(sof_quadchain_t *c);
 void FX_SubmitParticles(void);
 void FX_SubmitChains(void);
+qboolean FX_ViewJetReplaces(const fx_run_t *r);
 
 /* ---- camera shake --------------------------------------------------------- */
 

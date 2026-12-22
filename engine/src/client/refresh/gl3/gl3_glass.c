@@ -273,7 +273,15 @@ const char *gl3_glass_fs =
 	"	float cover = clamp((t.a - gPane.w - 0.04) / max(1.0 - gPane.w - 0.04, 0.05), 0.0, 1.0);\n"
 	"	vec3 lw = vec3(0.299, 0.587, 0.114);\n"
 	/* smudges and streaks: lighter than the pane */
-	"	float smudge = clamp((dot(t.rgb, lw) - dot(gPane.rgb, lw)) * 4.0 - 0.1, 0.0, 1.0) * (1.0 - cover);\n"
+	"	float hot = clamp((dot(t.rgb, lw) - dot(gPane.rgb, lw)) * 4.0 - 0.1, 0.0, 1.0);\n"
+	"	float side = max(dot(texture(tex, passTexCoord + vec2(gTexel.x * 3.0, 0.0)).rgb, lw),\n"
+	"		dot(texture(tex, passTexCoord - vec2(gTexel.x * 3.0, 0.0)).rgb, lw));\n"
+	"	float ends = max(dot(texture(tex, passTexCoord + vec2(0.0, gTexel.y * 3.0)).rgb, lw),\n"
+	"		dot(texture(tex, passTexCoord - vec2(0.0, gTexel.y * 3.0)).rgb, lw));\n"
+	"	float wide = clamp((min(side, ends) - dot(gPane.rgb, lw)) * 4.0, 0.0, 1.0);\n"
+	/* a one-texel scratch is bright along one axis only; treating it as a smear
+	   blew it into a white column (jpn2 interior window) */
+	"	float smudge = hot * mix(0.05, 1.0, wide) * (1.0 - cover);\n"
 	"	vec3 V = normalize(gEye.xyz - passWorld);\n"
 	/* the pane's normal toward the eye, whatever side of the face is drawn: with it turned away, the lamps behind
 	   the pane passed as lamps in front and every one got a large halo on the glass, at the place it is seen

@@ -96,6 +96,18 @@ int Inst::SaveState(void *buffer, int capacity, IGhoulCallback **table, int coun
 		b.Write(0, 16);
 		b.Write((uint32_t)m.mode, 32);
 	}
+	// Optional tail of the variable-length instance chunk. Ordinary instances
+	// and the fixed-size AI action records keep their existing layout.
+	if (rag && rag->campaign) {
+		b.Write(0x52444731,32);
+		b.Write(rag->frame,32);
+		b.Write(rag->ticks,32);
+		b.Write(rag->still,8);
+		WriteMatrixRaw(b,rag->world);
+		for (auto points : {&rag->p,&rag->old})
+			for (const auto &v : *points) for (int k=0;k<3;k++) b.WriteFloat(v[k]);
+		if (rag->arms) b.Write(1,8);
+	}
 	int bytes = (raw.bit + 7) / 8;
 	if (bytes > capacity || raw.overflowed)
 		Fatal("GhoulInst savegame packet overflow");
@@ -181,6 +193,30 @@ GhoulID Inst::LoadState(const void *buffer, int length, IGhoulCallback **table, 
 	}
 	rc.Reset();
 	RecomputeTiming();
+	rag.reset();
+	if (!raw.overflowed && length*8-raw.bit>=32 && b.Read(32)==0x52444731) {
+		auto r=std::make_unique<RagSim>();
+		uint32_t frame=b.Read(32);
+		r->ticks=b.Read(32);
+		r->still=b.Read(8);
+		ReadMatrixRaw(b,r->world);
+		for (auto points : {&r->p,&r->old})
+			for (auto &v : *points) for (int k=0;k<3;k++) v[k]=b.ReadFloat();
+		r->arms=!raw.overflowed && length*8-raw.bit>=8 && b.Read(8)==1;
+		Pose pose;
+		if (!raw.overflowed && EvalPose(A,pose) && r->Bind(*pose.file,frame)) {
+			r->inverse=MatInverse(r->world);
+			for (int j=0;j<r->count;j++) {
+				r->rest[j]=XformPoint(r->bind[j],r->world);
+				r->current[j]=XformPoint(r->p[j],r->inverse);
+			}
+			r->previous=r->current;
+			r->campaign=r->hybrid=r->collide=true;
+			r->asleep=r->still>=20;
+			r->sample=1;
+			rag=std::move(r);
+		}
+	}
 	return (GhoulID)savedId;
 }
 

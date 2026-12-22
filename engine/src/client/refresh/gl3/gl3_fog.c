@@ -70,7 +70,10 @@ static fogregion_t regions[MAX_FOG_REGIONS];
 static int numregions;
 
 /* E19 r_om_fogpix: one per-pixel fog for everything (the region table, GL3_Fog_PixFrame) */
-static cvar_t *r_om_fogpix;
+static cvar_t *r_om_fogpix, *r_om_radialfog, *r_om_radialsky;
+static cvar_t *r_om_fogshelter, *r_om_tunnelfog, *r_om_tunneltint;
+static int weatherregion, numshelters;
+static vec3_t sheltermins[FOG_BOXES], sheltermaxs[FOG_BOXES];
 static qboolean pixon;           /* this frame */
 static void PixFrame(void);
 static void PixFree(void);
@@ -491,6 +494,45 @@ ClusterRegion(int region)
 	free(cmx);
 }
 
+/* sib1 gives the garage, stairwell and yard the same weather. Portal areas
+   without sky faces separate the enclosed rooms from the snowy canyon. */
+static void
+FogShelters(void)
+{
+	vec3_t mins[MAX_MAP_AREAS], maxs[MAX_MAP_AREAS];
+	qboolean sky[MAX_MAP_AREAS] = {false}, outdoor = false;
+	int i, a;
+
+	for (a = 1; a < MAX_MAP_AREAS; a++) ClearBounds(mins[a], maxs[a]);
+	for (i = 0; i < numleafregions; i++)
+	{
+		const mleaf_t *leaf = fogworld->leafs + i;
+		unsigned int j;
+
+		a = leaf->area;
+		if (a <= 0 || a >= MAX_MAP_AREAS || sky[a]) continue;
+		for (j = 0; j < leaf->nummarksurfaces; j++)
+		{
+			if (leaf->firstmarksurface[j]->texinfo->flags & SURF_SKY)
+			{
+				sky[a] = outdoor = true;
+				break;
+			}
+		}
+		if (leafregion[i] != weatherregion) continue;
+		AddPointToBounds(leaf->minmaxs, mins[a], maxs[a]);
+		AddPointToBounds(leaf->minmaxs + 3, mins[a], maxs[a]);
+	}
+	if (!outdoor) return;
+	for (a = 1; a < MAX_MAP_AREAS && numshelters < FOG_BOXES; a++)
+	{
+		if (sky[a] || mins[a][0] > maxs[a][0]) continue;
+		VectorCopy(mins[a], sheltermins[numshelters]);
+		VectorCopy(maxs[a], sheltermaxs[numshelters]);
+		numshelters++;
+	}
+}
+
 /*
  * Called by the BSP loader for IBSP v46 worlds after faces, leafs, edges and
  * surfedges are loaded.
@@ -504,6 +546,7 @@ GL3_Fog_LoadRegions(gl3model_t *mod, const byte *mod_base, const lump_t *lfaces,
 	const byte *rec = mod_base + lregions->fileofs;
 	const dleaf46_t *leafs = (const dleaf46_t *)(mod_base + lleafs->fileofs);
 	int numpolys = lpolys->filelen / 8;
+	int air = 0, counts[MAX_FOG_REGIONS] = {0};
 	int i, j, k;
 
 	/* E19: the menu row exists once a map is loaded */
@@ -699,6 +742,24 @@ GL3_Fog_LoadRegions(gl3model_t *mod, const byte *mod_base, const lump_t *lfaces,
 		int v = LittleShort(leafs[i].volume);
 
 		leafregion[i] = ((v >= 0) && (v < numregions)) ? v : -1;
+		if (!(LittleLong(leafs[i].contents) & CONTENTS_SOLID))
+		{
+			air++;
+			if (leafregion[i] >= 0) counts[v]++;
+		}
+	}
+
+	/* Only map-wide weather (sib1), never a local fog pocket or height fog. */
+	weatherregion = -1;
+	numshelters = 0;
+	for (i = 0; i < numregions; i++)
+	{
+		if (regions[i].farwall && !(regions[i].flags & 2) && counts[i] * 10 > air * 9)
+		{
+			weatherregion = i;
+			FogShelters();
+			break;
+		}
 	}
 }
 
@@ -2221,6 +2282,13 @@ GL3_Fog_PixOn(void)
 	return pixon;
 }
 
+/* Only substitute the volume march if this view can use the shared region table. */
+qboolean
+GL3_Fog_Radial(void)
+{
+	return pixon && gl3post.volfog && r_om_radialfog->value > 0;
+}
+
 /* Set while the solid models are drawn ahead of the screen fog. Their shader must not fog them too:
    the pass that follows fogs the colour they wrote, shadows included. */
 static qboolean screencovers;
@@ -2241,6 +2309,7 @@ static void
 PixFrame(void)
 {
 	static int maxunits = -1;
+	static cvar_t *fogPreset;
 	int i, k, n = numregions, rows = numregions + 1, vis[RF_MAXVIS], nvis = 0, wall = -1;
 	float dvis[RF_MAXVIS], *h;
 	size_t size = (size_t)rows * RF_W * 4 * sizeof(float);
@@ -2249,6 +2318,16 @@ PixFrame(void)
 	if (!r_om_fogpix)
 	{
 		r_om_fogpix = ri.Cvar_Get("r_om_fogpix", "1", CVAR_ARCHIVE);
+	}
+
+	if (!r_om_radialfog)
+	{
+		r_om_radialfog = ri.Cvar_Get("r_om_radialfog", "1", CVAR_ARCHIVE);
+		r_om_radialsky = ri.Cvar_Get("r_om_radialsky", "1", CVAR_ARCHIVE);
+		r_om_fogshelter = ri.Cvar_Get("r_om_fogshelter", "1", CVAR_ARCHIVE);
+		fogPreset = ri.Cvar_Get("r_om_preset", "0", 0);
+		r_om_tunnelfog = ri.Cvar_Get("r_om_tunnelfog", "-1", CVAR_ARCHIVE);
+		r_om_tunneltint = ri.Cvar_Get("r_om_tunneltint", "-1", CVAR_ARCHIVE);
 	}
 
 	pixon = false;
@@ -2384,14 +2463,28 @@ PixFrame(void)
 		wall = viewregion;
 	}
 
+	pixon = true;
 	memset(rfdata, 0, size);
 	h = rfdata;
 	h[0] = (float)nvis;
-	h[1] = OverlayDim();
+	h[1] = GL3_Fog_Radial() ? -1.0f : OverlayDim(); /* negative: linear distances, no second layer */
 	h[2] = (float)(wall + 1);
 	h[3] = 2000.0f;
 	{ float *e = h + 4; VectorCopy(r_newrefdef.vieworg, e); }
 	h[7] = (float)(viewregion + 1); /* the eye's region: the whole stretch in its box, no slanted sides (SoF) */
+	/* Row zero: texels 2..9 visible regions, 10 weather, 11..18 dry boxes. */
+	if (h[1] < 0 && numshelters && r_om_fogshelter->value > 0)
+	{
+		h[40] = (float)(weatherregion + 1);
+		h[41] = (float)numshelters;
+		for (i = 0; i < numshelters; i++)
+		{
+			float *box = h + 44 + i * 8;
+			VectorCopy(sheltermins[i], box);
+			VectorCopy(sheltermaxs[i], (box + 4));
+		}
+		if (viewregion == weatherregion) cutdist2 = -1; /* sheltered rays need not saturate */
+	}
 
 	for (i = 0; i < nvis; i++)
 	{
@@ -2404,6 +2497,12 @@ PixFrame(void)
 		float *t = rfdata + (i + 1) * RF_W * 4;
 		float start, range, maxalpha, color[4], c[3];
 		int np = 0;
+
+		/* Use the map's far wall flag, not PixWall's view-dependent selection. */
+		if (r->farwall != 0 && h[1] < 0 && r_om_radialsky->value > 0)
+		{
+			h[1] = -2.0f;
+		}
 
 		Params(r, &start, &range, &maxalpha, color);
 
@@ -2429,6 +2528,39 @@ PixFrame(void)
 		t[9] = range;
 		t[10] = maxalpha / 255.0f;
 		t[11] = (r->flags & 1) ? 1 : 0;
+		if (h[1] < 0)
+		{
+			/* Keep the authored opacity, colour and saturation distance. Reserve the
+			   first fifth of the interval for a clear foreground. No shimmer. */
+			float begin = sqrtf(Q_max(start, 0.0f));
+			float end = sqrtf(Q_max(start + range * maxalpha, 0.0f));
+			t[8] = begin + 0.2f * (end - begin);
+			t[9] = end > t[8] ? 1.0f / (end - t[8]) : 0.0f;
+			t[11] = 0;
+			/* Dense local fog under a low ceiling. Negative shimmer selects
+			 * continuous extinction: adjoining pockets share a clear foreground
+			 * instead of starting the ramp over at each portal. */
+			if ((r_om_tunnelfog->value < 0 ? fogPreset->value == 3 : r_om_tunnelfog->value > 0) &&
+				i != weatherregion && !(r->flags & 2) &&
+				r->nboxes && r->maxs[2]-r->mins[2] <= 256 && end > begin && end <= 512)
+			{
+				t[11] = -1.0f / end;
+				if (viewregion == i) cutdist2 = -1; /* no hard saturation distance */
+
+				/* Soften the map haze's colour cast at constant luma. Leave
+				 * light sources and explicit fog colour overrides alone. */
+				if ((r_om_tunneltint->value < 0 ? fogPreset->value == 3 : r_om_tunneltint->value > 0) &&
+					gl_fogcolor->value < 0)
+				{
+					float luma = 0.2126f * color[0] + 0.7152f * color[1] + 0.0722f * color[2];
+
+					for (k = 0; k < 3; k++)
+					{
+						color[k] += 0.75f * (luma - color[k]);
+					}
+				}
+			}
+		}
 		t[12] = color[0] / 255.0f;
 		t[13] = color[1] / 255.0f;
 		t[14] = color[2] / 255.0f;
@@ -2490,7 +2622,6 @@ PixFrame(void)
 	GL3_SelectTMU(GL_TEXTURE0 + RF_UNIT);
 	glBindTexture(GL_TEXTURE_2D, rftab);
 	GL3_SelectTMU(GL_TEXTURE0);
-	pixon = true;
 }
 
 /* E19: the far wall when the eye's region has none: as the overlay did, the region with a far wall nearest the eye

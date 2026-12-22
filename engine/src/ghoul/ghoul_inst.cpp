@@ -7,6 +7,7 @@
 //             SPEC-AMEND-005 I3.3 (method 4 and Pause repeated), I3.2 (Resume cursor), I3.6 (what Clone copies)
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,117 @@
 #include "ghoul_internal.h"
 
 namespace ghoul {
+
+extern "C" void OMGhoul_RagFraction(void *instance,int frame,float fraction,int debug)
+{
+	auto in=static_cast<Inst *>(instance);
+	if (!in || !in->rag) return;
+	in->rag->fraction=frame==in->rag->sample ? std::clamp(fraction,0.f,1.f) : 1;
+	in->rag->debug=debug;
+}
+
+// No change to the Ghoul vtable. Game modules on hosts without this entry
+// point keep the stock corpse. 1/2 begin, 0 advances one game tick, -1 kicks.
+extern "C" int OMGhoul_Ragdoll(void *instance,void *ent,RagPose::Sweep sweep,int mode,int debug,
+                               float time,const Matrix4 *root,const float *velocity,const float *impact,
+                               const float *impulse,float *mins,float *maxs,float *chestPos)
+{
+	auto start=debug ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	auto in=static_cast<Inst *>(instance);
+	if (!in || !sweep) return 0;
+	if (mode==-2) return in->rag && in->rag->campaign;
+	if (mode>0) {
+		Pose pose;
+		if (!in->EvalPose(time,pose) || in->rag) return 0;
+		if (mode==3) {
+			if (!in->ragLive) in->ragLive=std::make_unique<Inst::LivePose>();
+			*in->ragLive={pose.file,pose.dominant,in->XF(pose)};
+			return 1;
+		}
+		bool live=in->ragLive && in->ragLive->file==pose.file;
+		bool campaign=mode==6 || mode==7;
+		if (campaign && !live) return 0;
+		if (live) pose.dominant=in->ragLive->frame;
+		auto r=std::make_unique<RagSim>();
+		if (!r->Bind(*pose.file,pose.dominant)) {
+			if (debug) Print("RD_SKIP %d %s\n",debug,pose.seq->nameUpper.c_str());
+			return 0;
+		}
+		// Campaign uses the hybrid contact solver on the original AI instance.
+		r->campaign=campaign;
+		r->arms=mode==7;
+		if (r->campaign) mode=5;
+		// Begin modes 4/5 opt into joint limits and inter-body contact.
+		r->collide=mode==4 || mode==5;
+		if (r->collide) mode-=3;
+		r->hybrid=mode==2;
+		Matrix4 xf=live ? in->ragLive->xf : in->XF(pose);
+		if (debug) Print("RD_BIND %d live %d source %u death %u\n",debug,int(live),pose.dominant,pose.fp.Dominant());
+		r->world=MatMul(xf,*root);
+		r->inverse=MatInverse(r->world);
+		Vec3 speed(velocity);
+		if (Length(speed)>320) speed=Normalize(speed)*320;
+		Vec3 lean=XformVector(Vec3((in->id&1)?23.f:-23.f,-38,0),r->world);
+		for (int i=0;i<r->count;i++) {
+			Vec3 v=XformPoint(r->bind[i],r->world);
+			r->p[i]=r->rest[i]=v;
+			float w=i==12 ? 1.2f : i%6<3 ? 1.f : i%6==3 ? .63f : i%6==4 ? .32f : .14f;
+			r->old[i]=v-(speed*(w*.72f)+lean*w)*r->dt;
+		}
+		r->Kick(Vec3(impact),Vec3(impulse));
+		in->SetAttachBolt(0);
+		in->SetTransform(&xf);
+		in->Pause(time);
+		in->rag=std::move(r);
+		in->rag->debug=debug;
+		if (debug) Print("RD_BEGIN %d id %d %s mode %d speed %.2f impulse %.2f\n",debug,in->id,
+		                 pose.seq->nameUpper.c_str(),mode,Length(speed),Length(Vec3(impulse)));
+	} else if (!in->rag) return 0;
+	RagSim &r=*in->rag;
+	if (mode<0) {
+		r.Kick(Vec3(impact),Vec3(impulse));
+		if (debug) Print("RD_HIT %d %.2f\n",debug,time);
+		return 1;
+	}
+	if (r.asleep) {
+		if (chestPos) ((r.p[0]+r.p[6])*.5f).Store(chestPos);
+		return 2;
+	}
+	if (!mode) {
+		std::vector<const RagSim *> nearby;
+		if (r.collide) for (const auto &entry:in->sys->insts) {
+			const RagSim *other=entry.second->rag.get();
+			if (other && other!=&r && other->collide && Length(other->p[3]-r.p[3])<105)
+				nearby.push_back(other);
+		}
+		for (int i=0;i<10 && !r.asleep;i++) r.Step(ent,sweep,nearby);
+	}
+	r.sample++;
+	float error=0;
+	for (int i=0;i<r.count;i++) {
+		r.current[i]=XformPoint(r.p[i],r.inverse);
+		for (int k=0;k<3;k++) {
+			float x=r.p[i][k]-root->m[3][k];
+			mins[k]=i ? std::min(mins[k],x-7) : x-7;
+			maxs[k]=i ? std::max(maxs[k],x+7) : x+7;
+		}
+		if (i<12 && i%3!=2) error=std::max(error,std::fabs(Length(r.p[i]-r.p[i+1])-Length(r.rest[i]-r.rest[i+1])));
+	}
+	if (r.asleep) {
+		Vec3 chest=(r.p[0]+r.p[6])*.5f;
+		if (chestPos) chest.Store(chestPos);
+		if (debug) Print("RD_REST %d chest %.2f %.2f %.2f\n",debug,chest.x,chest.y,chest.z);
+	}
+	if (debug) Print("RD_STEP %d %.2f head %.2f err %.3f sleep %d contact %d us %.1f\n",debug,r.ticks*r.dt,
+	                 r.p[12].z,error,int(r.asleep),r.contacts,
+	                 std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count());
+	if (debug) {
+		if (r.collide) Print("RD_COLLIDE %d %d pairs %d\n",debug,r.ticks,r.pairs);
+		for (int i=0;i<r.count;i++)
+			Print("RD_XYZ %d %d %d %.3f %.3f %.3f\n",debug,r.ticks,i,r.p[i].x,r.p[i].y,r.p[i].z);
+	}
+	return r.asleep ? 2 : 1;
+}
 
 void RenderCache::Reset()
 {
@@ -174,6 +286,7 @@ void Inst::Play(GhoulID s, float t, float offset, bool restart, int m, bool matc
 	/* openMERC: the pose being shown now, mixed out over the first moments of the new sequence - the original
 	   snapped from one sequence to the next (a gunman's shot cut straight into his walk, a hit froze the run) */
 	xfStart = -1.0f;
+	xfOneShot = 0;
 	if (g_ghoulBlendTime > 0.0f && seq && on)
 	{
 		Pose cur;
@@ -467,6 +580,7 @@ static void AccBounds(Inst *in, float t, const Matrix4 &root, int part, bool exa
 	std::vector<float> apos(f.geo.nApos * 3);
 	if (f.geo.nApos)
 		f.AnimPositions(p.dominant, apos.data());
+	if (in->rag) in->rag->Mesh(f,apos);
 	int mesh = f.nodes[node].meshIndex;
 	for (auto &s : f.geo.surfaces)
 	{
@@ -550,7 +664,7 @@ static void TraceLevel(Inst *in, float t, const Matrix4 &root, const Vec3 &Se, c
 	Vec3 Dm = Normalize(XformVector(De, Ri));
 	float s = Length(Vec3(R.m[0][0], R.m[1][0], R.m[2][0]));
 	const GhbFile &f = *p.file;
-	if (f.hasGeometry && RayBox(f.bounds, Sm, Dm))
+	if (f.hasGeometry && (in->rag || RayBox(f.bounds, Sm, Dm)))
 	{
 		std::vector<float> apos(f.geo.nApos * 3);
 		bool aposDone = false;
@@ -567,12 +681,13 @@ static void TraceLevel(Inst *in, float t, const Matrix4 &root, const Vec3 &Se, c
 				continue;
 			int8_t &ok = meshOk[sf.mesh];
 			if (ok < 0)
-				ok = RayBox(nd.meshBounds, Sm, Dm) ? 1 : 0;
+				ok = in->rag || RayBox(nd.meshBounds, Sm, Dm) ? 1 : 0;
 			if (!ok)
 				continue;
 			if (!aposDone && f.geo.nApos)
 			{
 				f.AnimPositions(p.dominant, apos.data());
+				if (in->rag) in->rag->Mesh(f,apos);
 				aposDone = true;
 			}
 			for (size_t k = 0; k + 2 < sf.tris.size(); k += 3)
@@ -733,7 +848,7 @@ static void BoxLevel(Inst *in, float t, const Matrix4 &root, const Vec3 &Se, con
 	const GhbFile &f = *p.file;
 	// file box rejected first, tolerance 1.0
 	bool fileOk = f.hasGeometry && !f.bounds.empty;
-	if (fileOk && !f.bounds.infinite)
+	if (fileOk && !f.bounds.infinite && !in->rag)
 	{
 		for (int a = 0; a < 3; a++)
 		{
@@ -747,6 +862,7 @@ static void BoxLevel(Inst *in, float t, const Matrix4 &root, const Vec3 &Se, con
 		std::vector<float> apos(f.geo.nApos * 3);
 		if (f.geo.nApos)
 			f.AnimPositions(p.dominant, apos.data());
+		if (in->rag) in->rag->Mesh(f,apos);
 		Vec3 half = (bmx - bmn) * 0.5f, centre0 = S + (bmn + bmx) * 0.5f;
 		for (auto &sf : f.geo.surfaces)
 		{
@@ -859,6 +975,7 @@ void Inst::GetBoltMatrix(float time, Matrix4 *out, GhoulID bolt, int matrixMode,
 NetState Inst::Capture() const
 {
 	NetState s;
+	s.ragSample = rag ? rag->sample : 0;
 	s.on = on;
 	s.speed = speed;
 	s.paused = paused;
@@ -885,13 +1002,19 @@ void Inst::Apply(const NetState &s, bool)
 {
 	/* openMERC: a client instance changes sequence here (the server's Play arrives as state): the pose last drawn
 	   is mixed out from the next drawn frame on, as for a local Play */
-	if (g_ghoulBlendTime > 0.0f && on && seq && s.on && s.seq && (lastEvalT > 0.0f) &&
+	// A pause can shift S by a network time quantum without changing the
+	// loop. Hold the replicated pose, not a later sample from a bounds query.
+	if (infectedPlantClock && infectedGait && on && s.on && seq && s.seq == seq &&
+	    !paused && s.paused && mode == 0 && s.mode == mode && !reverse && !s.reverse)
+		xfStart = -1.0f;
+	else if (g_ghoulBlendTime > 0.0f && on && seq && s.on && s.seq && (lastEvalT > 0.0f) &&
 		((s.seq != seq) || (s.mode != mode) || (s.S != S && s.mode != 3)))
 	{
 		Pose cur;
 		if (EvalPose(lastEvalT, cur) && cur.valid)
 		{
 			xfFrom = cur.fp.k > 0.5f ? cur.fp.Second() : cur.fp;
+			xfOneShot = mode == 1 && !paused && !reverse && s.mode == 0 ? seq : 0;
 			xfFrom.c = xfFrom.d = 0;
 			xfFrom.k = 0.0f;
 			xfFile = cur.file;

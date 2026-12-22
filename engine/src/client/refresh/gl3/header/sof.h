@@ -462,7 +462,7 @@ int GL3_Post_SoftMode(int blend, qboolean billboard, qboolean depthtest);
 void GL3_Post_SoftUniforms(GLint uparams, GLint uview, int mode);
 void GL3_Post_GpuTimer(qboolean begin);
 void GL3_Post_ProfMark(const char *name);
-void GL3_SoF_MaterialUniforms(const float *a, const float *b, int n);
+void GL3_SoF_MaterialUniforms(const float *a, const float *b, int n, int bevel);
 float GL3_Post_Overbright(void);
 float GL3_Post_OverbrightModels(void);
 

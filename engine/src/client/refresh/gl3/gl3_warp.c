@@ -787,6 +787,157 @@ ClipSkyPolygon(int nump, vec3_t vecs, int stage)
 	ClipSkyPolygon(newc[1], newv[1][0], stage + 1);
 }
 
+/* Sky faces are not put on an image chain, so texturechain chains the openings of this view.
+   A surface whose centre lies behind one of those polygons is level geometry seen through
+   the painted sky (jpn2, the platform in the skyline). The test is the polygon, not the
+   infinite plane, so a room past the plane that is seen through a door stays. */
+static msurface_t *skychain;
+static unsigned char *skyseen;
+static int skyseen_n;
+static int sky_paintonly; /* the second box pass paints colour and leaves the portal depth */
+
+static void
+SkyChainReset(void)
+{
+	int n;
+
+	skychain = NULL;
+
+	if (!gl3_worldmodel)
+	{
+		return;
+	}
+
+	n = gl3_worldmodel->numsurfaces;
+
+	if (n > skyseen_n)
+	{
+		unsigned char *grown = realloc(skyseen, (size_t)n);
+
+		if (!grown)
+		{
+			return;
+		}
+
+		skyseen = grown;
+		skyseen_n = n;
+	}
+
+	if (skyseen && (n > 0))
+	{
+		memset(skyseen, 0, (size_t)n);
+	}
+}
+
+static void
+SkyChainAdd(msurface_t *fa)
+{
+	int idx;
+
+	/* the leaf walk submits openings the node side-test drops; keep every one it submitted */
+	if (!gl3_worldmodel || !skyseen)
+	{
+		return;
+	}
+
+	idx = (int)(fa - gl3_worldmodel->surfaces);
+
+	if ((idx < 0) || (idx >= skyseen_n) || skyseen[idx])
+	{
+		return;
+	}
+
+	skyseen[idx] = 1;
+	fa->texturechain = skychain;
+	skychain = fa;
+}
+
+/* True when the segment from the eye to the point crosses a sky polygon.
+   16 units short of the point, so a centre on the sky plane itself stays. */
+static qboolean
+SkyRayTri(const vec3_t dir, float reach, const vec3_t a, const vec3_t b, const vec3_t c)
+{
+	vec3_t e1, e2, s, h, q;
+	float det, u, v, t;
+
+	VectorSubtract(b, a, e1);
+	VectorSubtract(c, a, e2);
+	CrossProduct(dir, e2, h);
+	det = DotProduct(e1, h);
+
+	if ((det > -0.00001f) && (det < 0.00001f))
+	{
+		return false;
+	}
+
+	VectorSubtract(gl3_origin, a, s);
+	u = DotProduct(s, h) / det;
+
+	if ((u < 0.0f) || (u > 1.0f))
+	{
+		return false;
+	}
+
+	CrossProduct(s, e1, q);
+	v = DotProduct(dir, q) / det;
+
+	if ((v < 0.0f) || ((u + v) > 1.0f))
+	{
+		return false;
+	}
+
+	t = DotProduct(e2, q) / det;
+
+	return (t > 1.0f) && (t < (reach - 16.0f));
+}
+
+qboolean
+GL3_SkyHides(const vec3_t point)
+{
+	vec3_t dir;
+	float reach;
+	msurface_t *fa;
+
+	if (!skychain)
+	{
+		return false;
+	}
+
+	VectorSubtract(point, gl3_origin, dir);
+	reach = VectorNormalize(dir);
+
+	if (reach < 16.0f)
+	{
+		return false;
+	}
+
+	for (fa = skychain; fa; fa = fa->texturechain)
+	{
+		glpoly_t *p;
+
+		for (p = fa->polys; p; p = p->next)
+		{
+			int i;
+
+			if (p->numverts < 3)
+			{
+				continue;
+			}
+
+			for (i = 1; i < p->numverts - 1; i++)
+			{
+				if (SkyRayTri(dir, reach, p->vertices[0].pos,
+					p->vertices[i].pos, p->vertices[i + 1].pos))
+				{
+					return true;
+				}
+			}
+		}
+	}
+
+	return false;
+}
+
 void
 GL3_AddSkySurface(msurface_t *fa)
 {
@@ -804,6 +955,8 @@ GL3_AddSkySurface(msurface_t *fa)
 
 		ClipSkyPolygon(p->numverts, verts[0], 0);
 	}
+
+	SkyChainAdd(fa);
 }
 
 void
@@ -816,6 +969,119 @@ GL3_ClearSkyBox(void)
 		skymins[0][i] = skymins[1][i] = 9999;
 		skymaxs[0][i] = skymaxs[1][i] = -9999;
 	}
+
+	SkyChainReset();
+}
+
+/* Depth of the openings, before the opaque world. Stencil bit 0x01 marks those pixels
+   (0x80 stays the view weapon). The world then clears the bit wherever it lands in front. */
+void
+GL3_SkyOcclude(void)
+{
+	msurface_t *fa;
+	gl3drawCmd_t cmd;
+	GLuint tex = 0;
+	int i;
+
+	if (!skychain)
+	{
+		return;
+	}
+
+	for (i = 0; i < 6; i++)
+	{
+		if (sky_images[i])
+		{
+			tex = sky_images[i]->texnum;
+			break;
+		}
+	}
+
+	if (!tex && gl3_notexture)
+	{
+		tex = gl3_notexture->texnum;
+	}
+
+	GLboolean cullwas = gl3gls.cull;
+
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	glDisable(GL_CULL_FACE);
+	glEnable(GL_STENCIL_TEST);
+	glStencilFunc(GL_ALWAYS, 1, 0x01);
+	glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+	glStencilMask(0x01);
+	glDepthMask(GL_TRUE);
+	glDepthFunc(GL_LEQUAL);
+
+	cmd = GL3_CreateDrawCmd();
+	cmd.texnum = tex;
+	GL3_SetDrawCmdShader(&cmd, &gl3state.si3Dsky);
+
+	for (fa = skychain; fa; fa = fa->texturechain)
+	{
+		glpoly_t *p;
+
+		for (p = fa->polys; p; p = p->next)
+		{
+			if (p->numverts >= 3)
+			{
+				GL3_Add3DdrawCmdToBatch(p->vertices, p->numverts, GL_TRIANGLE_FAN, cmd);
+			}
+		}
+	}
+
+	GL3_Draw3DBatchesNow();
+
+	if (cullwas)
+	{
+		glEnable(GL_CULL_FACE);
+	}
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	/* a world fragment that passes the depth test is in front of the opening: the sky must not cover it */
+	glStencilFunc(GL_ALWAYS, 0, 0x01);
+	glStencilOp(GL_KEEP, GL_KEEP, GL_ZERO);
+	glStencilMask(0x01);
+}
+
+/* The far box fills real holes (depth still clear). Pixels the opening still owns get the
+   same box with the depth left where the portal is, so a brush behind it stays hidden. */
+extern const hmm_mat4 *gl3_skypv_override;
+
+void
+GL3_SkyFinish(void)
+{
+	if (!skychain)
+	{
+		GL3_DrawSkyBox();
+		return;
+	}
+
+	GL3_DrawSkyBox();
+
+	if (!gl3_skypv_override)
+	{
+		GL3_Draw3DBatchesNow();
+	}
+
+	glEnable(GL_STENCIL_TEST);
+	glStencilFunc(GL_EQUAL, 1, 0x01);
+	glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+	glStencilMask(0);
+	glDepthFunc(GL_ALWAYS);
+	sky_paintonly = 1;
+	GL3_DrawSkyBox();
+
+	if (!gl3_skypv_override)
+	{
+		GL3_Draw3DBatchesNow();
+	}
+
+	sky_paintonly = 0;
+	glDisable(GL_STENCIL_TEST);
+	glStencilMask(0xff);
+	glStencilFunc(GL_ALWAYS, 0, 0xff);
+	glDepthFunc(GL_LEQUAL);
+	glDepthMask(GL_TRUE);
 }
 
 static void
@@ -945,7 +1211,7 @@ GL3_DrawSkyBox(void)
 		}
 	}
 
-	if (skyrotate && !gl3_skypv_override && !fogfill)
+	if (skyrotate && !gl3_skypv_override && !fogfill && !sky_paintonly)
 	{   /* check for no sky at all */
 		for (i = 0; i < 6; i++)
 		{
@@ -963,6 +1229,12 @@ GL3_DrawSkyBox(void)
 	}
 
 	gl3drawCmd_t drawCmd = GL3_CreateDrawCmd();
+
+	if (sky_paintonly)
+	{
+		/* colour only: the portal depth stays, so anything behind the opening still fails the test */
+		drawCmd.flags |= DCFlag_DisableDepthMask;
+	}
 
 	// glPushMatrix();
 
@@ -995,6 +1267,8 @@ GL3_DrawSkyBox(void)
 		{
 			GL3_UseProgram(prog);
 			glUniform1f(loc, fogfill ? -1.0f : gl3_skyscale);
+			glUniform1f(GL3_UniformLoc(prog, "omBloodNight"),
+			            ((r_newrefdef.rdflags & RDF_NIGHT_MASK) >> RDF_NIGHT_SHIFT) / 255.0f);
 
 			if (fogfill)
 			{

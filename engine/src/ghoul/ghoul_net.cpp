@@ -115,6 +115,7 @@ static bool PartsEqual(const NetState &a, const NetState &b)
 // server equality: is the instance sent at all
 static bool StatesEqual(const NetState &a, const NetState &b)
 {
+	if (a.ragSample != b.ragSample) return false;
 	if (!MatNearlyEqual(a.xf, b.xf, 1e-4f))
 		return false;
 	if (std::fabs(a.S - b.S) > 1.0f / 30.0f || std::fabs(a.A - b.A) > 1.0f / 30.0f)
@@ -808,6 +809,10 @@ bool System::NetWriteUnreliable(int client, int frame, om_ghoul_bits_t *msg, flo
 	Bits b(msg);
 	int limit = msg->maxbits;
 	msg->maxbits = limit - 1; // terminator
+	// Optional self-contained pose records after the stock list terminator.
+	// Reserve the tail before accepting each delta so an ack always covers both.
+	constexpr int poseBits = 16 + 32 + RagPose::count*3*16;
+	std::vector<Inst *> poses;
 	bool any = false;
 	for (auto &q : sc.queue)
 	{
@@ -861,6 +866,16 @@ bool System::NetWriteUnreliable(int client, int frame, om_ghoul_bits_t *msg, flo
 		b.WriteId((uint32_t)o->id);
 		b.WriteFrameOffset(offset);
 		WriteState(b, cur, bcopy, time, ObjectWidths(o));
+		if (in->rag) {
+			int cost = poseBits + (poses.empty() ? 16 : 0);
+			if (b.Overflowed() || b.Pos()+cost > msg->maxbits || poses.size() >= 255) {
+				b.ClearOverflow();
+				b.Seek(save);
+				continue;
+			}
+			msg->maxbits -= cost;
+			poses.push_back(in);
+		}
 		if (b.Overflowed())
 		{
 			// this record and all later ones are dropped for this frame
@@ -874,6 +889,16 @@ bool System::NetWriteUnreliable(int client, int frame, om_ghoul_bits_t *msg, flo
 	}
 	msg->maxbits = limit;
 	b.WriteId(0);
+	if (!poses.empty()) {
+		b.Write(0xD7,8);
+		b.Write(poses.size(),8);
+		for (Inst *in : poses) {
+			b.Write(in->id,16);
+			b.Write(in->rag->frame,32);
+			for (Vec3 p : in->rag->current)
+				for (int j=0;j<3;j++) b.Write((unsigned)std::clamp(32768+int(std::round(p[j]*16)),0,65535),16);
+		}
+	}
 	sc.queue.clear();
 	return any;
 }
@@ -1167,6 +1192,29 @@ void System::ClientReadUnreliable(int frame, om_ghoul_bits_t *msg, float time)
 		{
 			in->cursorTime = in->A;
 			in->cursorPhase = in->RawPhase(in->A);
+		}
+	}
+	if (!b.Overflowed() && msg->maxbits-b.Pos()>=16 && b.Read(8)==0xD7) {
+		int n = b.Read(8);
+		for (int j=0;j<n && msg->maxbits-b.Pos()>=48+RagPose::count*48;j++) {
+			int id = -(int)b.Read(16);
+			uint32_t at = b.Read(32);
+			RagPose::Points points;
+			for (Vec3 &v:points) for (int k=0;k<3;k++) v[k]=((int)b.Read(16)-32768)/16.f;
+			auto it=insts.find(id);
+			if (it==insts.end() || !nd.instStates[id].states.count(frame)) continue;
+			Inst *in=it->second;
+			Pose p;
+			if (!in->EvalPose(time,p)) continue;
+			if (!in->rag) {
+				auto r=std::make_unique<RagSim>();
+				if (!r->Bind(*p.file,at)) continue;
+				r->current=points;
+				in->rag=std::move(r);
+			}
+			in->rag->previous=in->rag->current;
+			in->rag->current=points;
+			in->rag->sample=frame;
 		}
 	}
 	if (b.Overflowed())

@@ -1013,6 +1013,7 @@ GL3_Ring3DReset(void)
 	qglVertexAttribPointer(GL3_ATTRIB_LMTEXCOORD, 2, GL_FLOAT, GL_FALSE, sizeof(gl3_3D_vtx_t), offsetof(gl3_3D_vtx_t, lmTexCoord));
 	qglVertexAttribPointer(GL3_ATTRIB_NORMAL, 3, GL_FLOAT, GL_FALSE, sizeof(gl3_3D_vtx_t), offsetof(gl3_3D_vtx_t, normal));
 	qglVertexAttribIPointer(GL3_ATTRIB_LIGHTFLAGS, 1, GL_UNSIGNED_INT, sizeof(gl3_3D_vtx_t), offsetof(gl3_3D_vtx_t, lightFlags));
+	qglVertexAttribPointer(GL3_ATTRIB_BEVEL, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(gl3_3D_vtx_t), offsetof(gl3_3D_vtx_t, bevel));
 }
 
 static void WorldUploadIndices(void);
@@ -1070,6 +1071,7 @@ void GL3_Draw3DBatchesNow()
 		qglVertexAttribPointer(GL3_ATTRIB_LMTEXCOORD, 2, GL_FLOAT, GL_FALSE, sizeof(gl3_3D_vtx_t), vbase + offsetof(gl3_3D_vtx_t, lmTexCoord));
 		qglVertexAttribPointer(GL3_ATTRIB_NORMAL, 3, GL_FLOAT, GL_FALSE, sizeof(gl3_3D_vtx_t), vbase + offsetof(gl3_3D_vtx_t, normal));
 		qglVertexAttribIPointer(GL3_ATTRIB_LIGHTFLAGS, 1, GL_UNSIGNED_INT, sizeof(gl3_3D_vtx_t), vbase + offsetof(gl3_3D_vtx_t, lightFlags));
+		qglVertexAttribPointer(GL3_ATTRIB_BEVEL, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(gl3_3D_vtx_t), vbase + offsetof(gl3_3D_vtx_t, bevel));
 	}
 
 	++gl3_numBufferVtxData;
@@ -1112,6 +1114,12 @@ void GL3_Draw3DBatchesNow()
 		{
 			shader = GL3_GetDrawCmdShader(cmd);
 			GL3_UseProgram( shader->shaderProgram );
+		}
+		if(gl3_micro_supported && (cmd->shaderIdx != curState.shaderIdx || cmd->micro != curState.micro))
+		{
+			GLint loc = GL3_UniformLoc(shader->shaderProgram, "omMicro");
+			if(loc != -1)
+				glUniform1i(loc, cmd->micro);
 		}
 		if(cmd->texnum != gl3state.currenttexture)
 		{
@@ -1337,7 +1345,7 @@ static qboolean drawStateEqual(const gl3drawCmd_t* a, const gl3drawCmd_t* b)
 	if( (flags & DCFlag_UseColor) && !colorsEqual(a->color, b->color) )
 		return false;
 
-	if(a->alpha != b->alpha || a->emissive != b->emissive)
+	if(a->alpha != b->alpha || a->emissive != b->emissive || a->micro != b->micro)
 		return false;
 
 	if(a->texdim[0] != b->texdim[0] || a->texdim[1] != b->texdim[1])
@@ -1508,6 +1516,8 @@ WorldBuild(void)
 	qglVertexAttribPointer(GL3_ATTRIB_NORMAL, 3, GL_FLOAT, GL_FALSE, sizeof(gl3_3D_vtx_t), offsetof(gl3_3D_vtx_t, normal));
 	glEnableVertexAttribArray(GL3_ATTRIB_LIGHTFLAGS);
 	qglVertexAttribIPointer(GL3_ATTRIB_LIGHTFLAGS, 1, GL_UNSIGNED_INT, sizeof(gl3_3D_vtx_t), offsetof(gl3_3D_vtx_t, lightFlags));
+	glEnableVertexAttribArray(GL3_ATTRIB_BEVEL);
+	qglVertexAttribPointer(GL3_ATTRIB_BEVEL, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(gl3_3D_vtx_t), offsetof(gl3_3D_vtx_t, bevel));
 
 	free(v);
 	W.nsurf = gl3_worldmodel->numsurfaces;
@@ -2675,7 +2685,7 @@ static const presetkey_t preset_minimal[] = {
 	{"r_om_csm", "0"}, {"r_om_csm_size", "1024"}, {"r_om_csm_cascades", "2"}, {"r_om_csm_soft", "1"},
 	{"r_om_lshadow", "0"}, {"r_om_lshadow_size", "256"}, {"r_om_lshadow_lights", "2"}, {"r_om_lshadow_taps", "4"},
 	{"r_om_ssao", "0"}, {"r_om_ssao_quality", "1"}, {"r_om_ssr", "0"}, {"r_om_ssr_quality", "1"},
-	{"r_om_volfog", "0"}, {"r_om_volfog_half", "1"}, {"r_om_volfog_quality", "1"},
+	{"r_om_volfog", "1"}, {"r_om_volfog_half", "1"}, {"r_om_volfog_quality", "1"},
 	{"r_om_motionblur", "0"},
 	{"r_om_lens_ca", "0"}, {"r_om_lens_flare", "0"}, {"r_om_lens_dirt", "0"},
 	{"r_om_dof", "0"}, {"r_om_hitfx", "1"},
@@ -2922,6 +2932,13 @@ ApplyPreset(void)
 
 	if (!preset)
 	{
+		/* Save menu changes even if the player quits before loading a world. */
+		ri.Cvar_Get("r_om_terrain_smooth", "1", CVAR_ARCHIVE);
+		ri.Cvar_Get("r_om_natural_slopes", "1", CVAR_ARCHIVE);
+		ri.Cvar_Get("r_om_radialfog", "1", CVAR_ARCHIVE);
+		ri.Cvar_Get("r_om_radialsky", "1", CVAR_ARCHIVE);
+		ri.Cvar_Get("r_om_fogpix", "1", CVAR_ARCHIVE);
+		ri.Cvar_Get("r_om_volfog", "1", CVAR_ARCHIVE);
 #ifdef YQ2_GL3_GLES3
 		preset = ri.Cvar_Get("r_om_preset", "1", CVAR_ARCHIVE);
 #else
@@ -2958,6 +2975,51 @@ ApplyPreset(void)
 
 	preset->modified = false;
 	p = (int)preset->value;
+
+	/* Migrate the old pair of zeroes once, including already applied presets.
+	   Leave mixed manual settings alone until a named preset is selected. */
+	if (p >= 0 && p <= 4)
+	{
+		cvar_t *terrain = ri.Cvar_Get("r_om_terrain_preset", "0", CVAR_ARCHIVE);
+		cvar_t *landDefaults = ri.Cvar_Get("r_om_terrain_defaults", "0", CVAR_ARCHIVE);
+		cvar_t *fog = ri.Cvar_Get("r_om_radial_preset", "-1", CVAR_ARCHIVE);
+		cvar_t *defaults = ri.Cvar_Get("r_om_radial_defaults", "0", CVAR_ARCHIVE);
+
+		if ((int)terrain->value != p || !landDefaults->value)
+		{
+			if ((p != 0 && (int)terrain->value != p) ||
+			    (!landDefaults->value && !ri.Cvar_Get("r_om_terrain_smooth", "1", 0)->value &&
+			     !ri.Cvar_Get("r_om_natural_slopes", "1", 0)->value))
+			{
+				ri.Cvar_Set("r_om_terrain_smooth", "1");
+				ri.Cvar_Set("r_om_natural_slopes", "1");
+			}
+			ri.Cvar_Set("r_om_terrain_defaults", "1");
+			ri.Cvar_Set("r_om_terrain_preset", preset->string);
+		}
+
+		/* The old preset table archived both radial keys off below High.
+		   Migrate that pair once; later manual overrides survive restarts. */
+		if ((int)fog->value != p || !defaults->value)
+		{
+			/* Custom keeps individual tuning unless it still has both old defaults. */
+			if (p != 0 || (!defaults->value && !ri.Cvar_Get("r_om_radialfog", "1", 0)->value &&
+			               !ri.Cvar_Get("r_om_radialsky", "1", 0)->value))
+			{
+				ri.Cvar_Set("r_om_volfog", "1");
+				ri.Cvar_Set("r_om_fogpix", "1");
+				if (ri.Cvar_Get("gl_fogmode", "0", CVAR_ARCHIVE)->value == 2)
+					ri.Cvar_Set("gl_fogmode", "0");
+				if (ri.Cvar_Get("r_om_volfog_intensity", "0.4", CVAR_ARCHIVE)->value <= 0)
+					ri.Cvar_Set("r_om_volfog_intensity", "0.4");
+				ri.Cvar_Set("r_om_radialfog", "1");
+				ri.Cvar_Set("r_om_radialsky", "1");
+			}
+
+			ri.Cvar_Set("r_om_radial_defaults", "1");
+			ri.Cvar_Set("r_om_radial_preset", preset->string);
+		}
+	}
 
 	switch (p)
 	{

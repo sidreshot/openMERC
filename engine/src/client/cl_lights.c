@@ -204,8 +204,47 @@ void
 CL_SoF_AddLight(int key, const vec3_t org, int r, int g, int b, float radius,
 		float life_ms, float decay)
 {
-	cdlight_t *dl = CL_AllocDlight(key);
+	cdlight_t *dl;
+	static cvar_t *glow;
 
+	/* A flare with no radius of its own arrives as exactly 160 and no decay, and that
+	   flood lifts every nearby face. A pool of 48 that shrinks away with the sprite
+	   is the look; 0 keeps the flood. No effect file uses 160, so written lights stay.
+	   The pool wants r_om_dlight_model: the flat rule draws nothing from under 64. */
+	if (!glow)
+	{
+		glow = Cvar_Get("r_om_fxglow", "1", CVAR_ARCHIVE);
+	}
+
+	if (glow->value != 0.0f && radius == 160.0f && decay == 0.0f)
+	{
+		radius = 48.0f;
+
+		if (life_ms > 0.0f)
+		{
+			decay = radius * 1000.0f / life_ms;
+		}
+	}
+
+	/* The stream gives every card its own pool. They sit on one point and
+	   add up to a white ball. One pool is enough. Other effects are unchanged. */
+	if (key == 0)
+	{
+		static cvar_t *fs;
+
+		if (!fs)
+		{
+			fs = Cvar_Get("r_om_flamestream", "0", 0);
+		}
+
+		if (fs->value != 0.0f)
+		{
+			/* Even a short pool is the white spot on the table. The jet is the cards. */
+			return;
+		}
+	}
+
+	dl = CL_AllocDlight(key);
 	cl_sof_lights_added++; /* OpenMerc (I5): om_fxtrace summaries */
 	cl_sof_light_from[dl - cl_dlights] = cl_sof_hold_lights ? cls.framecount + 1 : 0;
 	VectorCopy(org, dl->origin);
@@ -338,6 +377,28 @@ CL_AddDLights(void)
 {
 	int i;
 	cdlight_t *dl;
+	static cvar_t *barreltrace;
+	static int nexttrace;
+
+	if (!barreltrace)
+		barreltrace = Cvar_Get("om_barrellighttrace", "0", 0);
+	if (barreltrace->value > 0 && (cl.time >= nexttrace || cl.time + 1000 < nexttrace))
+	{
+		int live = 0;
+		nexttrace = cl.time + 100;
+		for (i = 0; i < MAX_DLIGHTS; i++)
+		{
+			dl = &cl_dlights[i];
+			if (dl->key > 0x464C8000 && dl->key < 0x464C8400 && dl->radius > 0)
+			{
+				live++;
+				Com_Printf("OMBARRELDRAW ms %d key %d radius %.3f rgb %.4f %.4f %.4f held %d\n",
+					cl.time, dl->key, dl->radius, dl->color[0], dl->color[1], dl->color[2],
+					cl_sof_light_from[i] > cls.framecount);
+			}
+		}
+		Com_Printf("OMBARRELCOUNT ms %d live %d\n", cl.time, live);
+	}
 
 	dl = cl_dlights;
 

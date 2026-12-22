@@ -622,6 +622,14 @@ static void Upload(Texture *t)
 		// is the texture, not the whole entity. A scope lens stays glass.
 		if (IsWeaponMetal(u))
 			g->TexParameteri(gl::TEXTURE_2D, gl::OM_BEAM_HINT, 4);
+		// A zero-valued private hint is a no-op on older renderers.
+		if (ends("/GENERIC/SOFA_CHAIR/CHAIR") || ends("/GENERIC/SOFA/SOFA") || ends("/GENERIC/SOFA/SOFA3"))
+			g->TexParameteri(gl::OM_BEAM_HINT + 1, gl::OM_BEAM_HINT, 0);
+		else if (ends("/ENEMY/MESO/B_XSAM") || ends("/ENEMY/MESO/B_DCMALEPOL"))
+			g->TexParameteri(gl::OM_BEAM_HINT + 2, gl::OM_BEAM_HINT, 0);
+		// Only these two layouts have a sleeve above the hand strip.
+		else if (t->width == 64 && t->height == 128 && (ends("/ENEMY/MESO/A_XSAM") || ends("/ENEMY/MESO/A_DCMALEPOL")))
+			g->TexParameteri(gl::OM_BEAM_HINT + 3, gl::OM_BEAM_HINT, 0);
 	}
 	t->uploaded = true;
 }
