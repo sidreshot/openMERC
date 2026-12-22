@@ -2314,7 +2314,8 @@ static const char* vertexSrcSoFfx = MULTILINE_STRING(
 		}
 );
 
-static const char* fragmentSrcSoFfx = MULTILINE_STRING(
+static const char* fragmentSrcSoFfx =
+	MULTILINE_STRING(
 
 		// it gets attributes and uniforms from fragmentCommon3D
 
@@ -2728,7 +2729,8 @@ static const char* fragmentSrcSoFfx = MULTILINE_STRING(
 				liqV = normalize(omLiqEye.xyz - passFxWorld);
 				if(liqV.z < 0.0) liqN.z = -liqN.z; // seen from below (under water): the side toward the eye
 			}
-
+	)
+	MULTILINE_STRING(
 			if(omFxHeat.x > 15.5 && omFxHeat.x < 16.5)
 			{
 				c = omFxJetVolume();
