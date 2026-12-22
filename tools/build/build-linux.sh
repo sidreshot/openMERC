@@ -10,7 +10,7 @@
 #        OM_NO_TESTS=1 skip the unit tests
 #        OM_JOBS       parallel jobs (default: nproc)
 # Output: <build root>/release/ - openMerc, openMerc-ded, ref_*.so, OMsnd.so, base/gamex86.so, base/player.so,
-#         base/zz_openmerc.pak. Add the game data (pak files) yourself; none is shipped.
+#         base/zz_openmerc.pak, base/om_materials.pak. Add the game data (pak files) yourself; none is shipped.
 set -euo pipefail
 
 ARCH=${1:-x86_64}
@@ -63,6 +63,7 @@ done
 cp -f "$OUT/sound/OMsnd.so" "$REL/"
 cp -f "$OUT/game/gamex86.so" "$OUT/player/player.so" "$REL/base/"
 python3 "$REPO/tools/mkpak.py" "$REPO/data/base" "$REL/base/zz_openmerc.pak"
+python3 -B "$REPO/tools/masonry.py" "$REL/base/om_materials.pak"
 
 if [ "${OM_NO_TESTS:-0}" != "1" ]; then
   echo "== unit tests"

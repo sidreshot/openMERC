@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Pack a Linux build (tools/build/build-linux.sh) into openMERC-<version>-linux-<arch>.tar.gz + .sha256.
 # The archive holds openMerc, openMerc-ded, openMERC.sh, the renderer and sound modules and the folder openmerc/
-# (game and player modules, zz_openmerc.pak, bundled libraries, licences). It is unpacked into the Soldier of
+# (game and player modules, zz_openmerc.pak, om_materials.pak, bundled libraries, licences). It is unpacked into the Soldier of
 # Fortune folder (next to base/) or a folder inside it and adds no file the game has (docs/impl/INSTALL-LAYOUT.md).
 #
 # usage: tools/build/package-linux.sh [build root] [out dir]
@@ -39,6 +39,7 @@ mkdir -p "$D"
 cp "$REL/openMerc" "$REL/openMerc-ded" "$REL/OMsnd.so" "$REL/omlight" "$P/"
 for r in ref_gl3.so ref_gles3.so; do [ -f "$REL/$r" ] && cp "$REL/$r" "$P/"; done
 cp "$REL/base/gamex86.so" "$REL/base/player.so" "$REL/base/zz_openmerc.pak" "$D/"
+if [ -f "$REL/base/om_materials.pak" ]; then cp "$REL/base/om_materials.pak" "$D/"; fi
 cp "$REPO/LICENSE" "$REPO/THIRD_PARTY.md" "$D/"
 mkdir -p "$D/licenses"
 cp "$REPO"/licenses/*.txt "$D/licenses/"
